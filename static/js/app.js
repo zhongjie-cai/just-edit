@@ -1,0 +1,496 @@
+// app.js —— 组装：加载稿件、渲染、编辑、查找替换、审阅标注、导出。
+(function () {
+  'use strict';
+
+  var state = {
+    path: '',
+    annotations: [],
+    dirty: false,
+    mode: 'preview' // preview | edit
+  };
+
+  var els = {};
+  function $(id) { return document.getElementById(id); }
+  function q(sel) { return document.querySelector(sel); }
+
+  function cacheEls() {
+    els.fileSel = $('fileSelect');
+    els.btnLoad = $('btnLoad');
+    els.btnNew = $('btnNew');
+    els.btnSave = $('btnSave');
+    els.btnMode = $('btnMode');
+    els.btnFind = $('btnFind');
+    els.btnExportJson = $('btnExportJson');
+    els.btnExportMd = $('btnExportMd');
+    els.source = $('source');
+    els.preview = $('preview');
+    els.title = $('docTitle');
+    els.status = $('status');
+    els.annType = $('annType');
+    els.btnAnnotate = $('btnAnnotate');
+    els.annList = $('annList');
+    els.annCount = $('annCount');
+    els.author = $('author');
+    els.findPanel = $('findPanel');
+    els.findInput = $('findInput');
+    els.replaceInput = $('replaceInput');
+    els.btnFindNext = $('btnFindNext');
+    els.btnReplace = $('btnReplace');
+    els.btnReplaceAll = $('btnReplaceAll');
+    els.btnCloseFind = $('btnCloseFind');
+  }
+
+  function setStatus(msg) { els.status.textContent = msg; }
+
+  function api(url, opts) {
+    return fetch(url, opts).then(function (res) {
+      if (!res.ok) return res.json().catch(function () { return {}; }).then(function (b) {
+        throw new Error((b && b.error) || ('HTTP ' + res.status));
+      });
+      return res;
+    });
+  }
+
+  // ---------- 文件 ----------
+  function loadFileList() {
+    return api('/api/files').then(function (r) { return r.json(); }).then(function (data) {
+      var files = data.files || [];
+      els.fileSel.innerHTML = '';
+      var ph = document.createElement('option');
+      ph.value = ''; ph.textContent = '选择稿件…';
+      els.fileSel.appendChild(ph);
+      files.forEach(function (f) {
+        var o = document.createElement('option');
+        o.value = f.path; o.textContent = f.path;
+        els.fileSel.appendChild(o);
+      });
+      setStatus('共 ' + files.length + ' 个稿件');
+    });
+  }
+
+  function loadFile(path) {
+    if (!path) return;
+    return api('/api/file?path=' + encodeURIComponent(path)).then(function (r) { return r.text(); })
+      .then(function (md) {
+        state.path = path;
+        state.dirty = false;
+        els.source.value = md;
+        els.title.textContent = path;
+        els.fileSel.value = path;
+        return api('/api/annotations?path=' + encodeURIComponent(path)).then(function (r) { return r.json(); });
+      })
+      .then(function (a) {
+        state.annotations = a.annotations || [];
+        renderPreview();
+        renderAnnList();
+        setStatus('已加载 ' + state.annotations.length + ' 条标注');
+      })
+      .catch(function (e) { setStatus('加载失败: ' + e.message); });
+  }
+
+  function saveFile() {
+    if (!state.path) { setStatus('请先选择或新建稿件'); return; }
+    return api('/api/file?path=' + encodeURIComponent(state.path), {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      body: els.source.value
+    }).then(function (r) { return r.json(); }).then(function (res) {
+      state.dirty = false;
+      setStatus('已保存 ' + (res.saved_bytes || 0) + ' 字节');
+    }).catch(function (e) { setStatus('保存失败: ' + e.message); });
+  }
+
+  function persistAnnotations() {
+    if (!state.path) return Promise.resolve();
+    return api('/api/annotations?path=' + encodeURIComponent(state.path), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ annotations: state.annotations })
+    }).then(function (r) { return r.json(); }).catch(function (e) { setStatus('标注保存失败: ' + e.message); });
+  }
+
+  function newFile() {
+    var name = prompt('新建稿件文件名（如 chapters/ch01.md）：', 'draft.md');
+    if (!name) return;
+    if (!/\.(md|markdown|txt)$/i.test(name)) name += '.md';
+    api('/api/file?path=' + encodeURIComponent(name), {
+      method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: '# ' + name + '\n\n'
+    }).then(function () { return loadFileList(); }).then(function () { return loadFile(name); });
+  }
+
+  // ---------- 渲染 ----------
+  function renderPreview() {
+    els.preview.innerHTML = window.MD.render(els.source.value);
+    window.Ann.renderAnnotations(els.preview, state.annotations);
+  }
+
+  function setMode(mode) {
+    state.mode = mode;
+    if (mode === 'edit') {
+      els.source.style.display = 'block';
+      els.preview.style.display = 'none';
+      els.btnMode.textContent = '预览';
+      els.btnAnnotate.disabled = true;
+    } else {
+      els.source.style.display = 'none';
+      els.preview.style.display = 'block';
+      els.btnMode.textContent = '编辑';
+      els.btnAnnotate.disabled = false;
+    }
+  }
+
+  // ---------- 标注 ----------
+  function addAnnotation() {
+    if (!state.path) { setStatus('请先加载稿件'); return; }
+    var range = window.Ann.rangeFromSelection(els.preview);
+    if (!range) { setStatus('请先在预览区选中要标注的文字'); return; }
+    var type = els.annType.value;
+    var note = prompt('批注内容（可留空）：', '');
+    if (note === null) return;
+    var ann = {
+      id: 'ann_' + Date.now() + '_' + Math.floor(Math.random() * 1e4),
+      type: type,
+      author: els.author.value || 'reviewer',
+      note: note,
+      range: range,
+      status: 'open',
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString()
+    };
+    state.annotations.push(ann);
+    renderPreview();
+    renderAnnList();
+    persistAnnotations();
+    window.getSelection().removeAllRanges();
+    setStatus('已添加 1 条' + typeLabel(type));
+  }
+
+  function typeLabel(t) {
+    return { highlight: '高亮', insert: '增补建议', delete: '删除标记', replace: '替换', comment: '批注' }[t] || t;
+  }
+
+  function renderAnnList() {
+    els.annCount.textContent = state.annotations.length;
+    els.annList.innerHTML = '';
+    state.annotations.forEach(function (a) {
+      var card = document.createElement('div');
+      card.className = 'ann-card ' + (a.status === 'resolved' ? 'resolved' : '');
+      card.setAttribute('data-id', a.id);
+
+      var head = document.createElement('div');
+      head.className = 'ann-head';
+      head.innerHTML = '<span class="ann-badge ann-' + a.type + '">' + typeLabel(a.type) + '</span>' +
+        '<span class="ann-author">' + window.MD.escapeHtml(a.author) + '</span>';
+      card.appendChild(head);
+
+      if (a.range && a.range.text) {
+        var quote = document.createElement('div');
+        quote.className = 'ann-quote';
+        quote.textContent = '"' + a.range.text + '"';
+        card.appendChild(quote);
+      }
+      if (a.note) {
+        var note = document.createElement('div');
+        note.className = 'ann-note';
+        note.textContent = a.note;
+        card.appendChild(note);
+      }
+
+      var ops = document.createElement('div');
+      ops.className = 'ann-ops';
+      var btnResolve = document.createElement('button');
+      btnResolve.textContent = a.status === 'resolved' ? '重新打开' : '标记解决';
+      btnResolve.onclick = function () {
+        a.status = a.status === 'resolved' ? 'open' : 'resolved';
+        a.updated_at = new Date().toISOString();
+        renderAnnList(); persistAnnotations();
+      };
+      var btnGoto = document.createElement('button');
+      btnGoto.textContent = '定位';
+      btnGoto.onclick = function () {
+        setMode('preview');
+        var el = els.preview.querySelector('[data-ann-id="' + a.id + '"]');
+        if (el) { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); el.classList.add('flash'); setTimeout(function () { el.classList.remove('flash'); }, 1200); }
+      };
+      var btnDel = document.createElement('button');
+      btnDel.className = 'danger';
+      btnDel.textContent = '删除';
+      btnDel.onclick = function () {
+        if (!confirm('删除这条标注？')) return;
+        state.annotations = state.annotations.filter(function (x) { return x.id !== a.id; });
+        renderPreview(); renderAnnList(); persistAnnotations();
+      };
+      ops.appendChild(btnGoto); ops.appendChild(btnResolve); ops.appendChild(btnDel);
+      card.appendChild(ops);
+      els.annList.appendChild(card);
+    });
+  }
+
+  // ---------- 查找替换 ----------
+  function toggleFind() {
+    els.findPanel.style.display = els.findPanel.style.display === 'none' ? 'block' : 'none';
+    if (els.findPanel.style.display === 'block') {
+      if (state.mode !== 'edit') setMode('edit');
+      els.findInput.focus();
+    }
+  }
+  function findNext() {
+    var kw = els.findInput.value;
+    if (!kw) return;
+    var v = els.source.value;
+    var from = els.source.selectionEnd || 0;
+    var idx = v.indexOf(kw, from);
+    if (idx === -1) idx = v.indexOf(kw);
+    if (idx === -1) { setStatus('未找到：' + kw); return; }
+    els.source.focus();
+    els.source.setSelectionRange(idx, idx + kw.length);
+    setStatus('已定位：' + kw);
+  }
+  function replaceOne() {
+    var kw = els.findInput.value;
+    if (!kw) return;
+    var v = els.source.value;
+    if (v.slice(els.source.selectionStart, els.source.selectionEnd) === kw) {
+      var rep = els.replaceInput.value;
+      els.source.value = v.slice(0, els.source.selectionStart) + rep + v.slice(els.source.selectionEnd);
+      state.dirty = true;
+      markDirty();
+    }
+    findNext();
+  }
+  function replaceAll() {
+    var kw = els.findInput.value;
+    if (!kw) return;
+    if (!confirm('替换全部 "' + kw + '"？')) return;
+    var before = els.source.value.length;
+    els.source.value = els.source.value.split(kw).join(els.replaceInput.value);
+    var delta = before - els.source.value.length;
+    state.dirty = true; markDirty();
+    setStatus('已替换（长度变化 ' + delta + ' 字符），记得保存');
+    renderPreview();
+  }
+
+  function markDirty() {
+    if (!state.dirty) { state.dirty = true; }
+    els.title.textContent = state.path + ' *';
+  }
+
+  // ---------- 导出 ----------
+  function exportJSON() {
+    if (!state.path) { setStatus('请先加载稿件'); return; }
+    window.location.href = '/api/export/json?path=' + encodeURIComponent(state.path);
+  }
+  function exportMD() {
+    if (!state.path) { setStatus('请先加载稿件'); return; }
+    window.location.href = '/api/export/md?path=' + encodeURIComponent(state.path);
+  }
+
+  // ---------- 上传 / Git / 弹窗 ----------
+  function esc(s) {
+    if (window.MD && window.MD.escapeHtml) return window.MD.escapeHtml(String(s == null ? '' : s));
+    return String(s == null ? '' : s);
+  }
+  function mval(root, sel) { var el = root.querySelector(sel); return el ? el.value : ''; }
+  function msg(root, sel, text) { var el = root.querySelector(sel); if (el) el.textContent = text; }
+
+  function openModal(title, bodyHtml, onOk, okText) {
+    var root = $('modalRoot');
+    root.innerHTML =
+      '<div class="modal-mask"><div class="modal">' +
+      '<div class="modal-head"><span>' + esc(title) + '</span><button class="modal-x" type="button">&times;</button></div>' +
+      '<div class="modal-body">' + bodyHtml + '</div>' +
+      '<div class="modal-foot"><button class="modal-cancel" type="button">取消</button>' +
+      '<button class="modal-ok" type="button">' + esc(okText || '确定') + '</button></div>' +
+      '</div></div>';
+    var mask = root.querySelector('.modal-mask');
+    function close() { root.innerHTML = ''; }
+    root.querySelector('.modal-x').onclick = close;
+    root.querySelector('.modal-cancel').onclick = close;
+    mask.addEventListener('click', function (e) { if (e.target === mask) close(); });
+    root.querySelector('.modal-ok').onclick = function () { if (onOk) onOk(root, close); else close(); };
+    if (onOk === null) { root.querySelector('.modal-cancel').style.display = 'none'; }
+    return close;
+  }
+
+  function openUpload() {
+    var html =
+      '<label>选择文件<input type="file" id="upFile" accept=".md,.markdown,.txt,.json"></label>' +
+      '<label>目标子目录（相对稿件根，可空）<input type="text" id="upDir" placeholder="如 chapters"></label>' +
+      '<label>另存文件名（重命名，留空 = 用原名）<input type="text" id="upRename" placeholder="如 ch01.md"></label>' +
+      '<label class="chk"><input type="checkbox" id="upOver"> 同名文件存在时覆盖</label>' +
+      '<div id="upMsg" class="modal-msg"></div>';
+    openModal('上传稿件 (MD/JSON)', html, function (root, close) {
+      var f = root.querySelector('#upFile').files[0];
+      if (!f) { msg(root, '#upMsg', '请先选择文件'); return; }
+      var fd = new FormData();
+      fd.append('file', f);
+      fd.append('dir', mval(root, '#upDir'));
+      fd.append('rename', mval(root, '#upRename'));
+      fd.append('overwrite', root.querySelector('#upOver').checked ? 'true' : 'false');
+      api('/api/upload', { method: 'POST', body: fd }).then(function (r) { return r.json(); })
+        .then(function (res) { setStatus('已上传 ' + res.path); close(); loadFileList(); })
+        .catch(function (e) { msg(root, '#upMsg', e.message); });
+    }, '上传');
+  }
+
+  function gitStatusPanel() {
+    api('/api/git/status').then(function (r) { return r.json(); }).then(function (d) {
+      if (!d.isRepo) { setStatus('当前稿件目录不是 Git 仓库'); return; }
+      var changes = d.changes || [];
+      var rows = changes.map(function (c) {
+        return '<tr><td>' + esc(c.status) + '</td><td>' + esc(c.file) + '</td></tr>';
+      }).join('') || '<tr><td colspan="2">工作区干净</td></tr>';
+      var recent = (d.recent || '').split('\n').filter(function (x) { return x.trim(); }).map(esc).join('<br>');
+      var html =
+        '<div class="git-line">当前分支：<b>' + esc(d.branch || '') + '</b>　改动 ' + changes.length + ' 个文件</div>' +
+        '<table class="git-table"><thead><tr><th>状态</th><th>文件</th></tr></thead><tbody>' + rows + '</tbody></table>' +
+        (recent ? '<div class="git-log"><b>最近提交</b><br>' + recent + '</div>' : '');
+      openModal('Git 仓库状态', html, null, '关闭');
+    }).catch(function (e) { setStatus('读取 Git 状态失败: ' + e.message); });
+  }
+
+  function openNewBranch() {
+    api('/api/git/branches').then(function (r) { return r.json(); }).then(function (d) {
+      var opts = (d.branches || []).map(function (b) { return '<option value="' + esc(b) + '">' + esc(b) + '</option>'; }).join('');
+      var html =
+        '<label>新分支名<input type="text" id="nbName" placeholder="如 review/ch01"></label>' +
+        '<label>基于<select id="nbFrom"><option value="">当前分支 HEAD</option>' + opts + '</select></label>' +
+        '<label class="chk"><input type="checkbox" id="nbCo" checked> 创建后立即切换过去</label>' +
+        '<div id="nbMsg" class="modal-msg"></div>';
+      openModal('新建 Git 分支', html, function (root, close) {
+        var name = mval(root, '#nbName').trim();
+        if (!name) { msg(root, '#nbMsg', '分支名不能为空'); return; }
+        var body = { name: name, from: mval(root, '#nbFrom'), checkout: root.querySelector('#nbCo').checked };
+        api('/api/git/branch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+          .then(function (r) { return r.json(); }).then(function (res) { setStatus('已创建分支 ' + res.branch); close(); })
+          .catch(function (e) { msg(root, '#nbMsg', e.message); });
+      }, '创建');
+    }).catch(function (e) { setStatus(e.message); });
+  }
+
+  function openCheckout() {
+    api('/api/git/branches').then(function (r) { return r.json(); }).then(function (d) {
+      var opts = (d.branches || []).map(function (b) { return '<option value="' + esc(b) + '">' + esc(b) + '</option>'; }).join('');
+      if (!opts) { setStatus('没有可切换的分支'); return; }
+      var html = '<label>切换到<select id="ckName">' + opts + '</select></label><div id="ckMsg" class="modal-msg"></div>';
+      openModal('切换分支', html, function (root, close) {
+        var name = mval(root, '#ckName');
+        api('/api/git/checkout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: name }) })
+          .then(function (r) { return r.json(); }).then(function () { setStatus('已切换到 ' + name); close(); loadFileList(); })
+          .catch(function (e) { msg(root, '#ckMsg', e.message); });
+      }, '切换');
+    }).catch(function (e) { setStatus(e.message); });
+  }
+
+  function openCommit() {
+    api('/api/git/status').then(function (r) { return r.json(); }).then(function (d) {
+      if (!d.isRepo) { setStatus('当前稿件目录不是 Git 仓库'); return; }
+      var list = d.changes || [];
+      var boxes = list.map(function (c) {
+        return '<label class="chk"><input type="checkbox" class="cmFile" value="' + esc(c.file) + '" checked> ' + esc(c.status) + ' ' + esc(c.file) + '</label>';
+      }).join('') || '<div class="modal-msg">工作区没有改动</div>';
+      var html =
+        '<label>提交信息<textarea id="cmMsg" rows="3" placeholder="如 完成第一章初审"></textarea></label>' +
+        '<label class="chk"><input type="checkbox" id="cmAll" checked> 提交全部改动 (git add -A)</label>' +
+        '<div class="cm-files">' + boxes + '</div><div id="cmErr" class="modal-msg"></div>';
+      openModal('提交变更（分支 ' + (d.branch || '') + '）', html, function (root, close) {
+        var m = mval(root, '#cmMsg').trim();
+        if (!m) { msg(root, '#cmErr', '提交信息不能为空'); return; }
+        var all = root.querySelector('#cmAll').checked;
+        var files = [];
+        if (!all) { root.querySelectorAll('.cmFile:checked').forEach(function (x) { files.push(x.value); }); }
+        api('/api/git/commit', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message: m, all: all, files: files }) })
+          .then(function (r) { return r.json(); }).then(function () { setStatus('已提交'); close(); })
+          .catch(function (e) { msg(root, '#cmErr', e.message); });
+      }, '提交');
+    }).catch(function (e) { setStatus(e.message); });
+  }
+
+  function dispatch(act) {
+    switch (act) {
+      case 'reload': loadFileList(); break;
+      case 'upload': openUpload(); break;
+      case 'new': newFile(); break;
+      case 'save': saveFile(); break;
+      case 'export-json': exportJSON(); break;
+      case 'export-md': exportMD(); break;
+      case 'git-status': gitStatusPanel(); break;
+      case 'git-branch': openNewBranch(); break;
+      case 'git-checkout': openCheckout(); break;
+      case 'git-commit': openCommit(); break;
+    }
+  }
+
+  function setupDropdowns() {
+    [['ddFile', 'ddFileMenu'], ['ddGit', 'ddGitMenu']].forEach(function (pair) {
+      var btn = $(pair[0]), menu = $(pair[1]);
+      if (!btn || !menu) return;
+      btn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        var open = menu.classList.contains('show');
+        document.querySelectorAll('.dd-menu.show').forEach(function (m) { m.classList.remove('show'); });
+        if (!open) menu.classList.add('show');
+      });
+      menu.addEventListener('click', function (e) {
+        var b = e.target.closest('button[data-act]'); if (!b) return;
+        menu.classList.remove('show');
+        dispatch(b.getAttribute('data-act'));
+      });
+    });
+    document.addEventListener('click', function () {
+      document.querySelectorAll('.dd-menu.show').forEach(function (m) { m.classList.remove('show'); });
+    });
+  }
+
+  // ---------- 绑定 ----------
+  function bind() {
+    els.btnLoad.onclick = function () { loadFile(els.fileSel.value); };
+    els.btnNew.onclick = newFile;
+    els.btnSave.onclick = saveFile;
+    els.btnMode.onclick = function () {
+      if (state.mode === 'edit') { renderPreview(); }
+      setMode(state.mode === 'edit' ? 'preview' : 'edit');
+    };
+    els.btnFind.onclick = toggleFind;
+    els.btnCloseFind.onclick = toggleFind;
+    els.btnFindNext.onclick = findNext;
+    els.btnReplace.onclick = replaceOne;
+    els.btnReplaceAll.onclick = replaceAll;
+    els.btnAnnotate.onclick = addAnnotation;
+    els.btnExportJson.onclick = exportJSON;
+    els.btnExportMd.onclick = exportMD;
+    setupDropdowns();
+
+    els.source.addEventListener('input', function () { state.dirty = true; markDirty(); });
+    document.addEventListener('keydown', function (e) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveFile(); }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        if (els.findPanel.style.display === 'none') toggleFind();
+        else els.findInput.focus();
+      }
+    });
+    // 预览区点击标注 -> 选中侧栏对应卡片
+    els.preview.addEventListener('click', function (e) {
+      var id = window.Ann.annIdFromEvent(els.preview, e);
+      if (!id) return;
+      var card = els.annList.querySelector('[data-id="' + id + '"]');
+      if (card) { card.classList.add('active'); card.scrollIntoView({ block: 'nearest' }); setTimeout(function () { card.classList.remove('active'); }, 1200); }
+    });
+    window.addEventListener('beforeunload', function (e) { if (state.dirty) { e.preventDefault(); e.returnValue = ''; } });
+  }
+
+  function init() {
+    cacheEls();
+    bind();
+    setMode('preview');
+    els.findPanel.style.display = 'none';
+    els.source.style.display = 'none';
+    loadFileList().then(function () {
+      var first = els.fileSel.querySelector('option[value]:not([value=""])');
+      if (first) loadFile(first.value);
+    });
+  }
+
+  document.addEventListener('DOMContentLoaded', init);
+})();

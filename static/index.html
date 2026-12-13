@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Just Edit · 在线稿件编辑审阅</title>
+    <link rel="stylesheet" href="css/style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">Just <span>Edit</span></div>
+      <div class="doc-title" id="docTitle">未选择稿件</div>
+      <div class="spacer"></div>
+      <label class="author"
+        >审阅人：<input id="author" type="text" value="me" size="8"
+      /></label>
+      <div class="status" id="status">就绪</div>
+    </header>
+
+    <div class="toolbar">
+      <div class="dropdown">
+        <button class="dd-btn" id="ddFile">文件 ▾</button>
+        <div class="dd-menu" id="ddFileMenu">
+          <button data-act="reload">刷新文件列表</button>
+          <button data-act="upload">上传稿件 (MD/JSON)…</button>
+          <button data-act="new">新建稿件</button>
+          <button data-act="save">保存 (Ctrl+S)</button>
+          <hr />
+          <button data-act="export-json">导出审阅 JSON</button>
+          <button data-act="export-md">导出审阅 MD</button>
+        </div>
+      </div>
+      <div class="dropdown">
+        <button class="dd-btn" id="ddGit">Git ▾</button>
+        <div class="dd-menu" id="ddGitMenu">
+          <button data-act="git-status">查看仓库状态</button>
+          <button data-act="git-branch">新建分支…</button>
+          <button data-act="git-checkout">切换分支…</button>
+          <button data-act="git-commit">提交变更…</button>
+        </div>
+      </div>
+      <span class="divider"></span>
+      <select id="fileSelect" class="grow"></select>
+      <button id="btnLoad">加载</button>
+      <button id="btnNew">新建</button>
+      <span class="divider"></span>
+      <button id="btnSave">保存 (Ctrl+S)</button>
+      <button id="btnMode">编辑</button>
+      <button id="btnFind">查找替换 (Ctrl+F)</button>
+      <span class="divider"></span>
+      <select id="annType" title="标注类型">
+        <option value="comment">批注</option>
+        <option value="highlight">高亮</option>
+        <option value="insert">增补建议</option>
+        <option value="delete">删除标记</option>
+        <option value="replace">替换</option>
+      </select>
+      <button id="btnAnnotate">添加标注</button>
+      <span class="spacer"></span>
+      <button id="btnExportJson">导出 JSON</button>
+      <button id="btnExportMd">导出 MD</button>
+    </div>
+
+    <main class="layout">
+      <section class="editor-area">
+        <div class="find-panel" id="findPanel">
+          <input id="findInput" type="text" placeholder="查找…" />
+          <input id="replaceInput" type="text" placeholder="替换为…" />
+          <button id="btnFindNext">查找下一个</button>
+          <button id="btnReplace">替换</button>
+          <button id="btnReplaceAll">全部替换</button>
+          <button id="btnCloseFind" class="close">×</button>
+        </div>
+        <textarea
+          id="source"
+          class="source"
+          placeholder="在左侧编辑 Markdown 源文…"
+          spellcheck="false"
+        ></textarea>
+        <article id="preview" class="preview markdown-body"></article>
+      </section>
+
+      <aside class="sidebar">
+        <div class="sidebar-head">审阅标注 (<span id="annCount">0</span>)</div>
+        <div class="ann-list" id="annList"></div>
+        <p class="hint">
+          在预览区用鼠标选中文字，选择类型后点"添加标注"。点击正文中的标注可定位到右侧卡片。
+        </p>
+      </aside>
+    </main>
+
+    <div id="modalRoot"></div>
+
+    <script src="js/markdown.js"></script>
+    <script src="js/annotations.js"></script>
+    <script src="js/app.js"></script>
+  </body>
+</html>
