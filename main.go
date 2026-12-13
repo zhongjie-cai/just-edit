@@ -4,10 +4,12 @@ package main
 
 import (
 	"bytes"
+	"embed"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
@@ -437,14 +439,14 @@ func annTypeLabel(t string) string {
 	return t
 }
 
-
 // ---------------- 上传（MD/JSON 到指定目录，支持覆盖 / 重命名） ----------------
 
 // POST /api/upload  multipart/form-data
-//   file      文件本体
-//   dir       目标子目录（相对稿件根，可空）
-//   rename    另存文件名（留空=用原始文件名）
-//   overwrite "true" 时覆盖同名文件，否则返回 409
+//
+//	file      文件本体
+//	dir       目标子目录（相对稿件根，可空）
+//	rename    另存文件名（留空=用原始文件名）
+//	overwrite "true" 时覆盖同名文件，否则返回 409
 func handleUpload(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "POST only")
@@ -726,6 +728,9 @@ func handleGitCommit(w http.ResponseWriter, r *http.Request) {
 
 // ---------------- 启动 ----------------
 
+//go:embed static
+var staticFolder embed.FS
+
 func main() {
 	var addr string
 	flag.StringVar(&rootDir, "root", ".", "稿件根目录：只允许读写该目录下的文件")
@@ -763,13 +768,11 @@ func main() {
 	mux.HandleFunc("/api/git/checkout", handleGitCheckout)
 	mux.HandleFunc("/api/git/commit", handleGitCommit)
 
-	staticDir := "static"
-	if _, err := os.Stat(staticDir); err != nil {
-		if exe, e := os.Executable(); e == nil {
-			staticDir = filepath.Join(filepath.Dir(exe), "static")
-		}
+	static, err := fs.Sub(staticFolder, "static")
+	if err != nil {
+		log.Fatal(err)
 	}
-	mux.Handle("/", http.FileServer(http.Dir(staticDir)))
+	mux.Handle("/", http.FileServer(http.FS(static)))
 
 	srv := &http.Server{
 		Addr:              addr,
