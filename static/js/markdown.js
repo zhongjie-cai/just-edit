@@ -29,9 +29,19 @@
         return '<img src="' + src + '" alt="' + alt + '"' + (title ? ' title="' + title + '"' : '') + '>';
       });
     // 链接 [text](href)
+    // 外链（http/https/mailto/tel/协议相对）新窗口打开；#锚点页内跳转；
+    // 其余相对路径打上 data-md-link，交给 app.js 解析成稿件路径后在预览区打开，
+    // 不再让浏览器拿它去拼 HTTP 服务的根路径（那样必然 404）。
     out = out.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+&quot;([^&]*)&quot;)?\)/g,
       function (m, txt, href, title) {
-        return '<a href="' + href + '" target="_blank" rel="noopener"' + (title ? ' title="' + title + '"' : '') + '>' + txt + '</a>';
+        var t = title ? ' title="' + title + '"' : '';
+        if (/^(?:https?:|mailto:|tel:|\/\/)/i.test(href)) {
+          return '<a href="' + href + '" target="_blank" rel="noopener"' + t + '>' + txt + '</a>';
+        }
+        if (href.charAt(0) === '#') {
+          return '<a href="' + href + '"' + t + '>' + txt + '</a>';
+        }
+        return '<a href="' + href + '" data-md-link="1"' + t + '>' + txt + '</a>';
       });
     // 换行（行尾两个空格 = <br>）
     out = out.replace(/ {2,}$/gm, '<br>');

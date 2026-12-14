@@ -6,7 +6,8 @@
     path: '',
     annotations: [],
     dirty: false,
-    mode: 'preview' // preview | edit
+    mode: 'preview', // preview | edit
+    fileList: [] // 下拉里的稿件路径（后端已按路径排序），供「上一个 / 下一个」与相对链接校验用
   };
 
   // Git 凭据状态：用户名 / host 等可公开信息。密码与令牌从不进浏览器存储，
@@ -22,6 +23,8 @@
 
   function cacheEls() {
     els.fileSel = $('fileSelect');
+    els.btnPrevFile = $('btnPrevFile');
+    els.btnNextFile = $('btnNextFile');
     els.btnLoad = $('btnLoad');
     els.btnNew = $('btnNew');
     els.btnSave = $('btnSave');
@@ -193,6 +196,7 @@
   function loadFileList() {
     return api('/api/files').then(function (r) { return r.json(); }).then(function (data) {
       var files = data.files || [];
+      state.fileList = files.map(function (f) { return f.path; });
       els.fileSel.innerHTML = '';
       var ph = document.createElement('option');
       ph.value = ''; ph.textContent = '选择稿件…';
@@ -202,8 +206,31 @@
         o.value = f.path; o.textContent = f.path;
         els.fileSel.appendChild(o);
       });
+      updateFileNav();
+      els.fileSel.value = state.path; // 列表刷新后把当前稿件重新选上（刷新前已加载的稿件不丢）
       setStatus('共 ' + files.length + ' 个稿件');
     });
+  }
+
+  // 上一个 / 下一个：按后端返回的顺序（路径字典序）在列表里走一步。
+  // 两端到头就把按钮置灰，省得用户点了没反应。
+  function updateFileNav() {
+    var i = state.path ? state.fileList.indexOf(state.path) : -1;
+    var last = state.fileList.length - 1;
+    if (els.btnPrevFile) els.btnPrevFile.disabled = i < 1;
+    if (els.btnNextFile) els.btnNextFile.disabled = last < 0 || i >= last;
+  }
+
+  function stepFile(delta) {
+    if (!state.fileList.length) { setStatus('没有可切换的稿件'); return; }
+    var i = state.path ? state.fileList.indexOf(state.path) : -1;
+    var j = i < 0 ? (delta > 0 ? 0 : state.fileList.length - 1) : i + delta;
+    if (j < 0 || j >= state.fileList.length) {
+      setStatus(delta > 0 ? '已经是最后一个稿件' : '已经是第一个稿件');
+      return;
+    }
+    if (state.dirty && !confirm('当前稿件有未保存改动，切换后会丢失，继续？')) return;
+    loadFile(state.fileList[j]);
   }
 
   function loadFile(path) {
@@ -221,9 +248,10 @@
         state.annotations = a.annotations || [];
         renderPreview();
         renderAnnList();
+        updateFileNav();
         setStatus('已加载 ' + state.annotations.length + ' 条标注');
       })
-      .catch(function (e) { setStatus('加载失败: ' + e.message); });
+      .catch(function (e) { updateFileNav(); setStatus('加载失败: ' + e.message); });
   }
 
   function saveFile() {
@@ -254,6 +282,72 @@
     api('/api/file?path=' + encodeURIComponent(name), {
       method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: '# ' + name + '\n\n'
     }).then(function () { return loadFileList(); }).then(function () { return loadFile(name); });
+  }
+
+  // ---------- 预览区里的相对链接：解析成稿件路径后就地打开 ----------
+  // 渲染器把相对链接标成 <a data-md-link>（见 markdown.js），这里负责把 href 按
+  // 当前稿件所在目录解析成 root 内的相对路径，再走正常的 loadFile 流程 —— 于是
+  // [第二章](ch02.md)、[上一节](../index.md)、[子篇](parts/a.md) 都会切稿件，
+  // 而不是让浏览器去请求 http://服务地址/ch02.md（必然 404）。
+  var DOC_EXT = /\.(?:md|markdown|txt)$/i;
+
+  function decodeHref(h) {
+    try { return decodeURIComponent(h); } catch (e) { return h; }
+  }
+
+  // 手工消掉 . 与 ..：base 是当前稿件路径，href 是相对路径。
+  function resolveDocPath(base, href) {
+    var parts = base.indexOf('/') >= 0 ? base.slice(0, base.lastIndexOf('/')).split('/') : [];
+    var segs = href.split('/');
+    for (var k = 0; k < segs.length; k++) {
+      var s = segs[k];
+      if (s === '' || s === '.') continue;
+      if (s === '..') { parts.pop(); continue; }
+      parts.push(s);
+    }
+    return parts.join('/');
+  }
+
+  // 锚点：渲染器给的 id 是 h-<行号>（#h-3），所以正文里的 #h-N 能跳；
+  // 按标题文字生成的锚点本工具不生成，找不到就在状态栏说明。
+  function scrollToAnchor(hash) {
+    if (!hash) return;
+    var nodes = els.preview.querySelectorAll('[id]');
+    for (var k = 0; k < nodes.length; k++) {
+      if (nodes[k].id === hash) { nodes[k].scrollIntoView({ block: 'start' }); return; }
+    }
+    setStatus('没找到锚点：#' + hash);
+  }
+
+  function openRelativeLink(raw) {
+    var href = (raw || '').trim();
+    if (!href) return;
+    if (!state.path) { setStatus('先加载一个稿件，才能解析相对链接'); return; }
+
+    var hash = '';
+    var hi = href.indexOf('#');
+    if (hi >= 0) { hash = href.slice(hi + 1); href = href.slice(0, hi); }
+    href = href.split('?')[0];
+    if (href.indexOf('\\') >= 0) href = href.replace(/\\/g, '/'); // 有人爱写 Windows 风格路径
+    href = decodeHref(href);
+
+    // 以 / 开头按稿件根目录的绝对路径处理，其余相对当前稿件所在目录
+    var target = href.charAt(0) === '/' ? href.replace(/^\/+/, '') : resolveDocPath(state.path, href);
+    if (!target) { scrollToAnchor(hash); return; }          // 只写了 #锚点：页内跳转
+    if (target === state.path) { scrollToAnchor(hash); return; }
+    if (!DOC_EXT.test(target)) { setStatus('链接不是稿件文件：' + target); return; }
+
+    function go() {
+      if (state.dirty && !confirm('当前稿件有未保存改动，打开「' + target + '」会丢失，继续？')) return;
+      loadFile(target).then(function () { if (hash) scrollToAnchor(hash); });
+    }
+    // 只在服务器列出的稿件里找，越界路径（..、绝对路径）自然进不了列表
+    if (state.fileList.indexOf(target) >= 0) { go(); return; }
+    setStatus('正在确认链接目标：' + target);
+    loadFileList().then(function () {
+      if (state.fileList.indexOf(target) < 0) { setStatus('链接指向的稿件不存在：' + target); return; }
+      go();
+    });
   }
 
   // ---------- 渲染 ----------
@@ -756,6 +850,8 @@
   // ---------- 绑定 ----------
   function bind() {
     els.btnLoad.onclick = function () { loadFile(els.fileSel.value); };
+    els.btnPrevFile.onclick = function () { stepFile(-1); };
+    els.btnNextFile.onclick = function () { stepFile(1); };
     els.btnNew.onclick = newFile;
     els.btnSave.onclick = saveFile;
     els.btnMode.onclick = function () {
@@ -781,8 +877,10 @@
         else els.findInput.focus();
       }
     });
-    // 预览区点击标注 -> 选中侧栏对应卡片
+    // 预览区点击：先认稿件内跳转（相对链接），否则认标注 -> 选中侧栏对应卡片
     els.preview.addEventListener('click', function (e) {
+      var link = e.target.closest ? e.target.closest('a[data-md-link]') : null;
+      if (link) { e.preventDefault(); openRelativeLink(link.getAttribute('href')); return; }
       var id = window.Ann.annIdFromEvent(els.preview, e);
       if (!id) return;
       var card = els.annList.querySelector('[data-id="' + id + '"]');
