@@ -90,9 +90,7 @@ func resolve(rel string) (string, error) {
 	if rel == "" {
 		return "", fmt.Errorf("empty path")
 	}
-	if strings.HasPrefix(rel, "/") {
-		rel = rel[1:]
-	}
+	rel = strings.TrimPrefix(rel, "/")
 	abs := filepath.Clean(filepath.Join(rootDir, rel))
 	rp, err := filepath.Abs(rootDir)
 	if err != nil {
@@ -613,6 +611,14 @@ func runCredentialHelper(argv []string) int {
 		if k, v, ok := strings.Cut(line, "="); ok {
 			fields[strings.TrimSpace(k)] = strings.TrimSpace(v)
 		}
+	}
+	// Scan 退出可能是因为出错，而不是正常读到结尾（管道提前关闭、行超过 64 KiB 等）。
+	// 必须查这一次 sc.Err()：读坏了就意味着 fields 可能不完整（比如 host 没读全），
+	// 这时凭据照发出去有外泄风险，所以宁可不作答、非零退出，让 git 报错，
+	// 错误会经 runGitAuth 的 stderr 回传到前端弹窗。
+	if err := sc.Err(); err != nil {
+		fmt.Fprintf(os.Stderr, "just-edit credential helper: 读取 git 输入失败: %v\n", err)
+		return 1
 	}
 	if mode != "get" {
 		return 0 // 不持久化、不擦除：内存态凭据由本服务自己管理

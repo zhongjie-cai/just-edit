@@ -263,6 +263,9 @@ just-edit/
    前一条 `-c` 会清空机器上已配的助手（例如 Git Credential Manager），否则它会抢先应答，
    网页里填的账号就被机器上已存的账号顶掉；后一条让本程序应答，`get` 时吐回凭据，
    `store` / `erase` 一律忽略，所以任何东西都不会被持久化。
+   读 git 送来的键值时若 `bufio.Scanner` 报错（管道提前关闭、单行超过 64 KiB 之类），助手会写一行
+   stderr 并以非零码退出：宁可让 git 报「unable to read credential from credentials helper」，
+   也不会拿着可能残缺的 `host` 去应答。
 3. 凭据通过**子进程环境变量**（`JUST_EDIT_GIT_USER` / `JUST_EDIT_GIT_PASS` / `JUST_EDIT_GIT_HOST`）传给
    助手子进程，不出现在命令行参数里；限定了 host 时，凭据不会被发往别的站点。
 4. 所有 git 调用都带 `GIT_TERMINAL_PROMPT=0`：git 绝不会卡在服务器终端的账号 / 密码提示上，缺凭据就直接报错。
