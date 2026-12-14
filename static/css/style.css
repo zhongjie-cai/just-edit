@@ -160,3 +160,24 @@ body {
 .git-log { margin-top: 12px; font-size: 12px; color: #555; line-height: 1.7; }
 .cm-files { max-height: 220px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; padding: 8px; }
 .cm-files .chk { margin-bottom: 4px; }
+
+/* Git 凭据（登录）与远端操作 */
+.modal-note {
+  font-size: 12px; color: var(--muted); line-height: 1.6;
+  background: #f7f8fa; border: 1px solid var(--line); border-radius: 6px;
+  padding: 8px 10px; margin-bottom: 12px;
+}
+.modal-row { display: flex; align-items: flex-end; gap: 8px; margin-bottom: 10px; }
+.modal-row label { margin-bottom: 0; }
+.modal-row label.grow { flex: 1; }
+.modal-row button {
+  font-size: 13px; padding: 7px 12px; border-radius: 6px;
+  border: 1px solid var(--line); background: #fff; cursor: pointer; white-space: nowrap;
+}
+pre.git-out {
+  white-space: pre-wrap; word-break: break-word;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 12px; line-height: 1.6;
+  background: #f7f8fa; border: 1px solid var(--line); border-radius: 6px;
+  padding: 10px 12px; margin: 0; max-height: 340px; overflow: auto;
+}

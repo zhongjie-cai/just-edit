@@ -9,6 +9,10 @@
     mode: 'preview' // preview | edit
   };
 
+  // Git 凭据状态：用户名 / host 等可公开信息。密码与令牌从不进浏览器存储，
+  // 只在弹窗输入框里短暂存在，保存后交由服务器持有（服务器也只放内存）。
+  var gitCred = { configured: false, username: '', host: '', source: '' };
+
   var els = {};
   function $(id) { return document.getElementById(id); }
   function q(sel) { return document.querySelector(sel); }
@@ -406,6 +410,163 @@
     }).catch(function (e) { setStatus(e.message); });
   }
 
+  // ---------- Git 凭据（手动登录）与远端操作 ----------
+  function refreshGitCred() {
+    return api('/api/git/cred-status').then(function (r) { return r.json(); })
+      .then(function (d) { if (d) gitCred = d; })
+      .catch(function () {});
+  }
+
+  function credHintHtml() {
+    if (gitCred.configured) {
+      return '<div class="git-line">当前凭据：<b>' + esc(gitCred.username) + '</b>' +
+        (gitCred.host ? ' @ ' + esc(gitCred.host) : '') +
+        '　来源：' + (gitCred.source === 'env' ? '环境变量' : '服务器内存') + '</div>';
+    }
+    return '<div class="git-line">未设置凭据：公开远端或已配好 ssh-agent 的 SSH 远端可直接操作；私有 HTTPS 远端请先「Git 登录」。</div>';
+  }
+
+  function showGitResult(title, text) {
+    openModal(title, '<pre class="git-out">' + esc(text || '（无输出）') + '</pre>', null, '关闭');
+  }
+
+  function loadGitRemotes(cb) {
+    api('/api/git/remotes').then(function (r) { return r.json(); })
+      .then(function (d) { cb((d && d.remotes) || []); })
+      .catch(function (e) { setStatus(e.message); });
+  }
+
+  function remoteOptions(remotes) {
+    return remotes.map(function (m) {
+      return '<option value="' + esc(m.name) + '">' + esc(m.name) + ' — ' + esc(m.url || '') + '</option>';
+    }).join('');
+  }
+
+  function openGitAuth() {
+    loadGitRemotes(function (remotes) {
+      var html = credHintHtml() +
+        '<label>用户名（GitHub 用户名 / 邮箱）<input type="text" id="gaUser" placeholder="如 octocat" autocomplete="off"></label>' +
+        '<label>密码或 Personal Access Token<input type="password" id="gaPass" placeholder="建议用最小权限 token" autocomplete="new-password"></label>' +
+        '<label>限定 host（可空 = 对所有 host 生效）<input type="text" id="gaHost" placeholder="如 github.com"></label>' +
+        '<div class="modal-note" id="gaNote">凭据只存在于本页标签与服务器进程内存：<b>不写入磁盘、不写 .git/config</b>；重启服务或点「清除」即失效。</div>' +
+        '<div class="modal-row"><label class="grow">测试远端<select id="gaRemote">' + remoteOptions(remotes) + '</select></label>' +
+        '<button type="button" id="gaTest">测试登录</button>' +
+        '<button type="button" id="gaClear">清除凭据</button></div>' +
+        '<div id="gaMsg" class="modal-msg"></div>';
+      openModal('Git 登录（凭据）', html, function (root, close) {
+        var user = mval(root, '#gaUser').trim();
+        var pass = mval(root, '#gaPass');
+        if (!user || !pass) { msg(root, '#gaMsg', '用户名与密码 / Token 都不能为空'); return; }
+        api('/api/git/cred', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: user, password: pass, host: mval(root, '#gaHost').trim() })
+        }).then(function (r) { return r.json(); }).then(function (d) {
+          gitCred = d;
+          setStatus('已加载 Git 凭据：' + d.username);
+          close();
+        }).catch(function (e) { msg(root, '#gaMsg', e.message); });
+      }, '保存');
+
+      var test = document.getElementById('gaTest');
+      if (test) test.onclick = function () {
+        var remote = mval(document, '#gaRemote');
+        if (!remote) { msg(document, '#gaMsg', '没有可测试的远端（该仓库未配置 git remote）'); return; }
+        test.disabled = true; test.textContent = '测试中…';
+        msg(document, '#gaMsg', '');
+        api('/api/git/ls-remote', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ remote: remote })
+        }).then(function (r) { return r.json(); }).then(function (d) {
+          var list = d.branches || [];
+          var note = document.getElementById('gaNote');
+          if (note) note.innerHTML = '登录成功：远端 <b>' + esc(remote) + '</b> 上有 ' + list.length + ' 个分支：' +
+            esc(list.slice(0, 8).join(', ')) + (list.length > 8 ? ' …' : '');
+          setStatus('凭据可用（' + remote + '）');
+        }).catch(function (e) { msg(document, '#gaMsg', '登录失败：' + e.message); })
+          .then(function () { test.disabled = false; test.textContent = '测试登录'; });
+      };
+
+      var clear = document.getElementById('gaClear');
+      if (clear) clear.onclick = function () {
+        api('/api/git/cred-clear', { method: 'POST' }).then(function (r) { return r.json(); })
+          .then(function (d) {
+            gitCred = { configured: false, username: '', host: '', source: '' };
+            var line = document.querySelector('.git-line');
+            if (line) line.textContent = (d && d.note) || '凭据已清除';
+            setStatus('已清除 Git 凭据');
+          })
+          .catch(function (e) { msg(document, '#gaMsg', e.message); });
+      };
+    });
+  }
+
+  function openFetch() {
+    loadGitRemotes(function (remotes) {
+      if (!remotes.length) { setStatus('该仓库没有配置远端 (git remote)'); return; }
+      var html = credHintHtml() +
+        '<label>远端<select id="ftRemote">' + remoteOptions(remotes) + '</select></label>' +
+        '<label class="chk"><input type="checkbox" id="ftPrune"> 同时清理已删除的远端分支 (--prune)</label>' +
+        '<div id="ftMsg" class="modal-msg"></div>';
+      openModal('抓取 (git fetch)', html, function (root, close) {
+        var body = { remote: mval(root, '#ftRemote'), prune: root.querySelector('#ftPrune').checked };
+        setStatus('正在抓取…');
+        api('/api/git/fetch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+          .then(function (r) { return r.json(); })
+          .then(function (d) { close(); setStatus('已抓取'); showGitResult('git fetch 输出', d.output); })
+          .catch(function (e) { msg(root, '#ftMsg', e.message); });
+      }, '抓取');
+    });
+  }
+
+  function openPull() {
+    loadGitRemotes(function (remotes) {
+      if (!remotes.length) { setStatus('该仓库没有配置远端 (git remote)'); return; }
+      var html = credHintHtml() +
+        '<label>远端<select id="plRemote">' + remoteOptions(remotes) + '</select></label>' +
+        '<label>分支（留空 = 该远端的默认分支）<input type="text" id="plBranch" placeholder="如 main"></label>' +
+        '<label class="chk"><input type="checkbox" id="plRebase"> 以 rebase 方式拉取 (git pull --rebase)</label>' +
+        '<div class="modal-note">拉取会改写稿件文件；若编辑器里有未保存内容，请先保存。</div>' +
+        '<div id="plMsg" class="modal-msg"></div>';
+      openModal('拉取 (git pull)', html, function (root, close) {
+        if (state.dirty && !confirm('当前稿件有未保存改动，拉取后会被覆盖，继续？')) return;
+        var body = { remote: mval(root, '#plRemote'), branch: mval(root, '#plBranch').trim(), rebase: root.querySelector('#plRebase').checked };
+        setStatus('正在拉取…');
+        api('/api/git/pull', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+          .then(function (r) { return r.json(); })
+          .then(function (d) {
+            close(); setStatus('已拉取');
+            showGitResult('git pull 输出', d.output);
+            loadFileList().then(function () { if (state.path) loadFile(state.path); });
+          })
+          .catch(function (e) { msg(root, '#plMsg', e.message); });
+      }, '拉取');
+    });
+  }
+
+  function openPush() {
+    Promise.all([
+      api('/api/git/remotes').then(function (r) { return r.json(); }),
+      api('/api/git/status').then(function (r) { return r.json(); })
+    ]).then(function (res) {
+      var remotes = (res[0] && res[0].remotes) || [];
+      var st = res[1] || {};
+      if (!remotes.length) { setStatus('该仓库没有配置远端 (git remote)'); return; }
+      var html = credHintHtml() +
+        '<label>远端<select id="psRemote">' + remoteOptions(remotes) + '</select></label>' +
+        '<label>分支（留空 = 当前分支）<input type="text" id="psBranch" placeholder="' + esc(st.branch || '当前分支') + '"></label>' +
+        '<label class="chk"><input type="checkbox" id="psUp"> 建立上游跟踪 (--set-upstream)</label>' +
+        '<div id="psMsg" class="modal-msg"></div>';
+      openModal('推送 (git push)', html, function (root, close) {
+        var body = { remote: mval(root, '#psRemote'), branch: mval(root, '#psBranch').trim(), setUpstream: root.querySelector('#psUp').checked };
+        setStatus('正在推送…');
+        api('/api/git/push', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+          .then(function (r) { return r.json(); })
+          .then(function (d) { close(); setStatus('已推送'); showGitResult('git push 输出', d.output); })
+          .catch(function (e) { msg(root, '#psMsg', e.message); });
+      }, '推送');
+    }).catch(function (e) { setStatus(e.message); });
+  }
+
   function dispatch(act) {
     switch (act) {
       case 'reload': loadFileList(); break;
@@ -418,6 +579,10 @@
       case 'git-branch': openNewBranch(); break;
       case 'git-checkout': openCheckout(); break;
       case 'git-commit': openCommit(); break;
+      case 'git-auth': openGitAuth(); break;
+      case 'git-fetch': openFetch(); break;
+      case 'git-pull': openPull(); break;
+      case 'git-push': openPush(); break;
     }
   }
 
@@ -486,6 +651,7 @@
     setMode('preview');
     els.findPanel.style.display = 'none';
     els.source.style.display = 'none';
+    refreshGitCred();
     loadFileList().then(function () {
       var first = els.fileSel.querySelector('option[value]:not([value=""])');
       if (first) loadFile(first.value);

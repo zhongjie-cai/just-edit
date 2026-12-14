@@ -34,3 +34,6 @@ go.work.sum
 
 # Program files
 .just-edit/
+just-edit.exe
+just-edit
+just-edit.*.tar
