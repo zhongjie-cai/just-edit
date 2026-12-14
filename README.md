@@ -112,7 +112,7 @@ docker run -d --name just-edit -p 8080:8080 \
   -v /srv/books:/opt/data -v /srv/frp/frpc.toml:/opt/frpc.toml:ro \
   just-edit:1.0.0 -root /opt/data -addr 0.0.0.0:8080 -frpc-config /opt/frpc.toml
 
-# 离线分发：导出镜像归档（仓库里的 just-edit.v1.0.0.tar 就是这种 blobs/ 布局的镜像包）
+# 离线分发：导出镜像归档，换机器用 docker load 读入
 docker save -o just-edit.v1.0.0.tar just-edit:1.0.0
 ```
 
@@ -143,9 +143,8 @@ just-edit/                 全部 .go 都在同一个 package main，按职责�
     js/app.js            交互装配：加载/编辑/查找替换/标注/导出/新建/上传/Git（登录 + fetch/pull/push）/frp 状态
 ```
 
-单二进制的目标不变，所以拆分只在同一个 `package main` 内部按职责切文件（没有子包、没有内部 API 边界，
-跨文件直接引用）：`main.go` 只留「启动 + 路由」，接口实现按稿件 / 标注 / Git / frp 四块分文件，
-共享的小工具在 `util.go`，平台相关的子进程兜底用 build tag 分文件。
+所有 `.go` 文件都在同一个 `package main` 里按职责分文件（没有子包、没有内部 API 边界）：
+加接口时路由在 `main.go` 注册，实现放对应职责的文件；跨平台的子进程处理用 build tag 分文件。
 
 ## 安全与限制
 
@@ -214,10 +213,9 @@ just-edit/                 全部 .go 都在同一个 package main，按职责�
   只对当前浏览器 + 站点生效，不写服务器、不进稿件目录；`index.html` 里有几行预涂脚本，
   在样式生效前就把 `data-theme` 打上，避免刷新时闪一下另一种配色。存储不可用（隐私模式）时退回跟随系统。
 - 深色下五种审阅标注改用半透明色块（`rgba(...)`），正文文字仍用主题前景色，保证高亮 / 增补 / 删除 / 替换 / 批注都可读。
-- **改样式时请注意**：每个 `button` / `input` / `select` 都显式写了 `color`（并有全局兜底规则）。
-  只设背景不设文字色时，深色模式的浏览器会拿原生控件的浅色文字去配我们的浅底，
-  出现"只见按钮框、看不见文字"（Git 状态弹窗、Git 登录弹窗里的按钮就是这么坏的）。
-  新增控件请继续用变量（`var(--panel)` + `var(--ink)`），别写死 `#fff`。
+- **改样式时请注意**：每个 `button` / `input` / `select` 都要显式写 `color`（已有全局兜底规则）。
+  只设背景不设文字色时，深色模式的浏览器会拿原生控件的浅色文字去配浅底，出现"只见按钮框、看不见文字"。
+  新增控件一律用变量（`var(--panel)` + `var(--ink)`），不要写死 `#fff`。
 
 主要配色变量：`--bg` `--panel` `--panel-2` `--hover` `--line` `--ink` `--ink-soft` `--muted`
 `--accent` `--accent-ink`（实心按钮上的文字）`--danger` `--paper` `--source-bg` `--code-bg`
@@ -261,7 +259,7 @@ just-edit/                 全部 .go 都在同一个 package main，按职责�
 - 启动时自动探测 `-root` 是否位于 git 工作树内（`git rev-parse --is-inside-work-tree`），
   日志会打印 `gitRepo: true/false`；`-root` 是仓库的**子目录**同样算 true。
 - 若是仓库，顶栏 Git 菜单可用；若否，相关操作会提示“当前稿件目录不是 Git 仓库”。
-- 建议把 `.just-edit/` 加入 `.gitignore`（本仓 `.gitignore` 已包含），避免标注文件混入稿件提交。
+- 建议把 `.just-edit/` 加入 `.gitignore`，避免标注文件混入稿件提交。
 
 ## Git 登录与凭据
 
@@ -293,9 +291,6 @@ just-edit/                 全部 .go 都在同一个 package main，按职责�
    前一条 `-c` 会清空机器上已配的助手（例如 Git Credential Manager），否则它会抢先应答，
    网页里填的账号就被机器上已存的账号顶掉；后一条让本程序应答，`get` 时吐回凭据，
    `store` / `erase` 一律忽略，所以任何东西都不会被持久化。
-   读 git 送来的键值时若 `bufio.Scanner` 报错（管道提前关闭、单行超过 64 KiB 之类），助手会写一行
-   stderr 并以非零码退出：宁可让 git 报「unable to read credential from credentials helper」，
-   也不会拿着可能残缺的 `host` 去应答。
 3. 凭据通过**子进程环境变量**（`JUST_EDIT_GIT_USER` / `JUST_EDIT_GIT_PASS` / `JUST_EDIT_GIT_HOST`）传给
    助手子进程，不出现在命令行参数里；限定了 host 时，凭据不会被发往别的站点。
 4. 所有 git 调用都带 `GIT_TERMINAL_PROMPT=0`：git 绝不会卡在服务器终端的账号 / 密码提示上，缺凭据就直接报错。
@@ -314,8 +309,7 @@ just-edit/                 全部 .go 都在同一个 package main，按职责�
 ## frp 隧道（可选）
 
 服务只在内网监听、要靠 frp 发布出去时，可以让它顺手把 frp 客户端带起来：
-`-frpc-config /path/to/frpc.toml`，或环境变量 `JUST_EDIT_FRPC_CONFIG=/path/to/frpc.toml`。
-留空 = 完全不启用，行为与以前完全一致。
+`-frpc-config /path/to/frpc.toml`，或环境变量 `JUST_EDIT_FRPC_CONFIG=/path/to/frpc.toml`。留空 = 不启用。
 
 ### 启动时发生了什么
 
@@ -336,41 +330,19 @@ just-edit/                 全部 .go 都在同一个 package main，按职责�
 
 ### 退出时不留孤儿隧道（Linux / 容器）
 
-frpc 是本进程的**子进程**。Linux 下有两条路，正好覆盖「正常退出」和「被强杀」两种情况：
+frpc 是本进程的子进程。Linux 下有两层保证，覆盖「正常退出」与「被强杀」两种情况：
 
-1. **信号（主动收）**：SIGINT / SIGTERM（Ctrl+C、`docker stop`、systemd）/ SIGHUP（终端断开）
-   → 先给 frpc 发 **SIGTERM**（frpc 自己处理它，隧道干净断开，frps 侧不会留半开连接），
-   2 秒内没退再 `Kill`。两条都会等 `cmd.Wait` 返回才写日志，所以
-   `frpc terminated by SIGTERM (pid …)` 代表真的收干净了，不是「我发过信号」。
+1. **信号（主动收）**：收到 SIGINT / SIGTERM（Ctrl+C、`docker stop`、systemd）/ SIGHUP（终端断开）后，
+   先给 frpc 发 **SIGTERM**（frpc 自己处理它，隧道干净断开，frps 侧不会留半开连接），2 秒内没退再 `Kill`。
+   日志里的 `frpc terminated by SIGTERM (pid …)` 表示子进程已确认退出。
 2. **内核兜底（PDEATHSIG）**：拉起 frpc 时设 `prctl(PR_SET_PDEATHSIG, SIGTERM)`，主进程一消失
-   （**`kill -9`、OOM killer、崩溃**都算，这时我们的代码一行都跑不到）内核就立刻给 frpc 发 SIGTERM。
-   坑在于 PDEATHSIG 盯的是**创建子进程的那个线程**，而 Go 运行时会回收空闲线程 ——
-   所以 fork 放在一个 `runtime.LockOSThread()` 且永不退出的 goroutine 上
-   （代价是常驻一个 parked 线程），否则隧道可能在我们还活得好好的时候被误杀。
-3. 服务自身起不来也收：端口被占导致 `ListenAndServe` 直接失败时，先收 frpc 再退出，
-   不会留下「服务没起来、隧道却在跑」。
+   （`kill -9`、OOM killer、崩溃都算）内核就立刻给 frpc 发 SIGTERM。实现细节见 `frpc_guard_linux.go`。
+3. 服务自身启动失败（例如端口被占）时也会先收 frpc 再退出，不会留下「服务没起来、隧道却在跑」。
 
 `/api/frp/status` 的 `guard` 字段说明当前兜底强度：`pdeathsig`（Linux，含第 2 条）/ `signals-only`（其它平台）。
-
-**Windows / macOS 不做额外兜底**（按当前需求）：只有第 1、3 条生效，所以直接强杀主进程
-（`taskkill /F`、`Stop-Process -Force`、关掉控制台窗口）仍可能留下 frpc，
-需要手工清理：`taskkill /IM frpc.exe /F`。
-
-实测（alpine 3.25 容器里跑 linux 版二进制，配一个假 frpc 脚本，只看进程生死；`guard` 报 `pdeathsig`）：
-
-| 场景 | frpc 结果 | 依据 |
-| --- | --- | --- |
-| SIGTERM（等价 Ctrl+C / `docker stop`） | 被收掉 | `frpc terminated by SIGTERM (pid …)`，3 秒后 `ps` 里父子都没了 |
-| 自身启动失败（端口被占） | 被收掉 | `http server stopped: …` → `frpc terminated by SIGTERM (pid …)` |
-| `kill -9`（代码一行都跑不到） | 被内核收掉 | PDEATHSIG；4 秒后 `ps` 里没有 frpc |
-| 主进程正常运行 30 秒以上 | 不被误杀 | PDEATHSIG 没有提前触发（锁定线程的做法有效） |
-
-顺带修掉一个跨平台缺陷：日志管道原先用 `io.Pipe`，而 `os/exec` 不会替我们关它的写入端，
-frpc 退出后读端永远等不到 EOF，`cmd.Wait` 就一直不执行 —— 状态卡在 `running: true` / `phase: connecting`，
-`frpc exited` 也不打。换成自建的 `os.Pipe` 并在启动之后关掉本进程这份写端，
-实测外部杀掉 frpc 后 1 秒内 `/api/frp/status` 就变成 `phase: "exited"` / `running: false`。
-
-版本升级前就已经存在的孤儿 frpc 不会被自动清理（新版本只保证以后不留）：Linux `pkill frpc`。
+Windows / macOS 不做额外兜底，只有第 1、3 条生效：直接强杀主进程（`taskkill /F`、`Stop-Process -Force`）
+仍可能留下 frpc，需要手工清理 `taskkill /IM frpc.exe /F`；本版本之前遗留的孤儿 frpc 也不会自动清理，
+Linux 下用 `pkill frpc`。
 
 ### 状态接口与顶栏徽标
 
@@ -415,18 +387,17 @@ frpc 退出后读端永远等不到 EOF，`cmd.Wait` 就一直不执行 —— �
 `frp 已退出` / `frp 未安装` / `frp 配置无效`，点它可以看完整详情与最近 25 行 frpc 日志。
 
 连线判定的依据是 frpc 自己的日志行（`login to server success`、`proxy added: [...]`、
-`[...] start proxy success`、`connect to server error`），这套标记在 frpc 0.71.0 上实测确认过。
+`[...] start proxy success`、`connect to server error`），按 frpc 0.7x 的输出格式实现。
 若 frpc 配置里带 `webServer.addr` / `webServer.port`（旧版叫 `adminAddr` / `adminPort`），状态里会多出
-`admin`：本服务会去调 frpc 自身的 `GET /api/status`。注意 **frpc 0.7x 该接口实测返回 `{}`**，
-所以 `status` 为空、连线仍以日志判断为准；较老的 frpc 才有 per-proxy 的 `lastErr` / 流量。
+`admin`：本服务会去调 frpc 自身的 `GET /api/status`。frpc 0.7x 的该接口只返回 `{}`，所以 `status` 为空、
+连线仍以日志判断为准；较老的 frpc 才会给出 per-proxy 的 `lastErr` / 流量。
 
 ### 注意
 
 - frpc 配置里通常有 `auth.token`、代理的 `secretKey`：这些值不会出现在 `/api/frp/status`、前端或日志里
   （`token=` / `secretKey=` / `password=` 以及 URL 内嵌凭据都会被改写成 `***`）。
   本服务也不会去读 frpc 的 `/api/config`——那个接口会把完整配置连 token 一起吐出来。
-- 别把 `frpc.toml` 放进 `-root` 里面，否则它会被稿件接口当文件读到。仓库目录里的 `frpc.toml` / `frpc.exe`
-  已在 `.gitignore` 中。
+- 别把 `frpc.toml` 放进 `-root` 里面，否则它会被稿件接口当文件读到。
 - 给 frpc 开 `webServer` 时把 `webServer.addr` 保持 `127.0.0.1`，别把管理端口暴露到公网。
 - 改 frpc 配置要重启服务才生效（本程序不做配置热加载）。
 
