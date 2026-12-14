@@ -1,17 +1,85 @@
+/* ============================================================
+   配色：全部走 CSS 变量，浅色在 :root，深色在 [data-theme="dark"]。
+   data-theme 由 app.js（以及 index.html 里的预涂脚本）写在 <html> 上：
+   "跟随系统" 时由 JS 解析 prefers-color-scheme 后落成 light / dark 之一。
+   每个控件都显式写 color，避免浏览器在深色模式下用原生控件文字色
+   盖出"白底白字"（只见按钮框、看不见文字）。
+   ============================================================ */
 :root {
+  color-scheme: light;
   --bg: #f4f5f7;
   --panel: #ffffff;
+  --panel-2: #f7f8fa;
+  --hover: #f2f5ff;
   --line: #e2e5ea;
   --ink: #1f2328;
+  --ink-soft: #444c56;
   --muted: #6b7280;
   --accent: #2f6fed;
+  --accent-ink: #ffffff; /* 实心主按钮上的文字 */
+  --danger: #c0392b;
+  --danger-line: #f3c9c4;
   --paper: #fbfbf9;
+  --source-bg: #ffffff;
+  --source-ink: #24292f;
+  --quote-bg: #f6f8ff;
+  --quote-ink: #444c5c;
+  --code-inline-bg: #eef1f5;
+  --code-bg: #0d1117;
+  --code-ink: #e6edf3;
+  --table-head-bg: #f6f7f9;
   --c-highlight: #fff2a8;
   --c-insert: #d6f5d6;
   --c-delete: #ffd6d6;
   --c-replace: #d6e6ff;
   --c-comment: #e9d9ff;
+  --c-badge-ink: #333333;
+  --ann-del-ink: #a33333;
+  --ann-ins-line: #2aa02a;
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, .06);
+  --shadow-md: 0 6px 20px rgba(0, 0, 0, .12);
+  --shadow-lg: 0 12px 40px rgba(0, 0, 0, .2);
+  --mask: rgba(0, 0, 0, .35);
 }
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #14171c;
+  --panel: #1c2027;
+  --panel-2: #232833;
+  --hover: #2b323e;
+  --line: #343b47;
+  --ink: #e7ebf2;
+  --ink-soft: #c3cad6;
+  --muted: #9aa4b2;
+  --accent: #6ea8ff;
+  --accent-ink: #0d1117;
+  --danger: #ff8f8f;
+  --danger-line: #6d3b3b;
+  --paper: #16191f;
+  --source-bg: #12151a;
+  --source-ink: #dfe5ee;
+  --quote-bg: #212734;
+  --quote-ink: #c8cfda;
+  --code-inline-bg: #272e3a;
+  --code-bg: #0b0e13;
+  --code-ink: #e6edf3;
+  --table-head-bg: #232833;
+  /* 深色下标注用半透明色块，正文文字仍用 --ink，保证仍可读 */
+  --c-highlight: rgba(255, 205, 60, .34);
+  --c-insert: rgba(64, 200, 111, .32);
+  --c-delete: rgba(255, 107, 107, .3);
+  --c-replace: rgba(110, 168, 255, .3);
+  --c-comment: rgba(190, 140, 255, .3);
+  --c-badge-ink: #f2f5fa;
+  --ann-del-ink: #ffa1a1;
+  --ann-ins-line: #4ecb71;
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, .45);
+  --shadow-md: 0 6px 20px rgba(0, 0, 0, .5);
+  --shadow-lg: 0 12px 40px rgba(0, 0, 0, .6);
+  --mask: rgba(0, 0, 0, .62);
+}
+
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
 body {
@@ -20,6 +88,15 @@ body {
   display: flex; flex-direction: column; height: 100vh; overflow: hidden;
 }
 
+/* 所有控件显式指定文字与底色：这是"按钮看不见字"问题的根因修复 */
+button, input, select, textarea {
+  color: var(--ink);
+  background: var(--panel);
+  font-family: inherit;
+}
+button { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
 /* 顶栏 */
 .topbar {
   display: flex; align-items: center; gap: 14px;
@@ -27,9 +104,10 @@ body {
 }
 .brand { font-weight: 700; letter-spacing: .5px; }
 .brand span { color: var(--accent); }
-.doc-title { font-size: 14px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40vw; }
+.doc-title { font-size: 14px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 34vw; }
 .spacer { flex: 1; }
-.author { font-size: 13px; color: var(--muted); }
+.author, .theme { font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+.theme select { font-size: 13px; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; }
 .status { font-size: 12px; color: var(--accent); min-width: 120px; text-align: right; }
 
 /* 工具栏 */
@@ -39,9 +117,10 @@ body {
 }
 .toolbar button, .toolbar select, .find-panel button, .find-panel input {
   font-size: 13px; padding: 6px 10px; border: 1px solid var(--line);
-  border-radius: 6px; background: #fff; cursor: pointer; color: var(--ink);
+  border-radius: 6px; background: var(--panel); cursor: pointer; color: var(--ink);
 }
-.toolbar button:hover { border-color: var(--accent); }
+.toolbar button:disabled { color: var(--muted); opacity: .6; cursor: not-allowed; }
+.toolbar button:hover { border-color: var(--accent); color: var(--accent); }
 .toolbar .grow { flex: 1; max-width: 320px; }
 .divider { width: 1px; height: 22px; background: var(--line); margin: 0 4px; }
 
@@ -54,7 +133,7 @@ body {
   position: absolute; inset: 0; width: 100%; height: 100%;
   border: 0; outline: 0; resize: none; padding: 24px 28px;
   font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
-  font-size: 14px; line-height: 1.7; background: #fff; color: #24292f;
+  font-size: 14px; line-height: 1.7; background: var(--source-bg); color: var(--source-ink);
 }
 
 /* 预览排版（书稿观感） */
@@ -63,9 +142,9 @@ body {
 .markdown-body h1 { font-size: 1.9em; border-bottom: 2px solid var(--line); padding-bottom: .3em; }
 .markdown-body h2 { font-size: 1.5em; }
 .markdown-body p { margin: .9em 0; text-indent: 2em; }
-.markdown-body blockquote { margin: 1em 0; padding: .4em 1em; border-left: 4px solid var(--accent); background: #f6f8ff; color: #445; }
-.markdown-body pre.codeblock { background: #0d1117; color: #e6edf3; padding: 14px 16px; border-radius: 8px; overflow: auto; text-indent: 0; }
-.markdown-body code { background: #eef1f5; padding: .1em .35em; border-radius: 4px; font-family: Consolas, monospace; font-size: .92em; }
+.markdown-body blockquote { margin: 1em 0; padding: .4em 1em; border-left: 4px solid var(--accent); background: var(--quote-bg); color: var(--quote-ink); }
+.markdown-body pre.codeblock { background: var(--code-bg); color: var(--code-ink); padding: 14px 16px; border-radius: 8px; overflow: auto; text-indent: 0; }
+.markdown-body code { background: var(--code-inline-bg); color: var(--ink); padding: .1em .35em; border-radius: 4px; font-family: Consolas, monospace; font-size: .92em; }
 .markdown-body ul, .markdown-body ol { padding-left: 1.8em; }
 .markdown-body li { margin: .3em 0; text-indent: 0; }
 .markdown-body img { max-width: 100%; }
@@ -73,41 +152,43 @@ body {
 .markdown-body a { color: var(--accent); }
 
 /* 标注高亮 */
-.ann { border-radius: 3px; padding: 0 1px; cursor: pointer; transition: box-shadow .15s; }
+.ann { border-radius: 3px; padding: 0 1px; cursor: pointer; transition: box-shadow .15s; color: inherit; }
 .ann-highlight { background: var(--c-highlight); }
-.ann-insert { background: var(--c-insert); border-bottom: 2px solid #2aa02a; }
-.ann-delete { background: var(--c-delete); text-decoration: line-through; color: #a33; }
+.ann-insert { background: var(--c-insert); border-bottom: 2px solid var(--ann-ins-line); }
+.ann-delete { background: var(--c-delete); text-decoration: line-through; color: var(--ann-del-ink); }
 .ann-replace { background: var(--c-replace); border-bottom: 2px dashed var(--accent); }
 .ann-comment { background: var(--c-comment); }
 .ann.flash { box-shadow: 0 0 0 3px var(--accent); }
 
 /* 侧栏 */
 .sidebar { width: 320px; border-left: 1px solid var(--line); background: var(--panel); display: flex; flex-direction: column; }
-.sidebar-head { padding: 12px 16px; font-weight: 600; border-bottom: 1px solid var(--line); }
+.sidebar-head { padding: 12px 16px; font-weight: 600; border-bottom: 1px solid var(--line); color: var(--ink); }
 .ann-list { flex: 1; overflow: auto; padding: 10px; }
-.ann-card { border: 1px solid var(--line); border-radius: 8px; padding: 10px; margin-bottom: 10px; background: #fff; }
+.ann-card { border: 1px solid var(--line); border-radius: 8px; padding: 10px; margin-bottom: 10px; background: var(--panel-2); color: var(--ink); }
 .ann-card.resolved { opacity: .55; }
-.ann-card.active { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(47,111,237,.2); }
+.ann-card.active { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(47, 111, 237, .2); }
 .ann-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
 .ann-author { font-size: 12px; color: var(--muted); }
-.ann-badge { font-size: 11px; padding: 1px 7px; border-radius: 10px; color: #333; }
+.ann-badge { font-size: 11px; padding: 1px 7px; border-radius: 10px; color: var(--c-badge-ink); }
 .ann-badge.comment { background: var(--c-comment); }
 .ann-badge.highlight { background: var(--c-highlight); }
 .ann-badge.insert { background: var(--c-insert); }
 .ann-badge.delete { background: var(--c-delete); }
 .ann-badge.replace { background: var(--c-replace); }
-.ann-quote { font-size: 13px; color: #555; font-style: italic; margin: 4px 0; border-left: 3px solid var(--line); padding-left: 8px; }
-.ann-note { font-size: 13px; margin: 4px 0; white-space: pre-wrap; }
+.ann-quote { font-size: 13px; color: var(--muted); font-style: italic; margin: 4px 0; border-left: 3px solid var(--line); padding-left: 8px; }
+.ann-note { font-size: 13px; color: var(--ink-soft); margin: 4px 0; white-space: pre-wrap; }
 .ann-ops { display: flex; gap: 6px; margin-top: 8px; }
-.ann-ops button { font-size: 12px; padding: 3px 8px; border: 1px solid var(--line); border-radius: 5px; background: #fafafa; cursor: pointer; }
-.ann-ops button.danger { color: #c0392b; border-color: #f3c9c4; }
+.ann-ops button { font-size: 12px; padding: 3px 8px; border: 1px solid var(--line); border-radius: 5px; background: var(--panel); color: var(--ink); }
+.ann-ops button:hover { border-color: var(--accent); color: var(--accent); }
+.ann-ops button.danger { color: var(--danger); border-color: var(--danger-line); }
 .hint { font-size: 12px; color: var(--muted); padding: 10px 14px; border-top: 1px solid var(--line); margin: 0; }
 
 /* 查找替换面板 */
 .find-panel {
   position: absolute; top: 0; left: 0; right: 0; z-index: 5;
-  display: none; gap: 8px; padding: 8px 12px; background: #fff; border-bottom: 1px solid var(--line);
-  box-shadow: 0 2px 6px rgba(0,0,0,.06);
+  display: none; gap: 8px; padding: 8px 12px;
+  background: var(--panel); border-bottom: 1px solid var(--line);
+  box-shadow: var(--shadow-sm);
 }
 .find-panel input { flex: 1; min-width: 80px; cursor: text; }
 .find-panel .close { font-weight: 700; }
@@ -115,56 +196,62 @@ body {
 
 /* 下拉菜单 */
 .dropdown { position: relative; }
-.dd-btn { font-size: 13px; padding: 6px 12px; border: 1px solid var(--line); border-radius: 6px; background: #fff; cursor: pointer; color: var(--ink); }
+.dd-btn { font-size: 13px; padding: 6px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); cursor: pointer; color: var(--ink); }
 .dd-btn:hover { border-color: var(--accent); color: var(--accent); }
 .dd-menu {
   display: none; position: absolute; top: 110%; left: 0; z-index: 30; min-width: 210px;
-  background: #fff; border: 1px solid var(--line); border-radius: 8px;
-  box-shadow: 0 6px 20px rgba(0,0,0,.12); padding: 6px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+  box-shadow: var(--shadow-md); padding: 6px;
 }
 .dd-menu.show { display: block; }
 .dd-menu button {
-  display: block; width: 100%; text-align: left; border: 0; background: none;
+  display: block; width: 100%; text-align: left; border: 0; background: transparent;
   padding: 8px 10px; font-size: 13px; border-radius: 6px; cursor: pointer; color: var(--ink);
 }
-.dd-menu button:hover { background: #f2f5ff; color: var(--accent); }
+.dd-menu button:hover { background: var(--hover); color: var(--accent); }
 .dd-menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 2px; }
 
 /* 弹窗 */
 .modal-mask {
-  position: fixed; inset: 0; z-index: 100; background: rgba(0,0,0,.35);
+  position: fixed; inset: 0; z-index: 100; background: var(--mask);
   display: flex; align-items: center; justify-content: center; padding: 20px;
 }
 .modal {
   width: 520px; max-width: 100%; max-height: 86vh; overflow: auto;
-  background: #fff; border-radius: 12px; box-shadow: 0 12px 40px rgba(0,0,0,.2);
+  background: var(--panel); color: var(--ink);
+  border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow-lg);
 }
-.modal-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 18px; border-bottom: 1px solid var(--line); font-weight: 600; }
-.modal-x { border: 0; background: none; font-size: 20px; cursor: pointer; color: var(--muted); line-height: 1; }
-.modal-body { padding: 16px 18px; }
-.modal-body label { display: block; margin-bottom: 12px; font-size: 13px; color: #444; }
+.modal-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 18px; border-bottom: 1px solid var(--line); font-weight: 600; color: var(--ink); }
+.modal-x { border: 0; background: transparent; font-size: 20px; cursor: pointer; color: var(--muted); line-height: 1; }
+.modal-x:hover { color: var(--accent); }
+.modal-body { padding: 16px 18px; color: var(--ink); }
+.modal-body label { display: block; margin-bottom: 12px; font-size: 13px; color: var(--ink-soft); }
 .modal-body label.chk { display: flex; align-items: center; gap: 6px; }
-.modal-body input[type=text], .modal-body input[type=file], .modal-body select, .modal-body textarea {
-  width: 100%; margin-top: 4px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; font-size: 13px; font-family: inherit;
+.modal-body input[type=text], .modal-body input[type=password], .modal-body input[type=file], .modal-body select, .modal-body textarea {
+  width: 100%; margin-top: 4px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px;
+  font-size: 13px; font-family: inherit; background: var(--panel); color: var(--ink);
 }
+.modal-body input::placeholder, .modal-body textarea::placeholder { color: var(--muted); }
 .modal-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 18px; border-top: 1px solid var(--line); }
-.modal-foot button { font-size: 13px; padding: 7px 16px; border-radius: 6px; cursor: pointer; border: 1px solid var(--line); background: #fff; }
-.modal-ok { background: var(--accent); color: #fff; border-color: var(--accent) !important; }
-.modal-msg { color: #c0392b; font-size: 13px; margin-top: 6px; min-height: 18px; }
+.modal-foot button { font-size: 13px; padding: 7px 16px; border-radius: 6px; cursor: pointer; border: 1px solid var(--line); background: var(--panel); color: var(--ink); }
+.modal-foot button:hover { border-color: var(--accent); color: var(--accent); }
+.modal-ok { background: var(--accent); color: var(--accent-ink); border-color: var(--accent) !important; }
+.modal-ok:hover { color: var(--accent-ink); opacity: .92; }
+.modal-msg { color: var(--danger); font-size: 13px; margin-top: 6px; min-height: 18px; }
 
 /* Git 状态面板 */
-.git-line { font-size: 13px; margin-bottom: 10px; }
-.git-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.git-line { font-size: 13px; color: var(--ink); margin-bottom: 10px; }
+.git-table { width: 100%; border-collapse: collapse; font-size: 13px; color: var(--ink); }
 .git-table th, .git-table td { border: 1px solid var(--line); padding: 5px 8px; text-align: left; }
-.git-table th { background: #f6f7f9; }
-.git-log { margin-top: 12px; font-size: 12px; color: #555; line-height: 1.7; }
+.git-table th { background: var(--table-head-bg); }
+.git-log { margin-top: 12px; font-size: 12px; color: var(--muted); line-height: 1.7; }
 .cm-files { max-height: 220px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; padding: 8px; }
 .cm-files .chk { margin-bottom: 4px; }
 
 /* Git 凭据（登录）与远端操作 */
 .modal-note {
   font-size: 12px; color: var(--muted); line-height: 1.6;
-  background: #f7f8fa; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px;
   padding: 8px 10px; margin-bottom: 12px;
 }
 .modal-row { display: flex; align-items: flex-end; gap: 8px; margin-bottom: 10px; }
@@ -172,12 +259,15 @@ body {
 .modal-row label.grow { flex: 1; }
 .modal-row button {
   font-size: 13px; padding: 7px 12px; border-radius: 6px;
-  border: 1px solid var(--line); background: #fff; cursor: pointer; white-space: nowrap;
+  border: 1px solid var(--line); background: var(--panel); color: var(--ink);
+  cursor: pointer; white-space: nowrap;
 }
+.modal-row button:hover { border-color: var(--accent); color: var(--accent); }
+.modal-row button:disabled { color: var(--muted); cursor: default; }
 pre.git-out {
   white-space: pre-wrap; word-break: break-word;
   font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
   font-size: 12px; line-height: 1.6;
-  background: #f7f8fa; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--panel-2); color: var(--ink); border: 1px solid var(--line); border-radius: 6px;
   padding: 10px 12px; margin: 0; max-height: 340px; overflow: auto;
 }

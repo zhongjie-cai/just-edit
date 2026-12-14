@@ -256,6 +256,8 @@ func loadAnnotations(fileRel string) ([]Annotation, error) {
 		}
 		return nil, err
 	}
+	// 容忍 BOM：标注文件常被 Windows 编辑器手工改过，开头带 EF BB BF 会让 json 解析失败。
+	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
 	var af annotationsFile
 	if err := json.Unmarshal(data, &af); err != nil {
 		return nil, err

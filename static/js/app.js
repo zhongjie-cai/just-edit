@@ -35,6 +35,7 @@
     els.annList = $('annList');
     els.annCount = $('annCount');
     els.author = $('author');
+    els.themeSel = $('theme');
     els.findPanel = $('findPanel');
     els.findInput = $('findInput');
     els.replaceInput = $('replaceInput');
@@ -45,6 +46,50 @@
   }
 
   function setStatus(msg) { els.status.textContent = msg; }
+
+  // ---------- 主题：浅色 / 深色 / 跟随系统 ----------
+  var THEME_KEY = 'just-edit.theme'; // 只存用户选择（auto|light|dark），不存稿件内容
+
+  function readThemePref() {
+    try {
+      var v = localStorage.getItem(THEME_KEY);
+      return (v === 'light' || v === 'dark' || v === 'auto') ? v : 'auto';
+    } catch (e) { return 'auto'; } // 隐私模式 / 禁用存储时退回跟随系统
+  }
+
+  function systemPrefersDark() {
+    return !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+  }
+
+  // 把选择解析成实际的 data-theme：CSS 只认 light / dark 两种。
+  function applyTheme(pref) {
+    var dark = pref === 'dark' || (pref === 'auto' && systemPrefersDark());
+    document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+    var meta = document.querySelector('meta[name="color-scheme"]');
+    if (meta) meta.setAttribute('content', dark ? 'dark' : 'light'); // 原生控件 / 滚动条同步
+    return dark ? 'dark' : 'light';
+  }
+
+  function setupTheme() {
+    var pref = readThemePref();
+    applyTheme(pref);
+    if (els.themeSel) {
+      els.themeSel.value = pref;
+      els.themeSel.onchange = function () {
+        pref = els.themeSel.value;
+        try { localStorage.setItem(THEME_KEY, pref); } catch (e) {}
+        var mode = applyTheme(pref);
+        setStatus('主题：' + (pref === 'auto' ? '跟随系统 → ' + (mode === 'dark' ? '深色' : '浅色') : (mode === 'dark' ? '深色' : '浅色')));
+      };
+    }
+    // "跟随系统" 下，系统配色变了要即时跟上
+    if (window.matchMedia) {
+      var mq = window.matchMedia('(prefers-color-scheme: dark)');
+      var onChange = function () { if (readThemePref() === 'auto') applyTheme('auto'); };
+      if (mq.addEventListener) mq.addEventListener('change', onChange);
+      else if (mq.addListener) mq.addListener(onChange); // 老 Safari
+    }
+  }
 
   function api(url, opts) {
     return fetch(url, opts).then(function (res) {
@@ -413,8 +458,19 @@
   // ---------- Git 凭据（手动登录）与远端操作 ----------
   function refreshGitCred() {
     return api('/api/git/cred-status').then(function (r) { return r.json(); })
-      .then(function (d) { if (d) gitCred = d; })
+      .then(function (d) { if (d) { gitCred = d; maybeFillAuthor(); } })
       .catch(function () {});
+  }
+
+  // 登录过 Git（或服务器用 JUST_EDIT_GIT_USER 预置了凭据）就把用户名自动填进「审阅人」框。
+  // 只填 空值 和 没改过的默认值 "me"，用户自己写过的名字一律不覆盖。
+  var AUTHOR_DEFAULT = 'me';
+  function maybeFillAuthor() {
+    if (!els.author || !gitCred.configured || !gitCred.username) return false;
+    var cur = (els.author.value || '').trim();
+    if (cur && cur !== AUTHOR_DEFAULT) return false;
+    els.author.value = gitCred.username;
+    return true;
   }
 
   function credHintHtml() {
@@ -462,7 +518,8 @@
           body: JSON.stringify({ username: user, password: pass, host: mval(root, '#gaHost').trim() })
         }).then(function (r) { return r.json(); }).then(function (d) {
           gitCred = d;
-          setStatus('已加载 Git 凭据：' + d.username);
+          var filled = maybeFillAuthor();
+          setStatus('已加载 Git 凭据：' + d.username + (filled ? '（审阅人已填入）' : ''));
           close();
         }).catch(function (e) { msg(root, '#gaMsg', e.message); });
       }, '保存');
@@ -647,6 +704,7 @@
 
   function init() {
     cacheEls();
+    setupTheme();
     bind();
     setMode('preview');
     els.findPanel.style.display = 'none';

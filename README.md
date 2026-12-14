@@ -12,8 +12,10 @@
 - 编辑 / 预览：一键切换；`Ctrl+S` 原子保存（先写 `.tmp` 再 `rename`）。有未保存改动时标题显示 `路径 *`，
   离开页面前浏览器会提醒。
 - 查找替换：`Ctrl+F` 面板（打开时自动切到编辑态），支持 查找下一个 / 替换 / 全部替换。
+- 界面主题：顶栏「主题」下拉可切 跟随系统 / 浅色 / 深色，选择记在浏览器 `localStorage`，刷新后保持；
+  选「跟随系统」时会随系统深浅即时切换，见「界面主题与配色」。
 - 审阅标注：在预览区选中文字，按 批注 / 高亮 / 增补建议 / 删除标记 / 替换 五类打标注；
-  审阅人取顶栏输入框（默认 `me`），会写入标注的 `author` 字段；
+  审阅人取顶栏输入框（默认 `me`；已登录 Git 时会自动填成 Git 用户名），会写入标注的 `author` 字段；
   右侧面板可 定位 / 标记解决 / 重新打开 / 删除，点击正文中的标注可定位到右侧卡片；
   标注持久化到 `.just-edit/`，重新打开自动还原高亮。
 - 新建 / 上传稿件：弹窗新建稿件（可带子目录路径，缺扩展名自动补 `.md`，写入 `# 文件名` 骨架）；
@@ -76,21 +78,21 @@ config: root=/srv/books (env JUST_EDIT_ROOT), addr=:9090 (flag)
 
 `Dockerfile` 是多阶段构建：`devcontainers/go:1.27` 编译（`CGO_ENABLED=0 GOOS=linux GOARCH=amd64`）
 → `alpine:3.25` 运行，镜像内额外安装 `git` 与 `git-lfs`，因此容器里可直接使用网页端 Git 功能。
-二进制位于 `/opt/just-edit`。镜像不再硬编码启动参数（刻意不写 `CMD`），默认配置改由环境变量提供：
-`ENV JUST_EDIT_ROOT=/opt/data`、`ENV JUST_EDIT_ADDR=0.0.0.0:8080`，所以改配置不必重新构建镜像。
+二进制位于 `/opt/just-edit`。镜像既不写 `CMD` 也不写 `ENV`，所以配置要在 `docker run` 时给出：
+追加命令行参数，或用 `-e JUST_EDIT_ROOT` / `-e JUST_EDIT_ADDR`。
+若都不给，`-root` 会落到默认值 `.`，而运行阶段没有 `WORKDIR`，等于把 `/` 当稿件根目录 —— 参数与卷挂载都别省。
 
 ```bash
 docker build -t just-edit:1.0.0 .
+
+# 常规跑法：稿件目录挂到 /opt/data，启动参数直接追加在镜像名后面
 docker run -d --name just-edit -p 8080:8080 \
-  -v /srv/books:/opt/data just-edit:1.0.0
+  -v /srv/books:/opt/data just-edit:1.0.0 -root /opt/data -addr 0.0.0.0:8080
 
-# 换端口：用 -e 覆盖镜像里的默认环境变量
+# 等价的另一种写法：用环境变量配置（命令行参数优先级更高）
 docker run -d --name just-edit -p 9090:9090 \
-  -e JUST_EDIT_ADDR=0.0.0.0:9090 -v /srv/books:/opt/data just-edit:1.0.0
-
-# 或直接追加命令行参数（优先级高于 -e）
-docker run --rm -p 9090:9090 -v /srv/books:/opt/data \
-  just-edit:1.0.0 -addr 0.0.0.0:9090
+  -e JUST_EDIT_ROOT=/opt/data -e JUST_EDIT_ADDR=0.0.0.0:9090 \
+  -v /srv/books:/opt/data just-edit:1.0.0
 
 # 想让私有远端免手工登录，可在启动时预置凭据（只进进程内存，不落盘）
 docker run -d --name just-edit -p 8080:8080 \
@@ -109,13 +111,12 @@ docker save -o just-edit.v1.0.0.tar just-edit:1.0.0
 just-edit/
   main.go                HTTP 服务 + 全部 REST 接口（含 go:embed 静态资源）
   go.mod
-  Dockerfile             多阶段构建，运行镜像内含 git / git-lfs
-  docker.sh              一行 docker build 快捷脚本
+  Dockerfile             多阶段构建，运行镜像内含 git / git-lfs（不设 CMD / ENV）
   LICENSE                Apache-2.0
   .gitignore
   static/                构建期源码，编译后已内嵌进二进制
-    index.html           页面骨架：顶栏 / 工具栏 / 编辑预览区 / 标注侧栏 / 弹窗根
-    css/style.css        样式（桌面优先，无 @media 断点）
+    index.html           页面骨架：顶栏（含主题下拉）/ 工具栏 / 编辑预览区 / 标注侧栏 / 弹窗根
+    css/style.css        样式（桌面优先，无 @media 断点；颜色全走 CSS 变量，含深色主题）
     js/markdown.js       轻量 Markdown 渲染器（自研，无外部库）
     js/annotations.js    审阅标注引擎（绝对文本偏移定位 / 还原）
     js/app.js            交互装配：加载/编辑/查找替换/标注/导出/新建/上传/Git（登录 + fetch/pull/push）
@@ -136,7 +137,7 @@ just-edit/
 - 所有 git 调用都设 `GIT_TERMINAL_PROMPT=0`，git 不会卡在服务器终端的用户名 / 密码提示上；缺凭据时直接报错给前端。
   带凭据执行时会临时清空机器上已配的 credential helper（如 Git Credential Manager），改用本程序自带的一次性助手。
 - 远端 URL 里内嵌的 `user:token@` 在 `/api/git/remotes` 与 git 输出里都会被改写成 `***@`，防止令牌被显示或复制。
-- 界面是桌面优先，CSS 未做移动端 / 平板适配。
+- 界面是桌面优先，CSS 未做移动端 / 平板适配；主题只换配色，不改布局（窄屏下工具栏会自动换行）。
 
 ## 标注定位机制（关键）
 
@@ -146,6 +147,7 @@ just-edit/
 
 落盘位置：`<root>/.just-edit/<相对路径中的 / 替换为 __>.annotations.json`，
 因此不同稿件（含子目录稿件）的标注互不干扰，也不会与稿件文件混在一起。
+读取时会容忍文件开头的 UTF-8 BOM，手工用 Windows 编辑器改过标注文件也不会解析失败。
 
 单条标注的数据结构：
 
@@ -170,6 +172,27 @@ just-edit/
   引用、无序列表（`- * +`）、有序列表、分割线、链接（`target="_blank" rel="noopener"`）、图片、
   段落、行尾两个空格换行。
 - 不支持：表格、任务列表、脚注、嵌套 / 多级列表。需要时请改写正文或扩展该渲染器。
+
+## 界面主题与配色
+
+顶栏「主题」下拉三档：**跟随系统 / 浅色 / 深色**（默认跟随系统）。
+
+- 颜色全部写在 CSS 变量里：浅色定义在 `:root`，深色定义在 `[data-theme="dark"]`，没有第二套样式表。
+  `app.js` 只负责把选择解析成 `data-theme="light|dark"` 写到 `<html>` 上，
+  同时更新 `<meta name="color-scheme">`，让浏览器原生部件（滚动条、下拉、复选框、日期控件）跟着换色。
+- 「跟随系统」由 JS 读 `prefers-color-scheme: dark` 解析，并监听该媒体查询的变化：系统从亮切暗，界面即时跟上。
+- 选择保存在浏览器 `localStorage`（键 `just-edit.theme`，取值 `auto` / `light` / `dark`），
+  只对当前浏览器 + 站点生效，不写服务器、不进稿件目录；`index.html` 里有几行预涂脚本，
+  在样式生效前就把 `data-theme` 打上，避免刷新时闪一下另一种配色。存储不可用（隐私模式）时退回跟随系统。
+- 深色下五种审阅标注改用半透明色块（`rgba(...)`），正文文字仍用主题前景色，保证高亮 / 增补 / 删除 / 替换 / 批注都可读。
+- **改样式时请注意**：每个 `button` / `input` / `select` 都显式写了 `color`（并有全局兜底规则）。
+  只设背景不设文字色时，深色模式的浏览器会拿原生控件的浅色文字去配我们的浅底，
+  出现"只见按钮框、看不见文字"（Git 状态弹窗、Git 登录弹窗里的按钮就是这么坏的）。
+  新增控件请继续用变量（`var(--panel)` + `var(--ink)`），别写死 `#fff`。
+
+主要配色变量：`--bg` `--panel` `--panel-2` `--hover` `--line` `--ink` `--ink-soft` `--muted`
+`--accent` `--accent-ink`（实心按钮上的文字）`--danger` `--paper` `--source-bg` `--code-bg`
+`--c-highlight` `--c-insert` `--c-delete` `--c-replace` `--c-comment`。
 
 ## 接口一览
 
@@ -223,6 +246,13 @@ just-edit/
 | 推送 (push)…      | `git push [--set-upstream] <远端> [分支]`                                           |
 
 「测试登录」跑的是 `git ls-remote --heads <远端>`，成功会把远端分支列回来，凭据对不对一眼可见。
+
+### 登录后顺手填「审阅人」
+
+`/api/git/cred-status` 会回显用户名，前端据此把顶栏「审阅人」自动填成 Git 用户名，省得每台机器手打一遍。
+触发点有两处：页面加载时（容器里用 `JUST_EDIT_GIT_USER` + `JUST_EDIT_GIT_PASS` 预置凭据也算），以及登录点「保存」成功时。
+填法很保守：**只填空框和没改过的默认值 `me`**，你自己写过的名字不会被覆盖；点「清除凭据」也不会把审阅人改回去。
+另外它只影响标注的 `author` 字段，与 git 提交作者无关（提交仍用 `.git/config` 里的 `user.name` / `user.email`）。
 
 ### 凭据是怎么流转的
 
