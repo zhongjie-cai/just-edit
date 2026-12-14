@@ -13,6 +13,9 @@
   // 只在弹窗输入框里短暂存在，保存后交由服务器持有（服务器也只放内存）。
   var gitCred = { configured: false, username: '', host: '', source: '' };
 
+  // frp 隧道状态：服务器启动时若给了 -frpc-config 会拉起 frpc，这里只读展示它的状态。
+  var frpSt = null; // { ok, frpc: {...}, admin?: {...} }
+
   var els = {};
   function $(id) { return document.getElementById(id); }
   function q(sel) { return document.querySelector(sel); }
@@ -36,6 +39,7 @@
     els.annCount = $('annCount');
     els.author = $('author');
     els.themeSel = $('theme');
+    els.frp = $('frpStatus');
     els.findPanel = $('findPanel');
     els.findInput = $('findInput');
     els.replaceInput = $('replaceInput');
@@ -89,6 +93,91 @@
       if (mq.addEventListener) mq.addEventListener('change', onChange);
       else if (mq.addListener) mq.addListener(onChange); // 老 Safari
     }
+  }
+
+  // ---------- frp 隧道状态（服务器启动时可能已拉起 frpc） ----------
+  var FRP_POLL_MS = 6000;
+
+  // frpView 把后端的 phase / connected / running 折算成一句人话 + 配色档位。
+  function frpView(f) {
+    if (!f || !f.enabled) return null;
+    var phase = f.phase || 'off';
+    if (phase === 'bad-config') return { cls: 'err', text: 'frp 配置无效' };
+    if (phase === 'no-frpc') return { cls: 'err', text: 'frp 未安装' };
+    if (f.connected) {
+      var n = (f.readyProxies && f.readyProxies.length) || (f.proxies && f.proxies.length) || 0;
+      return { cls: 'ok', text: 'frp 已连通' + (n ? ' · ' + n + ' 条代理' : '') };
+    }
+    if (f.running) return { cls: 'warn', text: 'frp 未连通' };
+    if (phase === 'exited') return { cls: 'err', text: 'frp 已退出' };
+    return { cls: 'warn', text: 'frp 启动中' };
+  }
+
+  function paintFrp() {
+    if (!els.frp) return;
+    var f = frpSt && frpSt.frpc;
+    var v = frpView(f);
+    if (!v) { els.frp.hidden = true; return; }
+    els.frp.hidden = false;
+    els.frp.className = 'frp-status ' + v.cls;
+    els.frp.innerHTML = '<span class="frp-dot"></span>' + esc(v.text);
+    els.frp.title = (f.note || v.text) +
+      '\n配置：' + (f.configPath || '—') +
+      '\nfrpc：' + (f.binPath || '—') +
+      (f.uptimeSeconds ? '\n已运行 ' + Math.floor(f.uptimeSeconds) + ' 秒' : '') +
+      '\n点击查看详情与最近日志';
+  }
+
+  function refreshFrpc() {
+    return api('/api/frp/status').then(function (r) { return r.json(); })
+      .then(function (d) { frpSt = d; paintFrp(); })
+      .catch(function () { frpSt = null; if (els.frp) els.frp.hidden = true; });
+  }
+
+  function openFrpcStatus() {
+    if (!frpSt || !frpSt.frpc || !frpSt.frpc.enabled) {
+      setStatus('未启用 frp 隧道：启动时加 -frpc-config 或环境变量 ' + 'JUST_EDIT_FRPC_CONFIG');
+      return;
+    }
+    refreshFrpc().then(function () {
+      var f = frpSt.frpc;
+      var v = frpView(f) || { text: '—' };
+      var rows = [
+        ['状态', v.text + (f.note ? '（' + f.note + '）' : '')],
+        ['配置文件', f.configPath || '—'],
+        ['frpc 程序', f.binPath || '—'],
+        ['进程', f.running ? '运行中，PID ' + f.pid
+          : '未运行' + (f.exitedAt ? '（' + f.exitedAt + ' 退出：' + (f.exitError || '未知') + '）' : '')],
+        ['运行时长', (f.uptimeSeconds || 0) + ' 秒'],
+        ['run id', f.runID || '—'],
+        ['配置中的代理', (f.proxies || []).join('，') || '—'],
+        ['已就绪的代理', (f.readyProxies || []).join('，') || '—'],
+        ['最近错误', f.lastError || '无']
+      ];
+      var html = '<div class="frp-meta">' + rows.map(function (kv) {
+        return '<div><b>' + esc(kv[0]) + '：</b>' + esc(String(kv[1])) + '</div>';
+      }).join('') + '</div>';
+
+      if (frpSt.admin) {
+        var a = frpSt.admin;
+        var detail = a.reachable
+          ? '状态 ' + esc(a.status || '—') + (a.reconnecting ? '（正在重连）' : '') +
+            ((a.connections || []).length
+              ? '；' + a.connections.map(function (c) {
+                  return esc(c.name + '/' + c.type + (c.lastErr ? ' ← ' + c.lastErr : ''));
+                }).join('，')
+              : '') + (a.note ? '<br>' + esc(a.note) : '')
+          : '不可达：' + esc(a.error || ('HTTP ' + (a.httpStatus || '?')));
+        html += '<div class="modal-note"><b>frpc 管理接口</b> ' + esc(a.url) + '<br>' + detail + '</div>';
+      } else {
+        html += '<div class="modal-note">配置里没有 webServer 段，连线状态取自 frpc 日志。' +
+          '想额外拿到 frpc 自身的管理接口，可在 frpc.toml 里加两行：' +
+          '<br>webServer.addr = "127.0.0.1"<br>webServer.port = 7500' +
+          '<br>（frpc 0.7x 的 /api/status 实测返回为空，连线仍以这里的日志判断为准）</div>';
+      }
+      html += '<pre class="git-out">' + esc((f.recentLog || []).slice(-25).join('\n') || '（暂无 frpc 日志）') + '</pre>';
+      openModal('frp 隧道状态', html, null, '关闭');
+    });
   }
 
   function api(url, opts) {
@@ -700,6 +789,7 @@
       if (card) { card.classList.add('active'); card.scrollIntoView({ block: 'nearest' }); setTimeout(function () { card.classList.remove('active'); }, 1200); }
     });
     window.addEventListener('beforeunload', function (e) { if (state.dirty) { e.preventDefault(); e.returnValue = ''; } });
+    if (els.frp) els.frp.onclick = openFrpcStatus; // 点顶栏徽标看 frp 详情
   }
 
   function init() {
@@ -710,6 +800,9 @@
     els.findPanel.style.display = 'none';
     els.source.style.display = 'none';
     refreshGitCred();
+    refreshFrpc();
+    // 持续监听 frp 连线状态；标签页在后台时不轮询，省点开销
+    setInterval(function () { if (!document.hidden) refreshFrpc(); }, FRP_POLL_MS);
     loadFileList().then(function () {
       var first = els.fileSel.querySelector('option[value]:not([value=""])');
       if (first) loadFile(first.value);

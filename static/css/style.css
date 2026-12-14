@@ -19,6 +19,12 @@
   --accent-ink: #ffffff; /* 实心主按钮上的文字 */
   --danger: #c0392b;
   --danger-line: #f3c9c4;
+  --ok: #1a7f45;
+  --ok-bg: #eafaef;
+  --ok-line: #a8d8bd;
+  --warn: #8a5b00;
+  --warn-bg: #fdf4e3;
+  --warn-line: #edd6a4;
   --paper: #fbfbf9;
   --source-bg: #ffffff;
   --source-ink: #24292f;
@@ -56,6 +62,12 @@
   --accent-ink: #0d1117;
   --danger: #ff8f8f;
   --danger-line: #6d3b3b;
+  --ok: #63d695;
+  --ok-bg: #17281d;
+  --ok-line: #2e5b3e;
+  --warn: #e3b45f;
+  --warn-bg: #2a2314;
+  --warn-line: #5b4a24;
   --paper: #16191f;
   --source-bg: #12151a;
   --source-ink: #dfe5ee;
@@ -109,6 +121,23 @@ button { cursor: pointer; }
 .author, .theme { font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
 .theme select { font-size: 13px; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; }
 .status { font-size: 12px; color: var(--accent); min-width: 120px; text-align: right; }
+
+/* 顶栏 frp 隧道状态徽标：是否显示由 hidden 属性控制，配色由 ok / warn / err 决定 */
+.frp-status {
+  font-size: 12px; padding: 4px 10px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--panel-2); color: var(--ink-soft);
+  white-space: nowrap;
+}
+.frp-status:hover { border-color: var(--accent); color: var(--accent); }
+.frp-status.ok { color: var(--ok); background: var(--ok-bg); border-color: var(--ok-line); }
+.frp-status.warn { color: var(--warn); background: var(--warn-bg); border-color: var(--warn-line); }
+.frp-status.err { color: var(--danger); border-color: var(--danger-line); }
+.frp-dot {
+  display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+  margin-right: 6px; background: currentColor;
+}
+.frp-meta { font-size: 12px; color: var(--muted); line-height: 1.8; }
+.frp-meta b { color: var(--ink); font-weight: 600; }
 
 /* 工具栏 */
 .toolbar {
