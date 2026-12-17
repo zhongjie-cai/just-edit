@@ -1,7 +1,8 @@
 # build.ps1 —— just-edit 的标准构建脚本（Windows PowerShell / pwsh）。Linux / macOS 侧等价脚本是 build.sh。
 #
-#   .\build.ps1                          # 默认全跑：check + local + linux + docker + save
+#   .\build.ps1                          # 默认全跑：check + test + local + linux + docker + save
 #   .\build.ps1 -Target check,linux      # 只做代码检查 + 交叉编译 Linux 二进制
+#   .\build.ps1 -Target test             # 只跑单元测试（带 -gcflags=all=-l）与覆盖率
 #   .\build.ps1 -Target docker,save -Version 1.2.0
 #   .\build.ps1 -Target docker,save -DryRun   # 干跑：只打印将要执行的命令
 #
@@ -21,9 +22,10 @@ $ErrorActionPreference = 'Stop'
 
 function Usage {
   @'
-用法: .\build.ps1 [-Target check,local,linux,docker,save] [-Version 版本] [-Image 镜像名] [-OutDir 目录] [-DryRun]
+用法: .\build.ps1 [-Target check,test,local,linux,docker,save] [-Version 版本] [-Image 镜像名] [-OutDir 目录] [-DryRun]
 
   -Target   check   gofmt 检查 + go vet
+            test    单元测试 + 语句覆盖率（go test -gcflags=all=-l，覆盖率写 coverage.out）
             local   当前平台二进制 -> dist/just-edit-v<版本>-<goos>-<goarch>
             linux   linux/amd64 二进制（CGO_ENABLED=0）-> dist/just-edit-v<版本>-linux-amd64
             docker  构建镜像 <镜像名>:<版本>（--build-arg VERSION 注入版本号）
@@ -36,12 +38,12 @@ function Usage {
 '@ | Write-Host
 }
 
-$allowed = @('check', 'local', 'linux', 'docker', 'save', 'all')
+$allowed = @('check', 'test', 'local', 'linux', 'docker', 'save', 'all')
 foreach ($t in $Target) {
   if ($allowed -notcontains $t) { Write-Host "未知目标: $t" -ForegroundColor Red; Usage; exit 2 }
 }
-if ($Target -contains 'all') { $Target = @('check', 'local', 'linux', 'docker', 'save') }
-if (-not $Target) { $Target = @('check', 'local', 'linux', 'docker', 'save') }
+if ($Target -contains 'all') { $Target = @('check', 'test', 'local', 'linux', 'docker', 'save') }
+if (-not $Target) { $Target = @('check', 'test', 'local', 'linux', 'docker', 'save') }
 function Want([string]$t) { return $Target -contains $t }
 
 function Step([string]$exe, [string[]]$argv) {
@@ -78,6 +80,16 @@ if (Want 'check') {
   $fmt = & gofmt -l .
   if ($fmt) { Write-Host "gofmt 未通过，下面这些文件需要 gofmt -w：" -ForegroundColor Red; $fmt | Write-Host; exit 1 }
   Step 'go' @('vet', './...')
+}
+
+if (Want 'test') {
+  # 单元测试必须带 -gcflags=all=-l：gomocker 底下是 gomonkey，改的是函数入口的机器码，
+  # 被内联掉的调用打不到桩，覆盖率与断言都会失真。
+  Step 'go' @('test', '-count=1', '-gcflags=all=-l', '-coverprofile=coverage.out', './...')
+  if (-not $DryRun -and (Test-Path coverage.out)) {
+    $cov = (& go tool cover '-func=coverage.out' | Select-Object -Last 1).Trim()
+    Write-Host "整包语句覆盖率: $cov" -ForegroundColor Green
+  }
 }
 
 if (Want 'local') {

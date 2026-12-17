@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: check + test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # 打桩靠 gomonkey 改函数入口的机器码，被内联掉的调用打不到，
+      # 所以下面所有 go test 都必须带 -gcflags=all=-l（build.ps1 / build.sh 的 test 目标也已经固化）。
+      - name: gofmt + vet
+        shell: bash
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "gofmt 未通过，需要 gofmt -w："
+            echo "$unformatted"
+            exit 1
+          fi
+          go vet ./...
+
+      # 前端是零依赖的自研 JS（go:embed 内嵌），至少保证语法过得去；runner 自带 node。
+      - name: front-end syntax check
+        shell: bash
+        run: |
+          for f in static/js/*.js; do node --check "$f"; done
+
+      - name: unit + API contract tests
+        shell: bash
+        run: go test -count=1 -gcflags=all=-l -coverprofile=coverage.out ./...
+
+      - name: coverage summary
+        shell: bash
+        run: |
+          go tool cover -func=coverage.out | tail -1 | tee -a "$GITHUB_STEP_SUMMARY"
+          go tool cover -func=coverage.out | grep -v '100.0%' | grep -v '^total:' || true
+
+      # 覆盖率红线：Windows 侧应当 100.0%；Linux 侧因为 frpc.go 里
+      # `if filepath.Separator == '\'` 是编译期常量、该分支在 Linux 物理不可达，上限就是 99.9%。
+      - name: coverage gate
+        shell: bash
+        run: |
+          total=$(go tool cover -func=coverage.out | awk '/^total:/ {print $NF}' | tr -d '%')
+          echo "整包语句覆盖率 $total%，要求 >= 99.9%"
+          awk -v t="$total" 'BEGIN { exit (t + 0 >= 99.9) ? 0 : 1 }'
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-${{ matrix.os }}
+          path: coverage.out
+          if-no-files-found: ignore

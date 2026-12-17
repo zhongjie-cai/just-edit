@@ -140,6 +140,7 @@ Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本�
 | 目标     | 做什么                                       | 产物                                        |
 | -------- | -------------------------------------------- | ------------------------------------------- |
 | `check`  | `gofmt -l` 有无未格式化文件 + `go vet ./...` | —                                           |
+| `test`   | 单元测试 + 语句覆盖率（自动带 `-gcflags=all=-l`） | `coverage.out`（已 gitignore）             |
 | `local`  | 按当前平台编译                               | `dist/just-edit-v<版本>-<goos>-<goarch>`    |
 | `linux`  | `CGO_ENABLED=0` 交叉编译 linux/amd64         | `dist/just-edit-v<版本>-linux-amd64`        |
 | `docker` | `docker build --build-arg VERSION=…`         | 镜像 `just-edit:<版本>`                     |
@@ -147,7 +148,8 @@ Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本�
 | `all`    | 以上全部（不给目标时就是它）                 |                                             |
 
 ```powershell
-.\build.ps1                                       # check + local + linux + docker + save
+.\build.ps1                                       # check + test + local + linux + docker + save
+.\build.ps1 -Target check,test                    # 只做检查 + 单元测试与覆盖率
 .\build.ps1 -Target check,linux                   # 只做检查与编译
 .\build.ps1 -Target docker,save -Version 1.2.0 -Image registry.example.com/just-edit
 .\build.ps1 -Target docker,save -DryRun           # 干跑：只打印将要执行的命令
@@ -155,6 +157,7 @@ Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本�
 
 ```bash
 ./build.sh                                        # 同上，全跑
+./build.sh check test                             # 只做检查与单元测试
 ./build.sh check linux                            # 只做检查与交叉编译
 ./build.sh docker save -V 1.2.0 -i registry.example.com/just-edit
 ./build.sh -n docker save                         # 干跑
@@ -164,6 +167,78 @@ Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本�
 两个小提醒：Windows 上若报「running scripts is disabled」，用 `powershell -ExecutionPolicy Bypass -File .\build.ps1`
 或先 `Set-ExecutionPolicy -Scope Process Bypass`；`build.sh` 提交后保留可执行位
 （`git update-index --chmod=+x build.sh`），否则就写成 `bash build.sh`。
+
+## 单元测试与覆盖率
+
+每个 `.go` 都配一份同名 `_test.go`，另有 `api_test.go` / `api_helpers_test.go` 做 API 契约层，
+合计 **360 个 Test**：Windows 侧整包语句覆盖率 **100.0%**，
+Linux 侧 **99.9%**（差的是一行编译期常量分支，见本节末尾「平台分界」）。跑法（脚本已固化关键参数）：
+
+```powershell
+.\build.ps1 -Target check,test        # Windows
+```
+
+```bash
+./build.sh check test                 # Linux / macOS
+```
+
+手工就是这两条：
+
+```
+go test -count=1 -gcflags=all=-l -coverprofile=coverage.out ./...
+go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被 gitignore
+```
+
+- **`-gcflags=all=-l` 不是可选的**：mock 库底下是 gomonkey，靠改写函数入口的机器码打桩。
+  调用点一旦被内联，桩就不生效，测试会打到真实实现（真的去跑 git、真的联网、真的起 frpc）。
+  `go vet` 不会提醒这件事，所以两个构建脚本里都把参数写死了。
+- **mock 库**：`github.com/zhongjie-cai/gomocker/v2` —— 全仓库唯一的外部依赖，且只在测试里出现，
+  生产代码仍然只用标准库。常用写法：
+
+  ```go
+  m := gomocker.NewMocker(t)
+
+  m.Stub(exec.LookPath).Returns("/usr/bin/git", nil).Once()      // 只定返回值：不比参数、不校验次数
+  m.Mock(runGit).Expects("rev-parse", "--is-inside-work-tree").  // 严格：逐参数比对 + 结束时核对调用次数
+      Returns("true", "", nil).Once()
+  m.Mock(startFrpc).NotCalled()                                  // 断言绝不被调用
+  m.Stub(now).Returns(fixedNow).Times(3)                         // 固定时间，断言才可复现
+  ```
+
+  `gomocker.Anything()` / `gomocker.Matches(func(v T) bool)` 放宽或自定义单个参数；
+  `gomocker.GeneralSideEffect` / `gomocker.ParamSideEffect` 在桩里做副作用或把参数取出来断言。
+  每段必须以 `Once()` / `Twice()` / `Times(n)` 或 `NotCalled()` 收尾，否则下一个 `Mock/Stub` 直接 Fatalf；
+  同一个函数不要混用 `Mock` 与 `Stub`。变参函数用 `Mock` 时，`Expects` 要按展开后的实际参数逐个写。
+- **写用例的几条硬规矩**（新增用例照做）：不用 `t.Parallel()`（打桩改的是进程内机器码，必须串行）；
+  改过 `rootDir` / `isGitRepo` / `gitCredStore` / frpc 状态等包级变量的用例用 `t.Cleanup` 还原；
+  临时目录用 `t.TempDir()`、环境变量用 `t.Setenv()`、handler 用 `httptest.NewRecorder()` + `httptest.NewRequest()`；
+  任何用例都不许真的执行 git / frpc 或联网，也不许留后台 goroutine（`startFrpc` 那两个监督 goroutine
+  靠把 `(*exec.Cmd).Wait` 与 `time.Sleep` 打桩成「门」来确定性收干净）。
+- **平台分界（两侧都要跑才算完整）**：`frpc_guard_other.go` 与它的测试带 `//go:build !linux`；
+  `frpc_guard_linux.go`（PDEATHSIG 那套）与它的测试带 `//go:build linux`，只在 Linux 编译。Linux 侧这样跑：
+
+  ```bash
+  docker run --rm -v "$PWD":/src -v je-modcache:/go/pkg/mod -w /src mcr.microsoft.com/devcontainers/go:1.27 \
+    go test -count=1 -gcflags=all=-l -coverprofile=cov-linux.out ./...
+  ```
+
+  （`je-modcache` 是模块缓存卷；手边拉不到 `golang:1.27` 时用本地已有的 go1.27 镜像即可。）
+  实测 Linux 侧 `frpc_guard_linux.go` 的 `startFrpcProcess` 100.0%，其余文件也都 100.0%，
+  唯一没覆盖的是 `frpc.go` 里 `if filepath.Separator == '\\' { names = append(names, "frpc.exe") }` 那一行：
+  `filepath.Separator` 是编译期常量，Linux 上这条分支物理不可达，只能靠 Windows 那次跑覆盖（那边 100.0%）。
+  反过来 `frpc_guard_other.go` 在 Linux 不参与编译，不出现在 cover 表里。
+  测试里凡是要真起子进程的地方都按 `runtime.GOOS` 选哑进程（Windows 用 `ping`，Linux 用 `/bin/true`），
+  并在收尾用没被打桩的 `(*os.Process).Wait` 收尸，避免 Linux 上留僵尸。
+
+- 分两层：每个 `.go` 一份同名 `_test.go` 是**单元层**（逐 handler / 逐函数打分支），
+  `api_test.go` + `api_helpers_test.go` 是**API 契约层**——用 `httptest.NewServer(withCORS(newMux(...)))`
+  起真服务打真路由表，锁「方法 × 状态码 × JSON 字段集合 × 错误语义」，并核对路由表与 `main.go` 源码不漂移
+  （24 条接口 + `/` 兜底 + `/api/` 未知接口兜底，谁多谁少都失败）。跨接口场景（写稿 → 标注 → 落盘核对 →
+  改 → 删 → 导出）走真临时目录、零打桩；git / frpc 一律打桩，测试不联网、不真起进程。
+- CI：`.github/workflows/ci.yaml` 在 `ubuntu-latest` 与 `windows-latest` 各跑一遍
+  `gofmt -l` + `go vet` + `node --check static/js/*.js` + `go test -count=1 -gcflags=all=-l`，
+  把覆盖率写进 step summary 并列出所有非 100.0% 的函数，闸门要求整包 ≥ 99.9%（Linux 侧的那 0.1% 见上）。
+- 还缺的是**浏览器端端到端测试**（前端是零依赖自研 JS，目前没有自动化用例），以及跨模块的集成场景测试。
 
 ## 目录结构
 
@@ -177,10 +252,16 @@ just-edit/                 全部 .go 都在同一个 package main，按职责�
   frpc_guard_linux.go      Linux：带 PDEATHSIG 启动 frpc（fork 在永不退出的锁定线程上）
   frpc_guard_other.go      非 Linux：普通启动，退出只靠 SIGINT/SIGTERM/SIGHUP
   util.go                  小工具：JSON 响应、resolve() 路径解析（防穿越）、环境变量读取、地址显示
-  go.mod
+  *_test.go                单元层：每个 .go 一份同名测试（util / main / documents / annotations / git /
+                           git_http / frpc / frpc_guard_other / frpc_guard_linux）；契约层：api_test.go +
+                           api_helpers_test.go 用真 HTTP 打真路由表。全部用 gomocker v2 打桩，
+                           见「单元测试与覆盖率」
+  .github/workflows/       ci.yaml：ubuntu + windows 两个 job 跑 gofmt / vet / node --check /
+                           go test -gcflags=all=-l，并卡整包覆盖率 >= 99.9%
+  go.mod                   唯一的第三方依赖只服务于测试（gomocker/v2 → gomonkey）；生产代码仍是纯标准库
   Dockerfile               多阶段构建（go:1.27 → alpine:3.25），镜像内含 git / git-lfs / frp；
                            ENTRYPOINT 固定为 /opt/just-edit，不设 ENV/CMD，配置靠 docker run 追加参数
-  build.ps1              Windows 构建脚本：check / local / linux / docker / save，版本号取自 main.go
+  build.ps1              Windows 构建脚本：check / test / local / linux / docker / save，版本号取自 main.go
   build.sh               Linux / macOS 构建脚本，与 build.ps1 行为一致（产物同样落在 dist/）
   LICENSE                Apache-2.0
   .gitignore
@@ -201,7 +282,11 @@ just-edit/                 全部 .go 都在同一个 package main，按职责�
   便于局域网内前端联调；远端暴露请务必前置 Nginx/Caddy 做 HTTPS + 鉴权，请勿裸奔到公网。
 - 路径穿越已防护：`resolve()` 把相对路径限制在 `-root` 之内，上传接口再用 `filepath.Base` 剥离任何目录成分；
   前端解析预览里的相对链接时只承认服务器列出的稿件路径，`../` 越不出根目录。
-- 请求体上限：保存正文 64 MiB（`io.LimitReader`），上传 `multipart` 32 MiB（`ParseMultipartForm`）。
+- 请求体硬上限：`POST /api/file` 正文 64 MiB、`POST /api/upload` 整个 multipart 请求体 32 MiB，
+  超过一律 `413`（`body too large (limit 64 MiB)` / `upload too large (limit 32 MiB)`），**不会**截断后照样回 `ok`。
+  注意磁盘本身没有配额，长期写满仍要靠部署侧（容器卷 / 分区限额）兜。
+- `.just-edit/` 是保留目录：`/api/file`（读写）与 `/api/upload`（落点）指到它内部一律 `400 reserved path`，
+  标注文件只能通过标注接口改，避免绕过校验直接覆写标注存储。
 - Git 分支名 / 远端名白名单：允许 中英文 / 数字 / `_ - / .`，禁止空格、`..` 以及以 `-` 开头，
   无法把 URL 或额外参数直接塞给 git。注意 `/api/git/commit` 的 `files` 列表直接交给 `git add --`，
   目前**不做**白名单校验。
@@ -324,18 +409,20 @@ Android Chrome / Edge 的选择手柄都会触发；**iOS / iPadOS Safari 长按
 
 ## 接口一览
 
-`/healthz` 返回 `{"status":"ok","version":"1.0.0"}`（版本号是 `main.go` 里的 `version` 常量）。
+`/healthz` 返回 `{"status":"ok","version":"…"}`（版本号取自 `main.go` 里的包级 `version`，构建脚本会用
+`-ldflags "-X main.version=…"` 覆盖它，见「构建脚本」）。所有接口的错误响应统一是 `{"error":"…"}`
+（`application/json; charset=utf-8`），细节见下面的「错误与状态码约定」。
 
 | 方法 | 路径                              | 请求                                                           | 说明                                                                |
 | ---- | --------------------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------- |
 | GET  | /healthz                          | —                                                              | 健康检查 / 版本号                                                   |
 | GET  | /api/files                        | —                                                              | 列出稿件；遍历出错时响应额外带 `warning`                            |
-| GET  | /api/file?path=                   | —                                                              | 读取稿件正文（`text/markdown`）                                     |
-| POST | /api/file?path=                   | 原始 Markdown 文本（≤ 64 MiB）                                 | 保存正文：先写 `.tmp` 再 `rename`，返回 `saved_bytes`               |
-| GET  | /api/annotations?path=            | —                                                              | 读取全部标注                                                        |
-| POST | /api/annotations?path=            | `{"annotations":[...]}`                                        | 用数组整体覆盖                                                      |
-| POST | /api/annotations/add?path=        | 单条 Annotation JSON                                           | 新增单条；缺 `id` 时服务端生成 `ann_<unixnano>`                     |
-| POST | /api/annotations/update?path=&id= | `{"note":"...","status":"open\|resolved"}`（字段可只给一个）   | 局部更新，并刷新 `updated_at`                                       |
+| GET  | /api/file?path=                   | —                                                              | 读取稿件正文（`text/markdown`）；指向 `.just-edit/` → 400           |
+| POST | /api/file?path=                   | 原始 Markdown 文本（≤ 64 MiB，超出 413）                       | 保存正文：先写 `.tmp` 再 `rename`，返回 `saved_bytes`               |
+| GET  | /api/annotations?path=            | —                                                              | 读取全部标注，响应带 `savedAt` 水位                                 |
+| POST | /api/annotations?path=            | `{"annotations":[…],"ifSavedAt":"…"}`                          | 整表覆盖：必须带 `annotations`，逐条校验，水位对不上 → 409          |
+| POST | /api/annotations/add?path=        | 单条 Annotation JSON                                           | 新增单条；校验 `type`/`status`/`range` 与稿件存在，缺 `id` 服务端生成 |
+| POST | /api/annotations/update?path=&id= | `{"type","author","note","status","range"}`（可只给一个）      | 只改第一条命中，刷新 `updated_at`，返回改后整条                     |
 | POST | /api/annotations/delete?path=&id= | —                                                              | 删除单条                                                            |
 | GET  | /api/export/json?path=            | —                                                              | 下载 `<名>.annotations.json`                                        |
 | GET  | /api/export/md?path=              | —                                                              | 下载 `<名>.reviewed.md`（正文 + 批注索引）                          |
@@ -354,6 +441,43 @@ Android Chrome / Edge 的选择手柄都会触发；**iOS / iPadOS Safari 长按
 | POST | /api/git/push                     | `{"remote","branch","setUpstream":bool}`                       | `git push [--set-upstream] <remote> [branch]`                       |
 | POST | /api/git/ls-remote                | `{"remote"}`                                                   | 测试登录：返回远端分支列表，用于验证凭据可用                        |
 | GET  | /api/frp/status                   | —                                                              | frp 隧道状态：进程 / 连线 / 代理 / 最近日志（不含 token）           |
+
+### 错误与状态码约定
+
+- **统一形状**：错误一律 `{"error":"…"}`；git 失败还多带一个 `category`。未注册的 `/api/...` 不再掉进
+  静态兜底，而是 `404 {"error":"unknown api endpoint"}`（`application/json`，照样带 CORS 三件套）。
+- **守卫顺序统一**：方法 → 是否 Git 仓库 → 参数。24 条接口全部有方法守卫，误用方法在任何状态下都是 `405`，
+  文案只有 `GET only` / `POST only` / `GET/POST only` 三种。
+- **路径**：缺 `path` → `400 "missing ?path="`；越出 `-root` → `400 "path escapes root"`；
+  指到 `.just-edit/`（含目录本身，以及 `./`、`../`、反斜杠、大小写各种写法）→ `400 "reserved path"`。
+- **大小**：`/api/file` 正文 > 64 MiB、`/api/upload` 整个请求体 > 32 MiB → `413`，且不写盘、不截断。
+- **标注**：`type` ∈ `comment|highlight|insert|delete|replace`、`status` ∈ `open|resolved`、
+  `range` 必须 `start >= 0 && end > start`，否则 `400`（整表覆盖时文案带条目下标 `annotations[i]: …`）。
+  偏移是前端 JS 的 UTF-16 码元下标，服务端只做形状校验、**不**按字节比对正文。显式 `id` 重复 → `409 "duplicate id"`，
+  留空则生成 `ann_<unixnano>`。标注文件读不动（手改坏 JSON 等）一律 `500 "annotations file unreadable: …"`，
+  写操作绝不覆写、两个导出接口也绝不降级成「没有标注」（三处文案逐字相同），把文件修好即恢复。
+  `update` / `delete` 对从来没有标注文件的稿件返回 `404` 且不凭空创建；`delete` 只删第一条同 id
+  （响应 `{ok,removed,count,savedAt}`），`update` 返回 `{ok,annotation,savedAt}`。
+  `savedAt` 是标注文件 mtime 的 **RFC3339Nano** 水位：写请求可带 `ifSavedAt`，对不上 →
+  `409 "annotations changed concurrently, reload first"`（前端已接上：409 只提示重新加载，不覆盖本地编辑）。
+- **git 失败分类**：响应额外带 `category`，正文仍是脱敏 + 截断后的 git 输出。
+
+| category | HTTP | 触发文案（大小写不敏感，节选） |
+| -------- | ---- | ------------------------------ |
+| `auth` | 401 | authentication failed / invalid credentials / could not read Username / Permission denied (publickey) / terminal prompts disabled |
+| `network` | 502 | could not resolve host / failed to connect / connection refused / timed out / unable to access / the remote end hung up unexpectedly / RPC failed |
+| `ref-missing` | 404 | does not exist / not a valid object name / unknown revision / did not match any file(s)… |
+| `conflict` | 409 | already exists / non-fast-forward / rejected / cannot lock ref / would be overwritten / CONFLICT (content) / automatic merge failed |
+| `usage` | 400 | nothing to commit / usage: / not a git repository / does not appear to be a git repository / no such remote |
+| `unknown` | 500 | 其余一律保留 500 |
+
+  认不出就落 `500 / unknown`，宁可多报也不误判；这张表就是对外契约的一部分（`git_test.go` 里有表驱动用例钉住，
+  改它要同步 `api_test.go` 的契约用例与本节）。另外：凭据三接口与「是不是仓库」无关（非仓库也能设 / 看 / 清），
+  `/api/git/status` 在非仓库下仍是 200 `{"isRepo":false}`。
+- **frpc**：`/api/frp/status` 的 `phase` 恒在 `off|bad-config|no-frpc|starting|connecting|connected|exited` 内
+  （连 `startFrpc` 都没跑过的挂载也是 `off`），`proxies` / `readyProxies` / `recentLog` 永远是数组不会缺席；
+  配了管理接口时 `admin` 恒定 8 个键 `url` `reachable` `httpStatus` `status` `reconnecting` `connections` `error` `note`，
+  不可达时补零值，前端不必按存在性分支。一次进程生命周期里只拉一份 frpc（重复的启动请求会被忽略，见「frp 隧道」）。
 
 ## Git 使用
 
@@ -498,6 +622,8 @@ Linux 下用 `pkill frpc`。
 - frpc 配置里通常有 `auth.token`、代理的 `secretKey`：这些值不会出现在 `/api/frp/status`、前端或日志里
   （`token=` / `secretKey=` / `password=` 以及 URL 内嵌凭据都会被改写成 `***`）。
   本服务也不会去读 frpc 的 `/api/config`——那个接口会把完整配置连 token 一起吐出来。
+- 一次进程生命周期里只拉一份 frpc：`startFrpc` 发现已经有一个在被监督就直接返回（不会多拉一份，
+  也不会覆盖句柄、把前一个变成没人收的孤儿）。要重连就重启本服务（`stopFrpc` 之后再 `startFrpc` 才走得通）。
 - 别把 `frpc.toml` 放进 `-root` 里面，否则它会被稿件接口当文件读到。
 - 给 frpc 开 `webServer` 时把 `webServer.addr` 保持 `127.0.0.1`，别把管理端口暴露到公网。
 - 改 frpc 配置要重启服务才生效（本程序不做配置热加载）。

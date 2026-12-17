@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # build.sh —— just-edit 的标准构建脚本（Linux / macOS）。Windows 侧等价脚本是 build.ps1，行为一致。
 #
-#   ./build.sh                      # 默认全跑：check + local + linux + docker + save
+#   ./build.sh                      # 默认全跑：check + test + local + linux + docker + save
 #   ./build.sh check linux          # 只做代码检查 + 交叉编译 Linux 二进制
+#   ./build.sh test                 # 只跑单元测试（带 -gcflags=all=-l）与覆盖率
 #   ./build.sh docker save -V 1.2.0 # 指定版本号构建镜像并导出 tar
 #   ./build.sh -n docker save       # 干跑：只打印将要执行的命令
 #
@@ -17,11 +18,12 @@ usage() {
 用法: ./build.sh [目标...] [-V 版本] [-i 镜像名] [-o 输出目录] [-n] [-h]
 
   目标    check   gofmt 检查 + go vet
+          test    单元测试 + 语句覆盖率（go test -gcflags=all=-l，覆盖率写 coverage.out）
           local   当前平台二进制 -> dist/just-edit-v<版本>-<goos>-<goarch>
           linux   linux/amd64 二进制（CGO_ENABLED=0）-> dist/just-edit-v<版本>-linux-amd64
           docker  构建镜像 <镜像名>:<版本>（--build-arg VERSION 注入版本号）
           save    docker save -> dist/<镜像名基名>.v<版本>.tar（镜像不存在时先构建）
-          all     check local linux docker save（不给目标时就是它）
+          all     check test local linux docker save（不给目标时就是它）
   -V      覆盖版本号，默认取 main.go 里的 version
   -i      镜像名，默认 just-edit；可带 registry 前缀
   -o      输出目录，默认 dist
@@ -33,7 +35,7 @@ EOF
 TARGETS='' VERSION='' IMAGE='just-edit' OUT='dist' DRY=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    check|local|linux|docker|save|all) TARGETS="$TARGETS $1" ;;
+    check|test|local|linux|docker|save|all) TARGETS="$TARGETS $1" ;;
     -V|--version) VERSION=${2:-}; shift ;;
     -i|--image)   IMAGE=${2:-};   shift ;;
     -o|--out)     OUT=${2:-};     shift ;;
@@ -43,8 +45,8 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-case " $TARGETS " in *' all '*) TARGETS=' check local linux docker save' ;; esac
-[ -n "$TARGETS" ] || TARGETS=' check local linux docker save'
+case " $TARGETS " in *' all '*) TARGETS=' check test local linux docker save' ;; esac
+[ -n "$TARGETS" ] || TARGETS=' check test local linux docker save'
 
 want() { case " $TARGETS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 step() {
@@ -80,6 +82,15 @@ if want check; then
   FMT=$(gofmt -l .)
   if [ -n "$FMT" ]; then echo 'gofmt 未通过，下面这些文件需要 gofmt -w：'; echo "$FMT"; exit 1; fi
   step go vet ./...
+fi
+
+if want test; then
+  # 单元测试必须带 -gcflags=all=-l：gomocker 底下是 gomonkey，改的是函数入口的机器码，
+  # 被内联掉的调用打不到桩，覆盖率与断言都会失真。
+  step go test -count=1 -gcflags=all=-l -coverprofile=coverage.out ./...
+  if [ "$DRY" = 0 ] && [ -f coverage.out ]; then
+    printf '整包语句覆盖率: %s\n' "$(go tool cover -func=coverage.out | tail -1)"
+  fi
 fi
 
 if want local; then
