@@ -3,6 +3,8 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -11,6 +13,40 @@ import (
 	"strings"
 	"time"
 )
+
+// ---------------- 请求体硬上限与保留目录 ----------------
+
+const (
+	// maxFileBodyBytes 是 POST /api/file 正文的硬上限：超过一律 413，绝不静默截断后回 ok。
+	maxFileBodyBytes = 64 << 20
+	// maxUploadBytes 是 POST /api/upload 整个 multipart 请求体的硬上限（http.MaxBytesReader）。
+	maxUploadBytes = 32 << 20
+)
+
+// reservedDirName 是标注存储目录的名字。文件接口（/api/file、/api/upload）对它一律不读写，
+// 免得有人绕过标注接口的校验 / 并发语义，直接改写 *.annotations.json。
+const reservedDirName = ".just-edit"
+
+// inReservedDir 判断绝对路径 abs 是否落在 <rootDir>/.just-edit 之内（含该目录本身）。
+// 走 filepath.Rel 逐段比较而不是字符串前缀拼接，避开 Windows 分隔符与大小写的坑；
+// 首段还按大小写无关比较，这样在大小写不敏感的文件系统上 `.JUST-EDIT/x` 同样被拦下。
+// Rel 比不了（例如 rootDir 不是绝对路径）时一律按「保留目录内」处理：宁可误拒也不误放行。
+func inReservedDir(abs string) bool {
+	rel, err := filepath.Rel(rootDir, abs)
+	if err != nil {
+		return true
+	}
+	head := filepath.ToSlash(rel)
+	if i := strings.IndexByte(head, '/'); i >= 0 {
+		head = head[:i]
+	}
+	return strings.EqualFold(head, reservedDirName)
+}
+
+// tooLargeText 生成超限文案，数字直接取自上限常量，避免文案和真实上限各说各话。
+func tooLargeText(what string, limit int64) string {
+	return fmt.Sprintf("%s too large (limit %d MiB)", what, limit>>20)
+}
 
 // ---------------- 数据模型 ----------------
 
@@ -50,6 +86,10 @@ type annotationsFile struct {
 // ---------------- HTTP 处理器 ----------------
 
 func handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "GET only")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "version": version})
 }
 
@@ -96,8 +136,15 @@ func handleListFiles(w http.ResponseWriter, r *http.Request) {
 }
 
 // GET  /api/file?path=  读取稿件原文
-// POST /api/file?path=  保存稿件原文（请求体为原始 markdown 文本）
+// POST /api/file?path=  保存稿件原文（请求体为原始 markdown 文本，硬上限 64 MiB）
+//
+// 守卫顺序固定：方法（405）→ path 参数 / 越界（400）→ 保留目录（400 "reserved path"），
+// 这样同一个误用方法在任何参数状态下都是同一个结论。
 func handleFile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "GET/POST only")
+		return
+	}
 	rel := r.URL.Query().Get("path")
 	if rel == "" {
 		writeErr(w, http.StatusBadRequest, "missing ?path=")
@@ -108,8 +155,11 @@ func handleFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	switch r.Method {
-	case http.MethodGet:
+	if inReservedDir(abs) {
+		writeErr(w, http.StatusBadRequest, "reserved path")
+		return
+	}
+	if r.Method == http.MethodGet {
 		data, err := os.ReadFile(abs)
 		if err != nil {
 			writeErr(w, http.StatusNotFound, "file not found: "+err.Error())
@@ -117,39 +167,43 @@ func handleFile(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 		_, _ = w.Write(data)
-	case http.MethodPost:
-		body, err := io.ReadAll(io.LimitReader(r.Body, 64<<20))
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, "read body failed")
-			return
-		}
-		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		tmp := abs + ".tmp"
-		if err := os.WriteFile(tmp, body, 0o644); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		if err := os.Rename(tmp, abs); err != nil { // 原子替换，避免半截写入
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		info, _ := os.Stat(abs)
-		var sz int64
-		if info != nil {
-			sz = info.Size()
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": rel, "saved_bytes": sz})
-	default:
-		writeErr(w, http.StatusMethodNotAllowed, "GET/POST only")
+		return
 	}
+
+	// POST 保存：多读 1 字节用来判断「是不是还有更多」，超限就 413 且不写盘（不静默截断）。
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxFileBodyBytes+1))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "read body failed")
+		return
+	}
+	if int64(len(body)) > maxFileBodyBytes {
+		writeErr(w, http.StatusRequestEntityTooLarge, tooLargeText("body", maxFileBodyBytes))
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	tmp := abs + ".tmp"
+	if err := os.WriteFile(tmp, body, 0o644); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := os.Rename(tmp, abs); err != nil { // 原子替换，避免半截写入
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	info, _ := os.Stat(abs)
+	var sz int64
+	if info != nil {
+		sz = info.Size()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": rel, "saved_bytes": sz})
 }
 
 // ---------------- 上传（MD/JSON 到指定目录，支持覆盖 / 重命名） ----------------
 
-// POST /api/upload  multipart/form-data
+// POST /api/upload  multipart/form-data（整个请求体硬上限 32 MiB）
 //
 //	file      文件本体
 //	dir       目标子目录（相对稿件根，可空）
@@ -160,7 +214,14 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "POST only")
 		return
 	}
-	if err := r.ParseMultipartForm(32 << 20); err != nil {
+	// MaxBytesReader 把「内存阈值」变成「请求体硬上限」：读到 32 MiB 之外还有字节就直接报错。
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
+	if err := r.ParseMultipartForm(maxUploadBytes); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeErr(w, http.StatusRequestEntityTooLarge, tooLargeText("upload", maxUploadBytes))
+			return
+		}
 		writeErr(w, http.StatusBadRequest, "解析上传失败: "+err.Error())
 		return
 	}
@@ -195,6 +256,10 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 	abs, err := resolve(targetRel)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if inReservedDir(abs) {
+		writeErr(w, http.StatusBadRequest, "reserved path")
 		return
 	}
 	if _, err := os.Stat(abs); err == nil && !overwrite {

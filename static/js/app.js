@@ -5,6 +5,7 @@
   var state = {
     path: '',
     annotations: [],
+    annSavedAt: '', // 标注文件的 savedAt 水位（GET 时记下、保存后刷新）：保存时回带 ifSavedAt，对不上服务器就 409
     dirty: false,
     mode: 'preview', // preview | edit
     fileList: [], // 下拉里的稿件路径（后端已按路径排序），供「上一个 / 下一个」与相对链接校验用
@@ -276,13 +277,30 @@
       .then(function (md) {
         state.path = path;
         state.dirty = false;
+        state.annSavedAt = ''; // 换稿件先把上一份的水位清掉，别把 A 稿的 ifSavedAt 带到 B 稿
         els.source.value = md;
         els.title.textContent = path;
         els.fileSel.value = path;
-        return api('/api/annotations?path=' + encodeURIComponent(path)).then(function (r) { return r.json(); });
+        return api('/api/annotations?path=' + encodeURIComponent(path)).then(function (r) { return r.json(); })
+          .catch(function (e) {
+            // 标注读取失败：必须把上一份稿件的标注列表清掉。
+            // 否则「新稿件还没有标注文件」时，state.path 已经是新稿件、
+            // state.annotations 还是旧稿件那一份，一保存就被整表覆盖写进新稿件。
+            state.annotations = [];
+            state.annSavedAt = ''; // 水位同步清掉：读不到就不带旧水位去保存
+            renderPreview();
+            renderAnnList();
+            return { failed: true, message: e && e.message ? e.message : String(e) };
+          });
       })
       .then(function (a) {
+        if (a && a.failed) { // 正文已加载成功、只是标注读失败：状态栏说明，不走成功分支
+          updateFileNav();
+          setStatus('标注读取失败: ' + a.message);
+          return;
+        }
         state.annotations = a.annotations || [];
+        state.annSavedAt = a.savedAt || ''; // 没有标注文件时是空串，保存时照样带上（服务端对空串 = 文件不存在）
         renderPreview();
         renderAnnList();
         updateFileNav();
@@ -308,8 +326,20 @@
     return api('/api/annotations?path=' + encodeURIComponent(state.path), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ annotations: state.annotations })
-    }).then(function (r) { return r.json(); }).catch(function (e) { setStatus('标注保存失败: ' + e.message); });
+      // ifSavedAt 永远带上（空串也一样）：服务端拿它和标注文件的 savedAt 比对，对不上就 409。
+      body: JSON.stringify({ annotations: state.annotations, ifSavedAt: state.annSavedAt })
+    }).then(function (r) { return r.json(); }).then(function (res) {
+      state.annSavedAt = res.savedAt || ''; // 写成功后水位刷新，下一次保存比对的就是这一版
+    }).catch(function (e) {
+      // api() 把非 2xx 变成 Error，message 就是服务端 {"error":…} 里的文案；
+      // 409 那句固定是 "annotations changed concurrently, reload first"，按它判定水位撞车。
+      // 撞车时只提示，不覆盖本地 state.annotations：让用户先重新加载稿件，别把别人的改动顶掉。
+      if (e && /changed concurrently/.test(e.message)) {
+        setStatus('标注已被别处改动，请重新加载稿件后再编辑');
+        return;
+      }
+      setStatus('标注保存失败: ' + e.message);
+    });
   }
 
   function newFile() {

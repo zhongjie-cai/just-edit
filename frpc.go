@@ -1,4 +1,9 @@
 // frp 隧道监督：拉起 frpc、接管日志并判定连线状态、持续对外汇报、退出时收掉子进程。
+//
+// 「全修」批次 3 定下的对外契约：
+//   - /api/frp/status 只允许 GET，误用方法 → 405 "GET only"（与其它只读接口同一文案）；
+//   - frpcSt 的初值就是 off / "未启用"，三个数组字段非 nil，所以 phase 不会出现枚举外的空串；
+//   - admin 段（配了 frpc 管理接口时才有）在任何探测结果下键集合一致，缺的值补零值。
 
 package main
 
@@ -38,6 +43,8 @@ const (
 // phase：off（未配置）| bad-config（路径无效）| no-frpc（找不到 frpc）|
 //
 //	starting | connecting | connected | exited
+//
+// phase 只会是上面枚举里的值：连「没跑过 startFrpc」的初值也是 off（见 frpcInitialStatus）。
 type frpcStatus struct {
 	Enabled      bool     `json:"enabled"`
 	Phase        string   `json:"phase"`
@@ -60,13 +67,27 @@ type frpcStatus struct {
 }
 
 var (
-	frpcMu      sync.Mutex
-	frpcSt      = frpcStatus{Proxies: []string{}, ReadyProxies: []string{}, RecentLog: []string{}}
+	frpcMu sync.Mutex
+	// frpcSt 的初值就是「未启用」基线：任何绕过 main()（也就绕过 startFrpc）的挂载方式
+	// —— API 契约测试、别人拿 newMux 直接挂路由 —— 对外都只会给出枚举内的 phase。
+	frpcSt      = frpcInitialStatus()
 	frpcCmd     *exec.Cmd
 	frpcDone    chan struct{} // cmd.Wait() 返回后关闭，用来确认 frpc 真的没了
 	frpcStarted time.Time
 	frpcAdmin   *frpcAdminTarget // 配置里带 webServer / adminAddr 时，可向 frpc 自身要状态
 )
+
+// frpcInitialStatus 返回 frpcSt 的初值基线（phase=off、note=未启用，三个数组非 nil）。
+// 测试复位包级状态时也用它，保证「初值」与「复位值」永远是同一份形状。
+func frpcInitialStatus() frpcStatus {
+	return frpcStatus{
+		Phase:        "off",
+		Note:         "未启用",
+		Proxies:      []string{},
+		ReadyProxies: []string{},
+		RecentLog:    []string{},
+	}
+}
 
 // frpcAdminTarget 是 frpc 自带的管理接口（frpc.toml 里的 webServer 段）。
 type frpcAdminTarget struct {
@@ -180,6 +201,16 @@ func startFrpc(cfgArg string) {
 	abs, err := filepath.Abs(cfgArg)
 	if err != nil {
 		abs = cfgArg
+	}
+	// 幂等保护：已经有一个 frpc 在监督中就不要再拉一份 —— 多拉一份会多出两套日志管道
+	// 和两个监督 goroutine，包级句柄还被覆盖，之前那个 frpc 就没人收了（stopFrpc 只认最后一次）。
+	// stopFrpc 会把 frpcCmd 置 nil，所以「先停再起」仍然走得通。
+	frpcMu.Lock()
+	running, phase, pid := frpcCmd != nil && frpcSt.Running, frpcSt.Phase, frpcSt.PID
+	frpcMu.Unlock()
+	if running {
+		log.Printf("frpc 已在运行（phase=%s pid=%d），忽略重复的启动请求", phase, pid)
+		return
 	}
 	st, err := os.Stat(abs)
 	if err != nil || st.IsDir() {
@@ -373,6 +404,12 @@ func frpcVerifyStart() {
 }
 
 // frpcAdminProbe 向 frpc 自己的管理接口要一份权威状态（需要在 frpc.toml 里配 webServer）。
+// 返回 nil 只有一种情况：压根没配管理接口（那时 handleFrpcStatus 连 admin 字段都不带）。
+//
+// 只要不是 nil，键集合就与状态无关：url / reachable / httpStatus / status / reconnecting /
+// connections / error / note —— 探测失败时 reachable=false、error 是原因，其余补零值
+// （httpStatus 0、status 与 note 空串、reconnecting false、connections 空数组）。
+// 前端因此永远不必按「某个键存不存在」分支，只看值。
 func frpcAdminProbe() map[string]any {
 	frpcMu.Lock()
 	t := frpcAdmin
@@ -380,7 +417,16 @@ func frpcAdminProbe() map[string]any {
 	if t == nil {
 		return nil
 	}
-	out := map[string]any{"url": t.url, "reachable": false}
+	out := map[string]any{
+		"url":          t.url,
+		"reachable":    false,
+		"httpStatus":   0,
+		"status":       "",
+		"reconnecting": false,
+		"connections":  []map[string]any{},
+		"error":        "",
+		"note":         "",
+	}
 	req, err := http.NewRequest(http.MethodGet, t.url, nil)
 	if err != nil {
 		out["error"] = err.Error()
@@ -435,9 +481,10 @@ func frpcAdminProbe() map[string]any {
 }
 
 // handleFrpcStatus 供前端轮询：进程状态 + 日志推导出的连线状态 + （若可用）frpc 自身状态。
+// 方法守卫的文案与其它只读接口一致（英文 "GET only"）。
 func handleFrpcStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		writeErr(w, http.StatusMethodNotAllowed, "只支持 GET")
+		writeErr(w, http.StatusMethodNotAllowed, "GET only")
 		return
 	}
 	frpcMu.Lock()

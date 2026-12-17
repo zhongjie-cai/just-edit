@@ -93,33 +93,7 @@ func main() {
 	}
 	// 可选的 frp 隧道：给了配置就在启动时拉起 frpc（起不来只记录问题，不影响本服务启动）。
 	startFrpc(frpcConfig)
-	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", handleHealth)
-	mux.HandleFunc("/api/files", handleListFiles)
-	mux.HandleFunc("/api/file", handleFile)
-	mux.HandleFunc("/api/annotations", handleAnnotations)
-	mux.HandleFunc("/api/annotations/add", handleAnnotationAdd)
-	mux.HandleFunc("/api/annotations/update", handleAnnotationUpdate)
-	mux.HandleFunc("/api/annotations/delete", handleAnnotationDelete)
-	mux.HandleFunc("/api/export/json", handleExportJSON)
-	mux.HandleFunc("/api/export/md", handleExportMD)
-	mux.HandleFunc("/api/upload", handleUpload)
-	mux.HandleFunc("/api/git/status", handleGitStatus)
-	mux.HandleFunc("/api/git/branches", handleGitBranches)
-	mux.HandleFunc("/api/git/branch", handleGitNewBranch)
-	mux.HandleFunc("/api/git/checkout", handleGitCheckout)
-	mux.HandleFunc("/api/git/commit", handleGitCommit)
-	mux.HandleFunc("/api/git/cred-status", handleGitCredStatus)
-	mux.HandleFunc("/api/git/cred", handleGitCredSet)
-	mux.HandleFunc("/api/git/cred-clear", handleGitCredClear)
-	mux.HandleFunc("/api/git/remotes", handleGitRemotes)
-	mux.HandleFunc("/api/git/fetch", handleGitFetch)
-	mux.HandleFunc("/api/git/pull", handleGitPull)
-	mux.HandleFunc("/api/git/push", handleGitPush)
-	mux.HandleFunc("/api/git/ls-remote", handleGitLsRemote)
-	mux.HandleFunc("/api/frp/status", handleFrpcStatus)
-
-	mux.Handle("/", http.FileServer(http.FS(static)))
+	mux := newMux(static)
 
 	srv := &http.Server{
 		Addr:              addr,
@@ -145,6 +119,49 @@ func main() {
 		stopFrpc(3 * time.Second)
 		os.Exit(1)
 	}
+}
+
+// newMux 注册全部路由。抽出来是为了让 API 契约测试能用「线上同一张路由表」，
+// 不会出现「测试里注册了、生产里没注册」或反过来少一路的情况。
+func newMux(static fs.FS) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", handleHealth)
+	mux.HandleFunc("/api/files", handleListFiles)
+	mux.HandleFunc("/api/file", handleFile)
+	mux.HandleFunc("/api/annotations", handleAnnotations)
+	mux.HandleFunc("/api/annotations/add", handleAnnotationAdd)
+	mux.HandleFunc("/api/annotations/update", handleAnnotationUpdate)
+	mux.HandleFunc("/api/annotations/delete", handleAnnotationDelete)
+	mux.HandleFunc("/api/export/json", handleExportJSON)
+	mux.HandleFunc("/api/export/md", handleExportMD)
+	mux.HandleFunc("/api/upload", handleUpload)
+	mux.HandleFunc("/api/git/status", handleGitStatus)
+	mux.HandleFunc("/api/git/branches", handleGitBranches)
+	mux.HandleFunc("/api/git/branch", handleGitNewBranch)
+	mux.HandleFunc("/api/git/checkout", handleGitCheckout)
+	mux.HandleFunc("/api/git/commit", handleGitCommit)
+	mux.HandleFunc("/api/git/cred-status", handleGitCredStatus)
+	mux.HandleFunc("/api/git/cred", handleGitCredSet)
+	mux.HandleFunc("/api/git/cred-clear", handleGitCredClear)
+	mux.HandleFunc("/api/git/remotes", handleGitRemotes)
+	mux.HandleFunc("/api/git/fetch", handleGitFetch)
+	mux.HandleFunc("/api/git/pull", handleGitPull)
+	mux.HandleFunc("/api/git/push", handleGitPush)
+	mux.HandleFunc("/api/git/ls-remote", handleGitLsRemote)
+	mux.HandleFunc("/api/frp/status", handleFrpcStatus)
+	// /api/ 子树的兜底：没注册过的 API 路径一律 JSON 404，
+	// 不让它们掉到下面的 "/" FileServer 上拿到 text/plain 的 "404 page not found"。
+	// 已注册的精确 pattern（/api/file、/api/annotations/add…）比它更具体，优先级不受影响。
+	mux.HandleFunc("/api/", handleUnknownAPI)
+	// 最后兜底：静态前端（go:embed 出来的那份）
+	mux.Handle("/", http.FileServer(http.FS(static)))
+	return mux
+}
+
+// handleUnknownAPI 是 /api/ 的兜底 handler：对外形状和其它接口的错误响应完全一致
+// （{"error":"…"} + application/json; charset=utf-8），只是状态码固定 404。
+func handleUnknownAPI(w http.ResponseWriter, r *http.Request) {
+	writeErr(w, http.StatusNotFound, "unknown api endpoint")
 }
 
 // withCORS 允许局域网内其它前端调试（远端在线编辑场景）。

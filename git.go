@@ -1,4 +1,14 @@
 // Git：内存态凭据 + 本程序自充的一次性 credential helper + 状态 / 分支 / 提交 / 远端接口。
+//
+// 「全修」批次 3 定下的对外契约（语义以本注释为准）：
+//   - 守卫顺序一律「方法 → 是否 Git 仓库 → 参数校验」：误用方法永远 405，
+//     不再因为目录是不是仓库而漂到 400；文案统一英文 "GET only" / "POST only"。
+//   - 凭据三接口（cred / cred-status / cred-clear）只反映本进程内存态，与「是不是仓库」无关，
+//     所以都不带 isGitRepo 守卫（非仓库也能设 / 看 / 清）。
+//   - git 命令失败不再一律 500：按 gitFailure 的固定分类表映射状态码，响应体在原有字段上
+//     **只增不减**（错误响应 = {error, category}，成功响应 = {ok, output}）。
+//   - 顺序硬要求：git 的原始输出先经 capGitOut（redactCred 脱敏 + 截断）才能参与分类、
+//     才能写进响应，杜绝「把 stderr 里的口令 / 令牌外泄」的回归。
 
 package main
 
@@ -162,6 +172,94 @@ func capGitOut(s string) string {
 	return "…(前段输出已截断)…\n" + s[len(s)-max:]
 }
 
+// gitFailureSpecs 是「git 失败文案 → (状态码, 类别)」的固定分类表，声明顺序就是优先级。
+// patterns 一律写成小写：gitFailure 把待匹配文本 ToLower 之后再比，所以匹配大小写不敏感。
+// 这张表就是对外契约的一部分：改它等于改状态码，必须同步 api_test.go 里的契约用例与 README 的表。
+// 认不出的输出一律落到最后的 500 / unknown。
+var gitFailureSpecs = []struct {
+	status   int
+	category string
+	patterns []string
+}{
+	{http.StatusUnauthorized, "auth", []string{
+		"authentication failed",
+		"invalid credentials",
+		"could not read username",
+		"permission denied (publickey)",
+		"terminal prompts disabled",
+		"authentication required",
+	}},
+	{http.StatusBadGateway, "network", []string{
+		"could not resolve host",
+		"failed to connect",
+		"connection refused",
+		"timed out",
+		"unable to access",
+		"the remote end hung up unexpectedly",
+		"rpc failed",
+	}},
+	{http.StatusNotFound, "ref-missing", []string{
+		"does not exist",
+		"not a valid object name",
+		"unknown revision",
+		"did not match any file(s) known to git",
+		"did not match any files", // git add <不存在的文件> 的实际文案，不带 "known to git"
+	}},
+	{http.StatusConflict, "conflict", []string{
+		"already exists",
+		"non-fast-forward",
+		"rejected", // 覆盖 push 的 "was rejected" 与 "were rejected"
+		"cannot lock ref",
+		"would be overwritten",
+		"conflict (content)", // pull / merge 撞车
+		"automatic merge failed",
+		"merge conflict",
+	}},
+	{http.StatusBadRequest, "usage", []string{
+		"nothing to commit",
+		"nothing added to commit",
+		"usage:",
+		"not a git repository",
+		"does not appear to be a git repository",
+		"no such remote",
+		"unknown command",
+	}},
+}
+
+// gitFailure 把一次 git 命令失败归类成 (状态码, 类别)，认不出就是 500 / "unknown"。
+// 匹配优先级：stderr 优先，其次 stdout；同一份文本内按 gitFailureSpecs 的声明顺序。
+//
+// 传进来的必须是**已经脱敏**的文本（调用方一律先过 capGitOut）：
+// 一是绝不让藏在 URL 里的口令参与判定（否则会按凭据片段误分类），
+// 二是保证「写进响应的」与「用来分类的」是同一份已脱敏文本。
+func gitFailure(stderr, stdout string) (int, string) {
+	for _, text := range []string{strings.ToLower(stderr), strings.ToLower(stdout)} {
+		for _, spec := range gitFailureSpecs {
+			for _, p := range spec.patterns {
+				if strings.Contains(text, p) {
+					return spec.status, spec.category
+				}
+			}
+		}
+	}
+	return http.StatusInternalServerError, "unknown"
+}
+
+// respondGitFailure 写 git 命令失败的响应：先 capGitOut（脱敏 + 截断），据此分类，
+// 再把状态码、category 与已脱敏的正文一起写出。prefix 是 handler 自己补的中文说明（可为空）。
+// 正文优先取 stderr；stderr 空得没法给用户看时退回 stdout —— git 有几条结论是写到 stdout 的
+// （最典型的就是 git commit 在干净工作区上的 "nothing to commit, working tree clean"），
+// 旧实现同样不给正文，这里只是把空文案补上，不减少任何字段。
+func respondGitFailure(w http.ResponseWriter, stderr, stdout, prefix string) {
+	safeErr, safeOut := capGitOut(stderr), capGitOut(stdout)
+	status, category := gitFailure(safeErr, safeOut)
+	msg := safeErr
+	if msg == "" {
+		msg = safeOut
+	}
+	writeJSON(w, status, map[string]any{"error": prefix + msg, "category": category})
+}
+
 func runGit(args ...string) (string, string, error) {
 	return runGitAuth(false, args...)
 }
@@ -222,9 +320,16 @@ func safeRemoteName(s string) bool {
 }
 
 // respondGitResult 统一返回远端操作（fetch / pull / push）的输出。
+// 失败时正文仍是「stderr + 换行 + stdout」那一整段（脱敏 + 截断后），只是状态码按
+// gitFailure 分类，并多带一个 category；成功形状 {ok,output} 一字未改。
 func respondGitResult(w http.ResponseWriter, out, eerr string, err error) {
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, capGitOut(eerr+"\n"+out))
+		safeErr, safeOut := capGitOut(eerr), capGitOut(out) // 脱敏 + 截断先于分类与写入
+		status, category := gitFailure(safeErr, safeOut)
+		writeJSON(w, status, map[string]any{
+			"error":    capGitOut(safeErr + "\n" + safeOut),
+			"category": category,
+		})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": capGitOut(out + "\n" + eerr)})
@@ -256,6 +361,10 @@ func safeBranchName(s string) bool {
 
 // GET /api/git/status
 func handleGitStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "GET only")
+		return
+	}
 	if !isGitRepo {
 		writeJSON(w, http.StatusOK, map[string]any{"isRepo": false})
 		return
@@ -267,14 +376,20 @@ func handleGitStatus(w http.ResponseWriter, r *http.Request) {
 		File   string `json:"file"`
 	}
 	changes := []change{}
-	for _, line := range strings.Split(strings.TrimSpace(statusOut), "\n") {
+	// porcelain 每行是「XY + 空格 + 路径」。必须按行切之后再单独处理，
+	// 不能先把整段 TrimSpace：首行常常是 " M file" 这种前导空格的状态，
+	// 整段一 trim 就把它的 X 列削掉，第二列起就全错位了。
+	for _, line := range strings.Split(statusOut, "\n") {
+		line = strings.TrimRight(line, "\r")
 		if len(line) < 4 {
 			continue
 		}
-		changes = append(changes, change{
-			Status: strings.TrimSpace(line[:2]),
-			File:   strings.TrimSpace(line[3:]),
-		})
+		status := strings.TrimSpace(line[:2])
+		file := strings.TrimSpace(line[2:])
+		if status == "" || file == "" {
+			continue
+		}
+		changes = append(changes, change{Status: status, File: file})
 	}
 	recent, _, _ := runGit("log", "-5", "--pretty=format:%h %s (%an, %ar)")
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -287,6 +402,10 @@ func handleGitStatus(w http.ResponseWriter, r *http.Request) {
 
 // GET /api/git/branches
 func handleGitBranches(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "GET only")
+		return
+	}
 	if !isGitRepo {
 		writeErr(w, http.StatusBadRequest, "当前稿件目录不是 Git 仓库")
 		return
@@ -313,12 +432,12 @@ func handleGitBranches(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/git/branch  {name, from, checkout}
 func handleGitNewBranch(w http.ResponseWriter, r *http.Request) {
-	if !isGitRepo {
-		writeErr(w, http.StatusBadRequest, "当前稿件目录不是 Git 仓库")
-		return
-	}
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "POST only")
+		return
+	}
+	if !isGitRepo {
+		writeErr(w, http.StatusBadRequest, "当前稿件目录不是 Git 仓库")
 		return
 	}
 	var req struct {
@@ -347,12 +466,12 @@ func handleGitNewBranch(w http.ResponseWriter, r *http.Request) {
 		args = append(args, req.From)
 	}
 	if _, eerr, err := runGit(args...); err != nil {
-		writeErr(w, http.StatusInternalServerError, strings.TrimSpace(eerr))
+		respondGitFailure(w, eerr, "", "")
 		return
 	}
 	if req.Checkout {
 		if _, eerr, err := runGit("checkout", req.Name); err != nil {
-			writeErr(w, http.StatusInternalServerError, "分支已创建，但切换失败: "+strings.TrimSpace(eerr))
+			respondGitFailure(w, eerr, "", "分支已创建，但切换失败: ")
 			return
 		}
 	}
@@ -361,12 +480,12 @@ func handleGitNewBranch(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/git/checkout  {name}
 func handleGitCheckout(w http.ResponseWriter, r *http.Request) {
-	if !isGitRepo {
-		writeErr(w, http.StatusBadRequest, "当前稿件目录不是 Git 仓库")
-		return
-	}
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "POST only")
+		return
+	}
+	if !isGitRepo {
+		writeErr(w, http.StatusBadRequest, "当前稿件目录不是 Git 仓库")
 		return
 	}
 	var req struct {
@@ -383,7 +502,7 @@ func handleGitCheckout(w http.ResponseWriter, r *http.Request) {
 	}
 	out, eerr, err := runGit("checkout", req.Name)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, strings.TrimSpace(eerr))
+		respondGitFailure(w, eerr, out, "")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": strings.TrimSpace(out + eerr)})
@@ -391,12 +510,12 @@ func handleGitCheckout(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/git/commit  {message, files, all}
 func handleGitCommit(w http.ResponseWriter, r *http.Request) {
-	if !isGitRepo {
-		writeErr(w, http.StatusBadRequest, "当前稿件目录不是 Git 仓库")
-		return
-	}
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "POST only")
+		return
+	}
+	if !isGitRepo {
+		writeErr(w, http.StatusBadRequest, "当前稿件目录不是 Git 仓库")
 		return
 	}
 	var req struct {
@@ -415,19 +534,19 @@ func handleGitCommit(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.All || len(req.Files) == 0 {
 		if _, eerr, err := runGit("add", "-A"); err != nil {
-			writeErr(w, http.StatusInternalServerError, strings.TrimSpace(eerr))
+			respondGitFailure(w, eerr, "", "")
 			return
 		}
 	} else {
 		addArgs := append([]string{"add", "--"}, req.Files...)
 		if _, eerr, err := runGit(addArgs...); err != nil {
-			writeErr(w, http.StatusInternalServerError, strings.TrimSpace(eerr))
+			respondGitFailure(w, eerr, "", "")
 			return
 		}
 	}
 	out, eerr, err := runGit("commit", "-m", req.Message)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, strings.TrimSpace(eerr))
+		respondGitFailure(w, eerr, out, "")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": strings.TrimSpace(out)})
@@ -443,11 +562,9 @@ func handleGitCredStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 // POST /api/git/cred  {username,password,host}  手动登录：凭据只存内存，不落盘
+// 凭据是本进程内存态，与「稿件目录是不是 Git 仓库」无关，所以这里没有 isGitRepo 守卫
+// （与 cred-status / cred-clear 同口径：非仓库也能先设好凭据，再指向某个仓库使用）。
 func handleGitCredSet(w http.ResponseWriter, r *http.Request) {
-	if !isGitRepo {
-		writeErr(w, http.StatusBadRequest, "当前稿件目录不是 Git 仓库")
-		return
-	}
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "POST only")
 		return
@@ -498,6 +615,10 @@ func handleGitCredClear(w http.ResponseWriter, r *http.Request) {
 
 // GET /api/git/remotes  远端列表（URL 里的账号 / 令牌一律脱敏）
 func handleGitRemotes(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "GET only")
+		return
+	}
 	if !isGitRepo {
 		writeJSON(w, http.StatusOK, map[string]any{"remotes": []map[string]string{}})
 		return
@@ -521,12 +642,12 @@ func handleGitRemotes(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/git/fetch  {remote, prune}
 func handleGitFetch(w http.ResponseWriter, r *http.Request) {
-	if !isGitRepo {
-		writeErr(w, http.StatusBadRequest, "当前稿件目录不是 Git 仓库")
-		return
-	}
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "POST only")
+		return
+	}
+	if !isGitRepo {
+		writeErr(w, http.StatusBadRequest, "当前稿件目录不是 Git 仓库")
 		return
 	}
 	var req struct {
@@ -554,12 +675,12 @@ func handleGitFetch(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/git/pull  {remote, branch, rebase}
 func handleGitPull(w http.ResponseWriter, r *http.Request) {
-	if !isGitRepo {
-		writeErr(w, http.StatusBadRequest, "当前稿件目录不是 Git 仓库")
-		return
-	}
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "POST only")
+		return
+	}
+	if !isGitRepo {
+		writeErr(w, http.StatusBadRequest, "当前稿件目录不是 Git 仓库")
 		return
 	}
 	var req struct {
@@ -594,12 +715,12 @@ func handleGitPull(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/git/push  {remote, branch, setUpstream}
 func handleGitPush(w http.ResponseWriter, r *http.Request) {
-	if !isGitRepo {
-		writeErr(w, http.StatusBadRequest, "当前稿件目录不是 Git 仓库")
-		return
-	}
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "POST only")
+		return
+	}
+	if !isGitRepo {
+		writeErr(w, http.StatusBadRequest, "当前稿件目录不是 Git 仓库")
 		return
 	}
 	var req struct {
@@ -634,12 +755,12 @@ func handleGitPush(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/git/ls-remote  {remote}  验证凭据是否可用（相当于一次"登录测试"）
 func handleGitLsRemote(w http.ResponseWriter, r *http.Request) {
-	if !isGitRepo {
-		writeErr(w, http.StatusBadRequest, "当前稿件目录不是 Git 仓库")
-		return
-	}
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "POST only")
+		return
+	}
+	if !isGitRepo {
+		writeErr(w, http.StatusBadRequest, "当前稿件目录不是 Git 仓库")
 		return
 	}
 	var req struct {
@@ -656,7 +777,8 @@ func handleGitLsRemote(w http.ResponseWriter, r *http.Request) {
 	}
 	out, eerr, err := runGitAuth(true, "ls-remote", "--heads", remote)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, capGitOut(eerr))
+		// 正文只取 stderr：stdout 的噪声不外泄（脱敏 + 截断在 respondGitFailure 里完成）。
+		respondGitFailure(w, eerr, "", "")
 		return
 	}
 	branches := []string{}
