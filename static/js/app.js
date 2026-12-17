@@ -6,6 +6,7 @@
     path: '',
     annotations: [],
     annSavedAt: '', // 标注文件的 savedAt 水位（GET 时记下、保存后刷新）：保存时回带 ifSavedAt，对不上服务器就 409
+    annUnsaved: false, // 标注保存被 409 挡下时为 true：本地列表还在，但没落盘，界面要提示
     dirty: false,
     mode: 'preview', // preview | edit
     fileList: [], // 下拉里的稿件路径（后端已按路径排序），供「上一个 / 下一个」与相对链接校验用
@@ -42,6 +43,7 @@
     els.btnAnnotate = $('btnAnnotate');
     els.annList = $('annList');
     els.annCount = $('annCount');
+    els.annDirty = $('annDirty');
     els.author = $('author');
     els.themeSel = $('theme');
     els.menuAlpha = $('menuAlpha');
@@ -278,6 +280,8 @@
         state.path = path;
         state.dirty = false;
         state.annSavedAt = ''; // 换稿件先把上一份的水位清掉，别把 A 稿的 ifSavedAt 带到 B 稿
+    state.annUnsaved = false;
+    updateAnnDirty();
         els.source.value = md;
         els.title.textContent = path;
         els.fileSel.value = path;
@@ -316,7 +320,7 @@
       headers: { 'Content-Type': 'text/plain; charset=utf-8' },
       body: els.source.value
     }).then(function (r) { return r.json(); }).then(function (res) {
-      state.dirty = false;
+      markClean(); // 正文落盘了，标题栏上的 * 也要去掉，否则一直显示「有未保存改动」
       setStatus('已保存 ' + (res.saved_bytes || 0) + ' 字节');
     }).catch(function (e) { setStatus('保存失败: ' + e.message); });
   }
@@ -330,11 +334,15 @@
       body: JSON.stringify({ annotations: state.annotations, ifSavedAt: state.annSavedAt })
     }).then(function (r) { return r.json(); }).then(function (res) {
       state.annSavedAt = res.savedAt || ''; // 写成功后水位刷新，下一次保存比对的就是这一版
+      state.annUnsaved = false;
+      updateAnnDirty();
     }).catch(function (e) {
       // api() 把非 2xx 变成 Error，message 就是服务端 {"error":…} 里的文案；
       // 409 那句固定是 "annotations changed concurrently, reload first"，按它判定水位撞车。
       // 撞车时只提示，不覆盖本地 state.annotations：让用户先重新加载稿件，别把别人的改动顶掉。
       if (e && /changed concurrently/.test(e.message)) {
+        state.annUnsaved = true; // 本地这几条还在，但没落盘，界面上要看得见
+        updateAnnDirty();
         setStatus('标注已被别处改动，请重新加载稿件后再编辑');
         return;
       }
@@ -656,6 +664,19 @@
     if (!state.dirty) { state.dirty = true; }
     els.title.textContent = state.path + ' *';
     if (state.sel) { state.sel = null; updateSelHint(); } // 正文要变了，纯文本偏移不再可靠
+  }
+
+  // markClean 是 markDirty 的反向：正文真的落盘了，把标题栏的 * 收回。
+  function markClean() {
+    state.dirty = false;
+    els.title.textContent = state.path;
+  }
+
+  // updateAnnDirty 显示/收起「标注未保存」提示。409 时本地列表是干净的（没被别人的改动顶掉），
+  // 但那几条确实没落盘，界面上必须留一个可见的痕迹，否则用户以为已经存上了。
+  function updateAnnDirty() {
+    if (!els.annDirty) return;
+    els.annDirty.hidden = !state.annUnsaved;
   }
 
   // ---------- 导出 ----------
