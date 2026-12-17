@@ -16,10 +16,10 @@
   离开页面前浏览器会提醒。
 - 查找替换：`Ctrl+F` 面板（打开时自动切到编辑态），支持 查找下一个 / 替换 / 全部替换。
 - 界面主题：顶栏「主题」下拉可切 跟随系统 / 浅色 / 深色，选择记在浏览器 `localStorage`，刷新后保持；
-  选「跟随系统」时会随系统深浅即时切换，见「界面主题与配色」。
+  选「跟随系统」时会随系统深浅即时切换，见「界面主题与配色」。旁边的「菜单透明度」滑块调标注条的半透明程度，同样记住。
 - 审阅标注：在预览区选中文字，按 批注 / 高亮 / 增补建议 / 删除标记 / 替换 五类打标注；
-  选中后点右键（触摸屏上是长按）直接弹出类型菜单，点一项就落标注；选区之后就算丢了也不影响落点，
-  见「标注怎么点最省事（含触摸屏）」。
+  选中的同时选区下方浮出一条横排标注条（五个类型关键字），点一下就直接落标注，位置跟着选区走且不盖住选中的文字；
+  选区之后就算丢了也不影响落点，见「标注怎么点最省事（含触摸屏）」。
   审阅人取顶栏输入框（默认 `me`；已登录 Git 时会自动填成 Git 用户名），会写入标注的 `author` 字段；
   右侧面板每条标注可 定位 / 修改 / 标记解决 / 重新打开 / 删除，点击正文中的标注可定位到右侧卡片；
   标注持久化到 `.just-edit/`，重新打开自动还原高亮。
@@ -95,8 +95,13 @@ config: root=/srv/books (env JUST_EDIT_ROOT), addr=:9090 (flag), frpcConfig=/etc
 追加命令行参数，或用 `-e JUST_EDIT_ROOT` / `-e JUST_EDIT_ADDR`。
 若都不给，`-root` 会落到默认值 `.`，而运行阶段没有 `WORKDIR`，等于把 `/` 当稿件根目录 —— 参数与卷挂载都别省。
 
+版本号可在编译期注入：`--build-arg VERSION=x.y.z` 会走 `-ldflags "-X main.version=…"` 覆盖
+`main.go` 里的 `var version`（启动日志、`/healthz` 返回的都是它）；不传 `VERSION` 就用源码里的默认值，
+所以版本号只需要在 `main.go` 一处维护。本机编译同理：`go build -ldflags "-X main.version=1.2.3" .`。
+
 ```bash
-docker build -t just-edit:1.0.0 .
+docker build --build-arg VERSION=1.0.0 -t just-edit:1.0.0 .
+# 想让版本号跟着 tag 走：docker build --build-arg VERSION="$(git describe --tags --always)" -t just-edit .
 
 # 常规跑法：稿件目录挂到 /opt/data，启动参数直接追加在镜像名后面
 docker run -d --name just-edit -p 8080:8080 \
@@ -123,6 +128,43 @@ docker save -o just-edit.v1.0.0.tar just-edit:1.0.0
 
 务必用卷挂载 `-v` 到 `/opt/data`，否则稿件与标注会随容器销毁而丢失。
 
+## 构建脚本（build.ps1 / build.sh）
+
+Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本号来源、产物命名完全一致。
+
+版本号只有一处真值 —— `main.go` 里的 `var version`。脚本把它读出来，同一份值同时喂给
+`go build -ldflags "-X main.version=…"`、`docker build --build-arg VERSION`、镜像 tag 和归档文件名，
+所以不会出现「镜像 tag 写 1.2.0、二进制里印的还是 1.1.0」。临时换版本号用 `-Version` / `-V`
+（脚本会提醒它与 `main.go` 不一致，且不会去改源码）。
+
+| 目标     | 做什么                                       | 产物                                        |
+| -------- | -------------------------------------------- | ------------------------------------------- |
+| `check`  | `gofmt -l` 有无未格式化文件 + `go vet ./...` | —                                           |
+| `local`  | 按当前平台编译                               | `dist/just-edit-v<版本>-<goos>-<goarch>`    |
+| `linux`  | `CGO_ENABLED=0` 交叉编译 linux/amd64         | `dist/just-edit-v<版本>-linux-amd64`        |
+| `docker` | `docker build --build-arg VERSION=…`         | 镜像 `just-edit:<版本>`                     |
+| `save`   | `docker save`（本地没这个镜像时先构建）      | `dist/just-edit.v<版本>.tar`                |
+| `all`    | 以上全部（不给目标时就是它）                 |                                             |
+
+```powershell
+.\build.ps1                                       # check + local + linux + docker + save
+.\build.ps1 -Target check,linux                   # 只做检查与编译
+.\build.ps1 -Target docker,save -Version 1.2.0 -Image registry.example.com/just-edit
+.\build.ps1 -Target docker,save -DryRun           # 干跑：只打印将要执行的命令
+```
+
+```bash
+./build.sh                                        # 同上，全跑
+./build.sh check linux                            # 只做检查与交叉编译
+./build.sh docker save -V 1.2.0 -i registry.example.com/just-edit
+./build.sh -n docker save                         # 干跑
+```
+
+产物统一落在 `dist/`（已 gitignore），脚本末尾会直接打印换机器部署要用的 `docker load` / `docker run` 命令。
+两个小提醒：Windows 上若报「running scripts is disabled」，用 `powershell -ExecutionPolicy Bypass -File .\build.ps1`
+或先 `Set-ExecutionPolicy -Scope Process Bypass`；`build.sh` 提交后保留可执行位
+（`git update-index --chmod=+x build.sh`），否则就写成 `bash build.sh`。
+
 ## 目录结构
 
 ```
@@ -138,14 +180,16 @@ just-edit/                 全部 .go 都在同一个 package main，按职责�
   go.mod
   Dockerfile               多阶段构建（go:1.27 → alpine:3.25），镜像内含 git / git-lfs / frp；
                            ENTRYPOINT 固定为 /opt/just-edit，不设 ENV/CMD，配置靠 docker run 追加参数
+  build.ps1              Windows 构建脚本：check / local / linux / docker / save，版本号取自 main.go
+  build.sh               Linux / macOS 构建脚本，与 build.ps1 行为一致（产物同样落在 dist/）
   LICENSE                Apache-2.0
   .gitignore
   static/                构建期源码，编译后已内嵌进二进制
-    index.html           页面骨架：顶栏（主题下拉 + frp 状态徽标）/ 工具栏 / 编辑预览区 / 标注侧栏 / 弹窗根
+    index.html           页面骨架：顶栏（主题下拉 + 菜单透明度滑块 + frp 状态徽标）/ 工具栏 / 编辑预览区 / 标注侧栏 / 弹窗根
     css/style.css        样式（桌面优先，无 @media 断点；颜色全走 CSS 变量，含深色主题）
     js/markdown.js       轻量 Markdown 渲染器（自研，无外部库；链接按 href 分成 外链 / 锚点 / 稿件内相对链接）
     js/annotations.js    审阅标注引擎（绝对文本偏移定位 / 还原）
-    js/app.js            交互装配：加载/编辑/查找替换/标注/导出/新建/上传/稿件间跳转/Git（登录 + fetch/pull/push）/frp 状态
+    js/app.js            交互装配：加载/编辑/查找替换/标注（含选区标注条）/导出/新建/上传/稿件间跳转/Git（登录 + fetch/pull/push）/frp 状态
 ```
 
 所有 `.go` 文件都在同一个 `package main` 里按职责分文件（没有子包、没有内部 API 边界）：
@@ -177,23 +221,26 @@ just-edit/                 全部 .go 都在同一个 package main，按职责�
 
 选中文字之后有三条路，都不要求选区一直保持：
 
-- **右键 / 长按菜单**：在预览区选中文字后点右键（触摸屏上是长按），弹出来的菜单就是五个标注类型，
-  点一下直接落标注，并把顶栏的类型下拉同步成刚用的那个；菜单最后一项是「复制选中文字」。
-  没选中文字时不拦系统原生菜单，复制 / 查找那些照旧。按 Esc、滚动页面或点别处都能关掉菜单。
+- **选区标注条**：在预览区选中文字，选区下沿浮出一条横排按钮：**批注 / 高亮 / 增补 / 删除 / 替换**，
+  点哪个就把这段标成哪个类型，顶栏的类型下拉同步变成刚用的那个。条排在选区下方 8px，下方空间不够就翻到选区上方，
+  横向跟着选区中心走并夹在视口内，任何情况下都不盖住正在选的文字；换选区、滚动、改窗口大小它都重新定位，
+  选区滚出视口、按 Esc 或选到预览区之外才收起。右键（触摸屏上是长按）也走它：有选区时接管原生菜单、直接显示这条，
+  没选区时不拦系统菜单，复制 / 查找那些照旧。
 - **顶栏「添加标注」**：选完文字后就算去切类型下拉、点别的按钮，选区在视觉上消失了，
   标注还是会落在刚才那段文字上 —— 选中的瞬间就把 `{start,end,text}` 记了下来。
   此时按钮写成 **「添加标注（已选 N 字）」**，悬停能看到选中的是哪段；
   换稿件、切到编辑模式、改正文都会让这份快照作废，不会误标到别处。
+  标注条上的按钮按下时特意不执行默认行为，所以选区不会被点掉；万一还是被点掉了，也退回这份快照。
 - **改一条标注**：卡片上的「修改」打开弹窗，可改 类型 / 审阅人 / 批注内容（`updated_at` 会更新，
   `created_at` 保持原值）。标错了位置（选多、选少、选错段）也在这里改：先在预览区选中正确的那段文字
   （弹窗会挡住页面，所以要先选），再点「修改」→「范围换成刚选中的那段」→「保存修改」，不用删了重做；
   手边没有新选区时这个按钮只会给提示，不会乱换范围。
 - **点正文里已有的标注**：定位到右侧对应卡片（原有行为）。
 
-触摸屏差别只有一处：菜单靠 `contextmenu` 事件，**鼠标右键、Windows 触摸屏长按、Android 上
-Chrome / Edge 长按都会触发**；而 **iOS / iPadOS Safari 长按不派发 `contextmenu`**（它弹自己的菜单），
-所以 iPhone / iPad 上走第二条路：选中后直接切类型点「添加标注」，选区丢不丢都不影响。
-菜单项按钮高 34px，手指点得着。
+标注条是半透明的：面板色 + `backdrop-filter: blur(6px)`，默认 86% 不透明，后面就是正文，不必先关掉再看字。
+按钮高 32px，手指点得着。触摸屏上这条靠 `selectionchange`：鼠标拖动选择、Windows 触摸屏长按拖动、
+Android Chrome / Edge 的选择手柄都会触发；**iOS / iPadOS Safari 长按不派发 `contextmenu`**（它弹自己的菜单），
+拖动选择则会派发 `selectionchange`（真机未实测）；那条万一不出来的话走顶栏「添加标注」，选区丢不丢都不影响。
 
 ## 标注定位机制（关键）
 
@@ -261,6 +308,10 @@ Chrome / Edge 长按都会触发**；而 **iOS / iPadOS Safari 长按不派发 `
 - 选择保存在浏览器 `localStorage`（键 `just-edit.theme`，取值 `auto` / `light` / `dark`），
   只对当前浏览器 + 站点生效，不写服务器、不进稿件目录；`index.html` 里有几行预涂脚本，
   在样式生效前就把 `data-theme` 打上，避免刷新时闪一下另一种配色。存储不可用（隐私模式）时退回跟随系统。
+- 顶栏「菜单透明度」滑块管的是选区标注条：`app.js` 把值写成 CSS 变量 `--menu-alpha`（0.35–1.00，默认 0.86），
+  条的背景取 `rgb(var(--panel-rgb) / var(--menu-alpha))`，再叠 `backdrop-filter: blur(6px)`，所以调低透明度后面正文还看得清。
+  值存 `localStorage`（键 `just-edit.menuAlpha`，取 35–100 的百分数），`index.html` 的预涂脚本会先把变量打上，
+  刷新时不会先闪一条完全不透明的条。只影响标注条这一处浮层，弹窗、菜单、顶栏都不跟着变。
 - 深色下五种审阅标注改用半透明色块（`rgba(...)`），正文文字仍用主题前景色，保证高亮 / 增补 / 删除 / 替换 / 批注都可读。
 - **改样式时请注意**：每个 `button` / `input` / `select` 都要显式写 `color`（已有全局兜底规则）。
   只设背景不设文字色时，深色模式的浏览器会拿原生控件的浅色文字去配浅底，出现"只见按钮框、看不见文字"。
@@ -268,6 +319,7 @@ Chrome / Edge 长按都会触发**；而 **iOS / iPadOS Safari 长按不派发 `
 
 主要配色变量：`--bg` `--panel` `--panel-2` `--hover` `--line` `--ink` `--ink-soft` `--muted`
 `--accent` `--accent-ink`（实心按钮上的文字）`--danger` `--paper` `--source-bg` `--code-bg`
+`--panel-rgb` `--menu-alpha`（标注条的半透明底子）
 `--c-highlight` `--c-insert` `--c-delete` `--c-replace` `--c-comment`。
 
 ## 接口一览

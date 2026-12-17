@@ -46,12 +46,16 @@
   --shadow-md: 0 6px 20px rgba(0, 0, 0, .12);
   --shadow-lg: 0 12px 40px rgba(0, 0, 0, .2);
   --mask: rgba(0, 0, 0, .35);
+  /* 浮层要半透明：颜色用 rgb(r g b / 透明度) 写，所以这里再存一份 --panel 的分量 */
+  --panel-rgb: 255 255 255;
+  --menu-alpha: .86; /* 顶栏「菜单透明度」滑块会覆盖这个值 */
 }
 
 :root[data-theme="dark"] {
   color-scheme: dark;
   --bg: #14171c;
   --panel: #1c2027;
+  --panel-rgb: 28 32 39; /* 与 --panel 同一颜色的分量形式，供半透明浮层用 */
   --panel-2: #232833;
   --hover: #2b323e;
   --line: #343b47;
@@ -118,8 +122,10 @@ button { cursor: pointer; }
 .brand span { color: var(--accent); }
 .doc-title { font-size: 14px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 34vw; }
 .spacer { flex: 1; }
-.author, .theme { font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+.author, .theme, .alpha { font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
 .theme select { font-size: 13px; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; }
+.alpha input[type=range] { width: 84px; height: 24px; accent-color: var(--accent); }
+.alpha-val { font-size: 12px; color: var(--muted); min-width: 32px; }
 .status { font-size: 12px; color: var(--accent); min-width: 120px; text-align: right; }
 
 /* 顶栏 frp 隧道状态徽标：是否显示由 hidden 属性控制，配色由 ok / warn / err 决定 */
@@ -240,10 +246,20 @@ button { cursor: pointer; }
 .dd-menu button:hover { background: var(--hover); color: var(--accent); }
 .dd-menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 2px; }
 
-/* 预览区右键 / 长按菜单：复用上面的 .dd-menu 样式，只改成按指针位置定位 */
-.ctx-menu { position: fixed; z-index: 60; min-width: 190px; }
-.ctx-menu button { min-height: 34px; }          /* 触摸屏上也点得着 */
-.ctx-menu .ann-badge { margin-right: 8px; }
+/* 选区标注条：横排按钮，贴在选中文字下方并跟着选区走；半透明 + 模糊，避免盖住正文 */
+.sel-bar {
+  display: none; position: fixed; z-index: 60; align-items: center; gap: 2px;
+  padding: 4px; border: 1px solid var(--line); border-radius: 10px;
+  background: rgb(var(--panel-rgb) / var(--menu-alpha));
+  box-shadow: var(--shadow-md);
+  -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+}
+.sel-bar.show { display: flex; }
+.sel-bar button {
+  border: 0; background: transparent; color: var(--ink); cursor: pointer;
+  font-size: 13px; padding: 6px 11px; min-height: 32px; border-radius: 7px;
+}
+.sel-bar button:hover { background: var(--hover); color: var(--accent); }
 
 /* 弹窗 */
 .modal-mask {

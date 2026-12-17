@@ -13,6 +13,13 @@
         var dark = pref === 'dark' ||
           (pref !== 'light' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
         document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+        // 选区标注条的不透明度也预涂一次，免得刷新时闪一下
+        var alpha = 86;
+        try {
+          var a = parseInt(localStorage.getItem('just-edit.menuAlpha'), 10);
+          if (a >= 35 && a <= 100) alpha = a;
+        } catch (e) {}
+        document.documentElement.style.setProperty('--menu-alpha', (alpha / 100).toFixed(2));
       })();
     </script>
     <link rel="stylesheet" href="css/style.css" />
@@ -29,6 +36,10 @@
           <option value="light">浅色</option>
           <option value="dark">深色</option>
         </select></label
+      >
+      <label class="alpha" title="选区标注条的不透明度"
+        >菜单透明度：<input id="menuAlpha" type="range" min="35" max="100" step="1" />
+        <span class="alpha-val" id="menuAlphaVal">86%</span></label
       >
       <label class="author"
         >审阅人：<input

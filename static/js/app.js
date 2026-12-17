@@ -43,6 +43,8 @@
     els.annCount = $('annCount');
     els.author = $('author');
     els.themeSel = $('theme');
+    els.menuAlpha = $('menuAlpha');
+    els.menuAlphaVal = $('menuAlphaVal');
     els.frp = $('frpStatus');
     els.findPanel = $('findPanel');
     els.findInput = $('findInput');
@@ -97,6 +99,40 @@
       if (mq.addEventListener) mq.addEventListener('change', onChange);
       else if (mq.addListener) mq.addListener(onChange); // 老 Safari
     }
+  }
+
+  // ---------- 浮层菜单的不透明度（顶栏滑块） ----------
+  // 只影响 --menu-alpha，选区标注条等半透明浮层用它；与主题一样存 localStorage。
+  var ALPHA_KEY = 'just-edit.menuAlpha';
+  var ALPHA_MIN = 35, ALPHA_MAX = 100, ALPHA_DEFAULT = 86;
+
+  function readAlphaPref() {
+    try {
+      var v = parseInt(localStorage.getItem(ALPHA_KEY), 10);
+      if (v >= ALPHA_MIN && v <= ALPHA_MAX) return v;
+    } catch (e) {} // 隐私模式 / 禁用存储时用默认值
+    return ALPHA_DEFAULT;
+  }
+
+  function applyAlpha(v) {
+    if (!(v >= ALPHA_MIN && v <= ALPHA_MAX)) v = ALPHA_DEFAULT;
+    document.documentElement.style.setProperty('--menu-alpha', (v / 100).toFixed(2));
+    if (els.menuAlphaVal) els.menuAlphaVal.textContent = v + '%';
+    return v;
+  }
+
+  function setupMenuAlpha() {
+    var v = readAlphaPref();
+    applyAlpha(v);
+    if (!els.menuAlpha) return;
+    els.menuAlpha.value = String(v);
+    els.menuAlpha.min = String(ALPHA_MIN);
+    els.menuAlpha.max = String(ALPHA_MAX);
+    els.menuAlpha.oninput = function () {
+      v = applyAlpha(parseInt(els.menuAlpha.value, 10));
+      try { localStorage.setItem(ALPHA_KEY, String(v)); } catch (e) {}
+      if (selBar && selBar.classList.contains('show')) showSelBar(); // 重算一次位置，保险
+    };
   }
 
   // ---------- frp 隧道状态（服务器启动时可能已拉起 frpc） ----------
@@ -357,6 +393,7 @@
     window.Ann.renderAnnotations(els.preview, state.annotations);
     state.sel = null; // 重渲染后 DOM 变了，旧的选区快照不再可靠
     updateSelHint();
+    hideSelBar();
   }
 
   function setMode(mode) {
@@ -366,6 +403,7 @@
       els.preview.style.display = 'none';
       els.btnMode.textContent = '预览';
       els.btnAnnotate.disabled = true;
+      hideSelBar(); // 编辑区里的选区不能拿来打标注
     } else {
       els.source.style.display = 'none';
       els.preview.style.display = 'block';
@@ -390,11 +428,12 @@
   }
 
   function onSelectionChange() {
-    if (state.mode !== 'preview') return;
+    if (state.mode !== 'preview') { hideSelBar(); return; }
     var r = window.Ann.rangeFromSelection(els.preview);
-    if (r) { state.sel = r; updateSelHint(); return; }
+    if (r && r.text.trim()) { state.sel = r; updateSelHint(); scheduleSelBar(); return; }
+    hideSelBar(); // 选区没了、只剩空白、或者跑到预览区之外：条收起，快照该清的清掉
     var s = window.getSelection();
-    if (s && s.rangeCount > 0 && !s.isCollapsed) { state.sel = null; updateSelHint(); } // 选区跑到预览区之外
+    if (s && s.rangeCount > 0 && !s.isCollapsed) { state.sel = null; updateSelHint(); }
   }
 
   // type 可空：空 = 用顶栏下拉里选的类型；右键菜单会把类型直接传进来。
@@ -424,6 +463,7 @@
     window.getSelection().removeAllRanges();
     state.sel = null; // 这条标完了，快照作废（renderPreview 也会清，这里显式清一遍更清楚）
     updateSelHint();
+    hideSelBar();
     setStatus('已添加 1 条' + typeLabel(type));
   }
 
@@ -928,84 +968,88 @@
     });
   }
 
-  // ---------- 预览区右键 / 长按菜单 ----------
-  // 选中文字后右键（触摸屏上是长按）直接出标注类型，点一下就落标注，
-  // 不用再去顶栏下拉里切类型 —— 省掉「一点下拉选区就没了」这一步。
-  // 没选中文字时不拦原生菜单（复制、查找等系统功能照旧可用）。
+  // ---------- 选区标注条（横排按钮，贴在选中文字下方） ----------
+  // 选中文字就出现，只放五个类型关键字，尽量窄；位置排在选区下沿之下，下方不够就翻到上方，
+  // 并随选区 / 滚动 / 窗口变化重新定位，所以不会盖住正在选的文字。
+  // 右键（触摸屏上是长按）也用它：有选区时接管原生菜单，没有选区时不管。
   var ANN_TYPES = [
     ['comment', '批注'], ['highlight', '高亮'], ['insert', '增补建议'],
     ['delete', '删除标记'], ['replace', '替换']
   ];
-  var ctxMenu = null;
+  var ANN_SHORT = { comment: '批注', highlight: '高亮', insert: '增补', delete: '删除', replace: '替换' };
+  var selBar = null;
+  var selBarTimer = 0;
+  var SEL_BAR_GAP = 8;
 
-  function buildCtxMenu() {
-    ctxMenu = document.createElement('div');
-    ctxMenu.className = 'dd-menu ctx-menu'; // 复用顶栏下拉菜单的样式，只改定位方式
-    ctxMenu.setAttribute('role', 'menu');
+  function buildSelBar() {
+    selBar = document.createElement('div');
+    selBar.className = 'sel-bar';
+    selBar.setAttribute('role', 'toolbar');
+    selBar.setAttribute('aria-label', '给选中的文字打标注');
     ANN_TYPES.forEach(function (t) {
       var b = document.createElement('button');
       b.type = 'button';
-      b.setAttribute('role', 'menuitem');
       b.setAttribute('data-type', t[0]);
-      b.innerHTML = '<span class="ann-badge ' + t[0] + '">' + t[1] + '</span> 标注这段';
-      ctxMenu.appendChild(b);
+      b.title = '把选中的文字标为' + t[1];
+      b.textContent = ANN_SHORT[t[0]] || t[1];
+      selBar.appendChild(b);
     });
-    ctxMenu.appendChild(document.createElement('hr'));
-    var cp = document.createElement('button');
-    cp.type = 'button';
-    cp.setAttribute('role', 'menuitem');
-    cp.setAttribute('data-act', 'copy');
-    cp.textContent = '复制选中文字';
-    ctxMenu.appendChild(cp);
-
-    // 菜单上的 pointerdown 先于 click，而浏览器会在按下时就把选区收掉，
-    // 所以在这里抢先把当前选区快照存下来。
-    ctxMenu.addEventListener('pointerdown', function () {
+    // 关键：pointerdown 不走默认行为，浏览器就不会在按下时先把选区收掉；
+    // 顺手再存一份快照，收掉了也还能标到那一段。
+    selBar.addEventListener('pointerdown', function (e) {
+      e.preventDefault();
       var r = window.Ann.rangeFromSelection(els.preview);
       if (r) { state.sel = r; updateSelHint(); }
     });
-    ctxMenu.addEventListener('click', function (e) {
-      var b = e.target.closest ? e.target.closest('button') : null;
-      hideCtxMenu();
+    selBar.addEventListener('click', function (e) {
+      var b = e.target.closest ? e.target.closest('button[data-type]') : null;
       if (!b) return;
-      if (b.getAttribute('data-act') === 'copy') { copySelection(); return; }
-      addAnnotation(b.getAttribute('data-type'));
+      addAnnotation(b.getAttribute('data-type')); // 里面会清选区，选区没了条也就跟着收起
     });
-    document.body.appendChild(ctxMenu);
+    document.body.appendChild(selBar);
   }
 
-  function showCtxMenu(x, y) {
-    if (!ctxMenu) buildCtxMenu();
-    ctxMenu.classList.add('show');
-    // 先显示才能量出尺寸，然后夹进视口里，别让菜单超出屏幕
-    var left = Math.max(8, Math.min(x, window.innerWidth - ctxMenu.offsetWidth - 8));
-    var top = Math.max(8, Math.min(y, window.innerHeight - ctxMenu.offsetHeight - 8));
-    ctxMenu.style.left = left + 'px';
-    ctxMenu.style.top = top + 'px';
-  }
-
-  function hideCtxMenu() { if (ctxMenu) ctxMenu.classList.remove('show'); }
-
-  function copySelection() {
-    var text = state.sel ? state.sel.text : String(window.getSelection() || '');
-    if (!text) { setStatus('没有选中文字'); return; }
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(
-        function () { setStatus('已复制 ' + text.length + ' 字'); },
-        function () { setStatus('复制失败：浏览器不允许，可用 Ctrl+C'); });
-      return;
+  // 选区在视口里的包围盒（跨行选区取所有行的并集）
+  function selBox() {
+    var sel = window.getSelection();
+    if (!sel || !sel.rangeCount) return null;
+    var rects = sel.getRangeAt(0).getClientRects();
+    var left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity, n = 0;
+    for (var i = 0; i < rects.length; i++) {
+      var rc = rects[i];
+      if (!rc || rc.width === 0) continue;
+      n++;
+      if (rc.left < left) left = rc.left;
+      if (rc.right > right) right = rc.right;
+      if (rc.top < top) top = rc.top;
+      if (rc.bottom > bottom) bottom = rc.bottom;
     }
-    // http 明文访问时 navigator.clipboard 可能不可用，退回老办法
-    var ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    var ok = false;
-    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
-    document.body.removeChild(ta);
-    setStatus(ok ? '已复制 ' + text.length + ' 字' : '复制失败：可用 Ctrl+C');
+    return n ? { left: left, right: right, top: top, bottom: bottom } : null;
+  }
+
+  function showSelBar() {
+    if (state.mode !== 'preview') { hideSelBar(); return; }
+    if (!selBar) buildSelBar();
+    var box = selBox();
+    if (!box || box.bottom < 0 || box.top > window.innerHeight) { hideSelBar(); return; }
+    selBar.classList.add('show'); // 先显示才能量出宽高
+    var w = selBar.offsetWidth, h = selBar.offsetHeight;
+    var top = box.bottom + SEL_BAR_GAP;
+    if (top + h > window.innerHeight - 8) { // 下面放不下就翻到选区上方
+      var above = box.top - SEL_BAR_GAP - h;
+      top = above >= 8 ? above : Math.max(8, window.innerHeight - h - 8);
+    }
+    var cx = (box.left + box.right) / 2;
+    selBar.style.left = Math.max(8, Math.min(cx - w / 2, window.innerWidth - w - 8)) + 'px';
+    selBar.style.top = top + 'px';
+  }
+
+  function hideSelBar() { if (selBar) selBar.classList.remove('show'); }
+
+  // 拖动选区时 selectionchange 会连着触发，隔一小会儿再定位，省得一边选一边跳
+  function scheduleSelBar() {
+    if (selBarTimer) clearTimeout(selBarTimer);
+    selBarTimer = setTimeout(function () { selBarTimer = 0; showSelBar(); }, 120);
   }
 
   // ---------- 绑定 ----------
@@ -1049,18 +1093,19 @@
     });
     // 选中文字就记一份快照：之后切类型、点按钮、触摸屏上选区被收掉都不影响标注落点
     document.addEventListener('selectionchange', onSelectionChange);
-    // 右键（触摸屏上是长按）：有选区就用标注菜单，没选区交给浏览器原生菜单
+    // 右键（触摸屏上是长按）：有选区就交给标注条，没选区交给浏览器原生菜单
     els.preview.addEventListener('contextmenu', function (e) {
       var r = window.Ann.rangeFromSelection(els.preview);
       if (!r || state.mode !== 'preview') return;
       state.sel = r;
       updateSelHint();
       e.preventDefault();
-      showCtxMenu(e.clientX, e.clientY);
+      showSelBar();
     });
-    document.addEventListener('keydown', function (e) { if (e.key === 'Escape') hideCtxMenu(); });
-    window.addEventListener('resize', hideCtxMenu);
-    window.addEventListener('scroll', hideCtxMenu, true);
+    document.addEventListener('keydown', function (e) { if (e.key === 'Escape') hideSelBar(); });
+    // 滚动 / 改窗口大小时选区还在原地，标注条跟着挪位置，而不是直接关掉
+    window.addEventListener('resize', scheduleSelBar);
+    window.addEventListener('scroll', scheduleSelBar, true);
     window.addEventListener('beforeunload', function (e) { if (state.dirty) { e.preventDefault(); e.returnValue = ''; } });
     if (els.frp) els.frp.onclick = openFrpcStatus; // 点顶栏徽标看 frp 详情
   }
@@ -1068,6 +1113,7 @@
   function init() {
     cacheEls();
     setupTheme();
+    setupMenuAlpha();
     bind();
     setMode('preview');
     els.findPanel.style.display = 'none';
