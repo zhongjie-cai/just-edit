@@ -141,15 +141,17 @@ Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本�
 | -------- | -------------------------------------------- | ------------------------------------------- |
 | `check`  | `gofmt -l` 有无未格式化文件 + `go vet ./...` | —                                           |
 | `test`   | 单元测试 + 语句覆盖率（自动带 `-gcflags=all=-l`） | `coverage.out`（已 gitignore）             |
+| `e2e`    | 浏览器端到端（`node e2e/run.cjs`，无头 Chrome/Edge） | —（临时目录跑完自动清理）                |
 | `local`  | 按当前平台编译                               | `dist/just-edit-v<版本>-<goos>-<goarch>`    |
 | `linux`  | `CGO_ENABLED=0` 交叉编译 linux/amd64         | `dist/just-edit-v<版本>-linux-amd64`        |
 | `docker` | `docker build --build-arg VERSION=…`         | 镜像 `just-edit:<版本>`                     |
 | `save`   | `docker save`（本地没这个镜像时先构建）      | `dist/just-edit.v<版本>.tar`                |
-| `all`    | 以上全部（不给目标时就是它）                 |                                             |
+| `all`    | check + test + local + linux + docker + save（不给目标时就是它；不含 `e2e`，它要本机有浏览器） |             |
 
 ```powershell
 .\build.ps1                                       # check + test + local + linux + docker + save
 .\build.ps1 -Target check,test                    # 只做检查 + 单元测试与覆盖率
+.\build.ps1 -Target e2e                           # 只跑浏览器端到端（本机要有 Chrome/Edge）
 .\build.ps1 -Target check,linux                   # 只做检查与编译
 .\build.ps1 -Target docker,save -Version 1.2.0 -Image registry.example.com/just-edit
 .\build.ps1 -Target docker,save -DryRun           # 干跑：只打印将要执行的命令
@@ -158,6 +160,7 @@ Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本�
 ```bash
 ./build.sh                                        # 同上，全跑
 ./build.sh check test                             # 只做检查与单元测试
+./build.sh e2e                                    # 只跑浏览器端到端（本机要有 Chrome/Chromium）
 ./build.sh check linux                            # 只做检查与交叉编译
 ./build.sh docker save -V 1.2.0 -i registry.example.com/just-edit
 ./build.sh -n docker save                         # 干跑
@@ -168,11 +171,12 @@ Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本�
 或先 `Set-ExecutionPolicy -Scope Process Bypass`；`build.sh` 提交后保留可执行位
 （`git update-index --chmod=+x build.sh`），否则就写成 `bash build.sh`。
 
-## 单元测试与覆盖率
+## 测试与覆盖率
 
-每个 `.go` 都配一份同名 `_test.go`，另有 `api_test.go` / `api_helpers_test.go` 做 API 契约层，
-合计 **361 个 Test**：Windows 与 Linux 两侧整包语句覆盖率都是 **100.0%**（两侧的差异分支靠参数化处理，
-见本节末尾「平台分界」）。跑法（脚本已固化关键参数）：
+测试分四层：Go 单元层（每个 `.go` 一份同名 `_test.go`）、API 契约层（`api_test.go` / `api_helpers_test.go`）、
+跨模块集成层（`integration_test.go`）、浏览器端到端层（`e2e/`）。
+Go 三层合计 **366 个 Test**：Windows 与 Linux 两侧整包语句覆盖率都是
+**100.0%**（两侧的差异分支靠参数化处理，见本节末尾「平台分界」）。跑法（脚本已固化关键参数）：
 
 ```powershell
 .\build.ps1 -Target check,test        # Windows
@@ -232,15 +236,29 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
   测试里凡是要真起子进程的地方都按 `runtime.GOOS` 选哑进程（Windows 用 `ping`，Linux 用 `/bin/true`），
   并在收尾用没被打桩的 `(*os.Process).Wait` 收尸，避免 Linux 上留僵尸。
 
-- 分两层：每个 `.go` 一份同名 `_test.go` 是**单元层**（逐 handler / 逐函数打分支），
+- 分三层：每个 `.go` 一份同名 `_test.go` 是**单元层**（逐 handler / 逐函数打分支），
   `api_test.go` + `api_helpers_test.go` 是**API 契约层**——用 `httptest.NewServer(withCORS(newMux(...)))`
   起真服务打真路由表，锁「方法 × 状态码 × JSON 字段集合 × 错误语义」，并核对路由表与 `main.go` 源码不漂移
-  （24 条接口 + `/` 兜底 + `/api/` 未知接口兜底，谁多谁少都失败）。跨接口场景（写稿 → 标注 → 落盘核对 →
-  改 → 删 → 导出）走真临时目录、零打桩；git / frpc 一律打桩，测试不联网、不真起进程。
+  （24 条接口 + `/` 兜底 + `/api/` 未知接口兜底，谁多谁少都失败）；
+  `integration_test.go` 是**跨模块场景层**，把「稿件文件 / 标注 / 导出 / 上传 / git」串成真实流程，
+  核三处视图一致（响应 == 磁盘 == 再读一次）、并发写靠 `savedAt` 水位挡住、
+  以及「一个模块失败不污染另一个模块的数据」——每个坏路径用例都对整个稿件根做前后快照比对，
+  多出或少掉任何一个文件都算失败。git / frpc 一律打桩，测试不联网、不真起进程。
 - CI：`.github/workflows/ci.yaml` 在 `ubuntu-latest` 与 `windows-latest` 各跑一遍
   `gofmt -l` + `go vet` + `node --check static/js/*.js` + `go test -count=1 -gcflags=all=-l`，
   把覆盖率写进 step summary 并列出所有非 100.0% 的函数，闸门要求整包 = 100.0%（两个平台都是）。
-- 还缺的是**浏览器端端到端测试**（前端是零依赖自研 JS，目前没有自动化用例），以及跨模块的集成场景测试。
+- **浏览器端端到端测试**（`e2e/`）：`node e2e/run.cjs` 自己起一份真 `just-edit` 二进制（临时稿件目录）
+  加本机无头 Chrome / Chromium / Edge，用 Node 内置的 `WebSocket` 直接说 Chrome DevTools Protocol 点真实界面，
+  零 npm 依赖、只连 127.0.0.1。14 条用例覆盖：首屏与稿件列表填充、加载稿件、选区标注条
+  （出现 / 五个按钮文案 / 位于选区下方且不相交 / 换选区贴着新选区跟随 / `pointerdown` 不塌选区 /
+  背景 alpha 与 `--menu-alpha` 一致 + 模糊）、点按钮落标注并同步顶栏类型、落盘与重载后还原、
+  卡片「修改」（`created_at` 不变 `updated_at` 变）、标记解决与删除、编辑模式下不出标注条 + 保存写回磁盘
+  （标题栏星号同时收回）、查找替换、主题与透明度（含 `localStorage` 与重载后仍生效）、
+  并发保存被 409 挡下且侧栏显示「标注未保存」、导出跳转地址与 `Content-Disposition`、全程零 console 错误。
+  跑法：`.\build.ps1 -Target e2e` / `./build.sh e2e`；需要 Node ≥ 21 与本机浏览器，
+  `JE_E2E_BROWSER` 可强制指定浏览器可执行文件。已知抖动：无头页起手是未聚焦态，第一次程序化 `addRange`
+  偶发不派发 `selectionchange`，脚本会重放同一段选区并把这件事记进观察记录，判定不受影响。
+  CI 里的 `e2e` job 在 ubuntu（runner 自带 Chrome）与 windows（自带 Edge）各跑一次，失败会重跑一次再判红。
 
 ## 目录结构
 
@@ -256,10 +274,12 @@ just-edit/                 全部 .go 都在同一个 package main，按职责�
   util.go                  小工具：JSON 响应、resolve() 路径解析（防穿越）、环境变量读取、地址显示
   *_test.go                单元层：每个 .go 一份同名测试（util / main / documents / annotations / git /
                            git_http / frpc / frpc_guard_other / frpc_guard_linux）；契约层：api_test.go +
-                           api_helpers_test.go 用真 HTTP 打真路由表。全部用 gomocker v2 打桩，
-                           见「单元测试与覆盖率」
-  .github/workflows/       ci.yaml：ubuntu + windows 两个 job 跑 gofmt / vet / node --check /
-                           go test -gcflags=all=-l，并卡整包覆盖率 >= 99.9%
+                           api_helpers_test.go 用真 HTTP 打真路由表；集成层：integration_test.go 跨模块场景。
+                           全部用 gomocker v2 打桩，见「测试与覆盖率」
+  e2e/                     浏览器端到端：run.cjs（入口 + 14 条用例，走 CDP）、cdp.cjs（CDP 客户端与
+                           端口 / 进程工具）、fixtures.cjs（夹具稿件）、README.md（怎么跑、怎么加用例）
+  .github/workflows/       ci.yaml：ubuntu + windows 跑 gofmt / vet / node --check /
+                           go test -gcflags=all=-l（卡整包覆盖率 = 100.0%），外加一个 e2e job 跑无头浏览器端到端
   go.mod                   唯一的第三方依赖只服务于测试（gomocker/v2 → gomonkey）；生产代码仍是纯标准库
   Dockerfile               多阶段构建（go:1.27 → alpine:3.25），镜像内含 git / git-lfs / frp；
                            ENTRYPOINT 固定为 /opt/just-edit，不设 ENV/CMD，配置靠 docker run 追加参数
@@ -461,7 +481,8 @@ Android Chrome / Edge 的选择手柄都会触发；**iOS / iPadOS Safari 长按
   `update` / `delete` 对从来没有标注文件的稿件返回 `404` 且不凭空创建；`delete` 只删第一条同 id
   （响应 `{ok,removed,count,savedAt}`），`update` 返回 `{ok,annotation,savedAt}`。
   `savedAt` 是标注文件 mtime 的 **RFC3339Nano** 水位：写请求可带 `ifSavedAt`，对不上 →
-  `409 "annotations changed concurrently, reload first"`（前端已接上：409 只提示重新加载，不覆盖本地编辑）。
+  `409 "annotations changed concurrently, reload first"`（前端已接上：409 只提示重新加载、不覆盖本地编辑，
+同时在侧栏标题挂出「标注未保存」，免得看着卡片还在就以为存上了；重新加载稿件后该提示自动收起）。
 - **git 失败分类**：响应额外带 `category`，正文仍是脱敏 + 截断后的 git 输出。
 
 | category | HTTP | 触发文案（大小写不敏感，节选） |

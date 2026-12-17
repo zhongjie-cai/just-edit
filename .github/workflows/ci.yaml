@@ -67,3 +67,36 @@ jobs:
           name: coverage-${{ matrix.os }}
           path: coverage.out
           if-no-files-found: ignore
+
+  # 浏览器端到端：真 just-edit 二进制 + 无头浏览器（ubuntu 上用 runner 自带的 Chrome，
+  # windows 上用自带的 Edge），Node 内置 WebSocket 说 CDP 点真实界面，零 npm 依赖。
+  # 无头浏览器比单元测试脆，CI 里允许重跑一次；两次都红就是真红。
+  e2e:
+    name: browser e2e (${{ matrix.os }})
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: tool versions
+        shell: bash
+        run: |
+          node --version
+          go version
+
+      - name: browser end-to-end
+        shell: bash
+        run: |
+          set +e
+          if node e2e/run.cjs; then exit 0; fi
+          echo '第一次失败，重跑一次（无头浏览器在 CI 上偶发不稳，见 e2e/README.md）'
+          node e2e/run.cjs
