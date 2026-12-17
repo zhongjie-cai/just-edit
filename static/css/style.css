@@ -207,7 +207,7 @@ button { cursor: pointer; }
 .ann-quote { font-size: 13px; color: var(--muted); font-style: italic; margin: 4px 0; border-left: 3px solid var(--line); padding-left: 8px; }
 .ann-note { font-size: 13px; color: var(--ink-soft); margin: 4px 0; white-space: pre-wrap; }
 .ann-ops { display: flex; gap: 6px; margin-top: 8px; }
-.ann-ops button { font-size: 12px; padding: 3px 8px; border: 1px solid var(--line); border-radius: 5px; background: var(--panel); color: var(--ink); }
+.ann-ops button { font-size: 12px; padding: 5px 10px; min-height: 30px; border: 1px solid var(--line); border-radius: 5px; background: var(--panel); color: var(--ink); }
 .ann-ops button:hover { border-color: var(--accent); color: var(--accent); }
 .ann-ops button.danger { color: var(--danger); border-color: var(--danger-line); }
 .hint { font-size: 12px; color: var(--muted); padding: 10px 14px; border-top: 1px solid var(--line); margin: 0; }
@@ -240,6 +240,11 @@ button { cursor: pointer; }
 .dd-menu button:hover { background: var(--hover); color: var(--accent); }
 .dd-menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 2px; }
 
+/* 预览区右键 / 长按菜单：复用上面的 .dd-menu 样式，只改成按指针位置定位 */
+.ctx-menu { position: fixed; z-index: 60; min-width: 190px; }
+.ctx-menu button { min-height: 34px; }          /* 触摸屏上也点得着 */
+.ctx-menu .ann-badge { margin-right: 8px; }
+
 /* 弹窗 */
 .modal-mask {
   position: fixed; inset: 0; z-index: 100; background: var(--mask);
@@ -267,6 +272,9 @@ button { cursor: pointer; }
 .modal-ok { background: var(--accent); color: var(--accent-ink); border-color: var(--accent) !important; }
 .modal-ok:hover { color: var(--accent-ink); opacity: .92; }
 .modal-msg { color: var(--danger); font-size: 13px; margin-top: 6px; min-height: 18px; }
+.modal-body .btn-line { font-size: 13px; padding: 6px 12px; min-height: 32px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--ink); cursor: pointer; }
+.modal-body .btn-line:hover { border-color: var(--accent); color: var(--accent); }
+.modal-body .ann-quote { margin-bottom: 8px; }
 
 /* Git 状态面板 */
 .git-line { font-size: 13px; color: var(--ink); margin-bottom: 10px; }

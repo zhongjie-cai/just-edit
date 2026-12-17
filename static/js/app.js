@@ -7,7 +7,8 @@
     annotations: [],
     dirty: false,
     mode: 'preview', // preview | edit
-    fileList: [] // 下拉里的稿件路径（后端已按路径排序），供「上一个 / 下一个」与相对链接校验用
+    fileList: [], // 下拉里的稿件路径（后端已按路径排序），供「上一个 / 下一个」与相对链接校验用
+    sel: null // 预览区最近一次选中的 {start,end,text}：切类型 / 点按钮 / 触摸长按后选区被系统收掉，标注仍落在这一段上
   };
 
   // Git 凭据状态：用户名 / host 等可公开信息。密码与令牌从不进浏览器存储，
@@ -354,6 +355,8 @@
   function renderPreview() {
     els.preview.innerHTML = window.MD.render(els.source.value);
     window.Ann.renderAnnotations(els.preview, state.annotations);
+    state.sel = null; // 重渲染后 DOM 变了，旧的选区快照不再可靠
+    updateSelHint();
   }
 
   function setMode(mode) {
@@ -372,11 +375,36 @@
   }
 
   // ---------- 标注 ----------
-  function addAnnotation() {
+  // 选区快照：预览区里选中文字，就把 {start,end,text} 记进 state.sel。
+  // 之后就算去切标注类型、点顶栏按钮、或者触摸屏上选区被系统收掉（失焦），
+  // 标注还是落在刚才那一段文字上 —— 标注存的是纯文本镜像的偏移，不需要选区还活着。
+  function updateSelHint() {
+    var n = state.sel ? state.sel.text.length : 0;
+    els.btnAnnotate.textContent = n ? '添加标注（已选 ' + n + ' 字）' : '添加标注';
+    if (n) {
+      var t = state.sel.text;
+      els.btnAnnotate.title = '标注：「' + (t.length > 40 ? t.slice(0, 40) + '…' : t) + '」';
+    } else {
+      els.btnAnnotate.title = '先在预览区选中文字';
+    }
+  }
+
+  function onSelectionChange() {
+    if (state.mode !== 'preview') return;
+    var r = window.Ann.rangeFromSelection(els.preview);
+    if (r) { state.sel = r; updateSelHint(); return; }
+    var s = window.getSelection();
+    if (s && s.rangeCount > 0 && !s.isCollapsed) { state.sel = null; updateSelHint(); } // 选区跑到预览区之外
+  }
+
+  // type 可空：空 = 用顶栏下拉里选的类型；右键菜单会把类型直接传进来。
+  function addAnnotation(type) {
     if (!state.path) { setStatus('请先加载稿件'); return; }
-    var range = window.Ann.rangeFromSelection(els.preview);
+    if (state.mode !== 'preview') { setStatus('请先切回预览模式再标注'); return; }
+    var range = window.Ann.rangeFromSelection(els.preview) || state.sel;
     if (!range) { setStatus('请先在预览区选中要标注的文字'); return; }
-    var type = els.annType.value;
+    if (type) els.annType.value = type;
+    type = els.annType.value;
     var note = prompt('批注内容（可留空）：', '');
     if (note === null) return;
     var ann = {
@@ -394,6 +422,8 @@
     renderAnnList();
     persistAnnotations();
     window.getSelection().removeAllRanges();
+    state.sel = null; // 这条标完了，快照作废（renderPreview 也会清，这里显式清一遍更清楚）
+    updateSelHint();
     setStatus('已添加 1 条' + typeLabel(type));
   }
 
@@ -452,10 +482,60 @@
         state.annotations = state.annotations.filter(function (x) { return x.id !== a.id; });
         renderPreview(); renderAnnList(); persistAnnotations();
       };
-      ops.appendChild(btnGoto); ops.appendChild(btnResolve); ops.appendChild(btnDel);
+      var btnEdit = document.createElement('button');
+      btnEdit.textContent = '修改';
+      btnEdit.onclick = function () { editAnnotation(a); };
+      ops.appendChild(btnGoto); ops.appendChild(btnEdit); ops.appendChild(btnResolve); ops.appendChild(btnDel);
       card.appendChild(ops);
       els.annList.appendChild(card);
     });
+  }
+
+  // 改一条标注：类型 / 审阅人 / 批注内容都能改；标错位置了也能换成另外一段文字，
+  // 不用「删了重做」。换范围要先在预览区选中新的那段（弹窗挡着页面，没法在弹窗里选），
+  // 选区就算因为点按钮丢了也没关系，用的是刚才那份选区快照。
+  function shortText(s, n) {
+    s = String(s || '');
+    n = n || 60;
+    return s.length > n ? s.slice(0, n) + '…' : s;
+  }
+
+  function editAnnotation(a) {
+    if (!a || !a.range) { setStatus('这条标注没有范围，删掉重标即可'); return; }
+    var newRange = null;
+    var opts = ANN_TYPES.map(function (t) {
+      return '<option value="' + t[0] + '"' + (t[0] === a.type ? ' selected' : '') + '>' + t[1] + '</option>';
+    }).join('');
+    var html =
+      '<div class="ann-quote" id="edRange">范围：「' + esc(shortText(a.range.text)) + '」</div>' +
+      '<button class="btn-line" type="button" id="edResel">范围换成刚选中的那段</button>' +
+      '<div class="modal-msg" id="edMsg"></div>' +
+      '<label>标注类型<select id="edType">' + opts + '</select></label>' +
+      '<label>审阅人<input type="text" id="edAuthor" value="' + esc(a.author || '') + '"></label>' +
+      '<label>批注内容<textarea id="edNote" rows="5" placeholder="可留空">' + esc(a.note || '') + '</textarea></label>';
+    var close = openModal('修改标注', html, function (root, done) {
+      a.type = mval(root, '#edType') || a.type;
+      a.author = (mval(root, '#edAuthor').trim()) || 'reviewer';
+      var ta = root.querySelector('#edNote');
+      a.note = ta ? ta.value : a.note;
+      if (newRange) a.range = newRange;
+      a.updated_at = new Date().toISOString();
+      renderPreview();
+      renderAnnList();
+      persistAnnotations();
+      setStatus('已修改标注（' + typeLabel(a.type) + '）');
+      done();
+    }, '保存修改');
+    var root = $('modalRoot');
+    root.querySelector('#edResel').onclick = function () {
+      var r = window.Ann.rangeFromSelection(els.preview) || state.sel;
+      if (!r) { msg(root, '#edMsg', '先在预览区选中新的那段文字，再点这个按钮'); return; }
+      newRange = r;
+      var box = root.querySelector('#edRange');
+      if (box) box.textContent = '范围（保存后换成）：「' + shortText(r.text) + '」';
+      msg(root, '#edMsg', '');
+    };
+    return close;
   }
 
   // ---------- 查找替换 ----------
@@ -505,6 +585,7 @@
   function markDirty() {
     if (!state.dirty) { state.dirty = true; }
     els.title.textContent = state.path + ' *';
+    if (state.sel) { state.sel = null; updateSelHint(); } // 正文要变了，纯文本偏移不再可靠
   }
 
   // ---------- 导出 ----------
@@ -847,6 +928,86 @@
     });
   }
 
+  // ---------- 预览区右键 / 长按菜单 ----------
+  // 选中文字后右键（触摸屏上是长按）直接出标注类型，点一下就落标注，
+  // 不用再去顶栏下拉里切类型 —— 省掉「一点下拉选区就没了」这一步。
+  // 没选中文字时不拦原生菜单（复制、查找等系统功能照旧可用）。
+  var ANN_TYPES = [
+    ['comment', '批注'], ['highlight', '高亮'], ['insert', '增补建议'],
+    ['delete', '删除标记'], ['replace', '替换']
+  ];
+  var ctxMenu = null;
+
+  function buildCtxMenu() {
+    ctxMenu = document.createElement('div');
+    ctxMenu.className = 'dd-menu ctx-menu'; // 复用顶栏下拉菜单的样式，只改定位方式
+    ctxMenu.setAttribute('role', 'menu');
+    ANN_TYPES.forEach(function (t) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.setAttribute('role', 'menuitem');
+      b.setAttribute('data-type', t[0]);
+      b.innerHTML = '<span class="ann-badge ' + t[0] + '">' + t[1] + '</span> 标注这段';
+      ctxMenu.appendChild(b);
+    });
+    ctxMenu.appendChild(document.createElement('hr'));
+    var cp = document.createElement('button');
+    cp.type = 'button';
+    cp.setAttribute('role', 'menuitem');
+    cp.setAttribute('data-act', 'copy');
+    cp.textContent = '复制选中文字';
+    ctxMenu.appendChild(cp);
+
+    // 菜单上的 pointerdown 先于 click，而浏览器会在按下时就把选区收掉，
+    // 所以在这里抢先把当前选区快照存下来。
+    ctxMenu.addEventListener('pointerdown', function () {
+      var r = window.Ann.rangeFromSelection(els.preview);
+      if (r) { state.sel = r; updateSelHint(); }
+    });
+    ctxMenu.addEventListener('click', function (e) {
+      var b = e.target.closest ? e.target.closest('button') : null;
+      hideCtxMenu();
+      if (!b) return;
+      if (b.getAttribute('data-act') === 'copy') { copySelection(); return; }
+      addAnnotation(b.getAttribute('data-type'));
+    });
+    document.body.appendChild(ctxMenu);
+  }
+
+  function showCtxMenu(x, y) {
+    if (!ctxMenu) buildCtxMenu();
+    ctxMenu.classList.add('show');
+    // 先显示才能量出尺寸，然后夹进视口里，别让菜单超出屏幕
+    var left = Math.max(8, Math.min(x, window.innerWidth - ctxMenu.offsetWidth - 8));
+    var top = Math.max(8, Math.min(y, window.innerHeight - ctxMenu.offsetHeight - 8));
+    ctxMenu.style.left = left + 'px';
+    ctxMenu.style.top = top + 'px';
+  }
+
+  function hideCtxMenu() { if (ctxMenu) ctxMenu.classList.remove('show'); }
+
+  function copySelection() {
+    var text = state.sel ? state.sel.text : String(window.getSelection() || '');
+    if (!text) { setStatus('没有选中文字'); return; }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(
+        function () { setStatus('已复制 ' + text.length + ' 字'); },
+        function () { setStatus('复制失败：浏览器不允许，可用 Ctrl+C'); });
+      return;
+    }
+    // http 明文访问时 navigator.clipboard 可能不可用，退回老办法
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+    document.body.removeChild(ta);
+    setStatus(ok ? '已复制 ' + text.length + ' 字' : '复制失败：可用 Ctrl+C');
+  }
+
   // ---------- 绑定 ----------
   function bind() {
     els.btnLoad.onclick = function () { loadFile(els.fileSel.value); };
@@ -863,7 +1024,7 @@
     els.btnFindNext.onclick = findNext;
     els.btnReplace.onclick = replaceOne;
     els.btnReplaceAll.onclick = replaceAll;
-    els.btnAnnotate.onclick = addAnnotation;
+    els.btnAnnotate.onclick = function () { addAnnotation(); }; // 不包一层的话 MouseEvent 会被当成 type 传进去
     els.btnExportJson.onclick = exportJSON;
     els.btnExportMd.onclick = exportMD;
     setupDropdowns();
@@ -886,6 +1047,20 @@
       var card = els.annList.querySelector('[data-id="' + id + '"]');
       if (card) { card.classList.add('active'); card.scrollIntoView({ block: 'nearest' }); setTimeout(function () { card.classList.remove('active'); }, 1200); }
     });
+    // 选中文字就记一份快照：之后切类型、点按钮、触摸屏上选区被收掉都不影响标注落点
+    document.addEventListener('selectionchange', onSelectionChange);
+    // 右键（触摸屏上是长按）：有选区就用标注菜单，没选区交给浏览器原生菜单
+    els.preview.addEventListener('contextmenu', function (e) {
+      var r = window.Ann.rangeFromSelection(els.preview);
+      if (!r || state.mode !== 'preview') return;
+      state.sel = r;
+      updateSelHint();
+      e.preventDefault();
+      showCtxMenu(e.clientX, e.clientY);
+    });
+    document.addEventListener('keydown', function (e) { if (e.key === 'Escape') hideCtxMenu(); });
+    window.addEventListener('resize', hideCtxMenu);
+    window.addEventListener('scroll', hideCtxMenu, true);
     window.addEventListener('beforeunload', function (e) { if (state.dirty) { e.preventDefault(); e.returnValue = ''; } });
     if (els.frp) els.frp.onclick = openFrpcStatus; // 点顶栏徽标看 frp 详情
   }
