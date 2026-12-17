@@ -171,8 +171,8 @@ Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本�
 ## 单元测试与覆盖率
 
 每个 `.go` 都配一份同名 `_test.go`，另有 `api_test.go` / `api_helpers_test.go` 做 API 契约层，
-合计 **360 个 Test**：Windows 侧整包语句覆盖率 **100.0%**，
-Linux 侧 **99.9%**（差的是一行编译期常量分支，见本节末尾「平台分界」）。跑法（脚本已固化关键参数）：
+合计 **361 个 Test**：Windows 与 Linux 两侧整包语句覆盖率都是 **100.0%**（两侧的差异分支靠参数化处理，
+见本节末尾「平台分界」）。跑法（脚本已固化关键参数）：
 
 ```powershell
 .\build.ps1 -Target check,test        # Windows
@@ -223,10 +223,12 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
   ```
 
   （`je-modcache` 是模块缓存卷；手边拉不到 `golang:1.27` 时用本地已有的 go1.27 镜像即可。）
-  实测 Linux 侧 `frpc_guard_linux.go` 的 `startFrpcProcess` 100.0%，其余文件也都 100.0%，
-  唯一没覆盖的是 `frpc.go` 里 `if filepath.Separator == '\\' { names = append(names, "frpc.exe") }` 那一行：
-  `filepath.Separator` 是编译期常量，Linux 上这条分支物理不可达，只能靠 Windows 那次跑覆盖（那边 100.0%）。
-  反过来 `frpc_guard_other.go` 在 Linux 不参与编译，不出现在 cover 表里。
+  实测两侧每个函数都是 100.0%：Linux 跑得到 `frpc_guard_linux.go` 的 `startFrpcProcess`，
+  Windows 跑得到 `frpc_guard_other.go` 的那份（两者按 build tag 互斥，各自不出现在对方的 cover 表里）。
+  唯一一处天然的平台差异是「frpc 可执行文件叫什么名字」：原先代码就地比较 `filepath.Separator`，
+  那是编译期常量，Linux 上 `== '\\'` 这条分支物理不可达，**打桩也救不了**（没有可拦截的调用入口）。
+  现在把它参数化成 `frpcBinNames(sep rune)`，`frpcFindBin` 传 `filepath.Separator`，
+  测试再分别用 `'\\'` 和 `'/'` 各调一次，两个分支在一次跑测里都真的执行 —— 覆盖率的红线因此能提到 100.0%。
   测试里凡是要真起子进程的地方都按 `runtime.GOOS` 选哑进程（Windows 用 `ping`，Linux 用 `/bin/true`），
   并在收尾用没被打桩的 `(*os.Process).Wait` 收尸，避免 Linux 上留僵尸。
 
@@ -237,7 +239,7 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
   改 → 删 → 导出）走真临时目录、零打桩；git / frpc 一律打桩，测试不联网、不真起进程。
 - CI：`.github/workflows/ci.yaml` 在 `ubuntu-latest` 与 `windows-latest` 各跑一遍
   `gofmt -l` + `go vet` + `node --check static/js/*.js` + `go test -count=1 -gcflags=all=-l`，
-  把覆盖率写进 step summary 并列出所有非 100.0% 的函数，闸门要求整包 ≥ 99.9%（Linux 侧的那 0.1% 见上）。
+  把覆盖率写进 step summary 并列出所有非 100.0% 的函数，闸门要求整包 = 100.0%（两个平台都是）。
 - 还缺的是**浏览器端端到端测试**（前端是零依赖自研 JS，目前没有自动化用例），以及跨模块的集成场景测试。
 
 ## 目录结构

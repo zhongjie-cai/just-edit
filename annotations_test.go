@@ -228,16 +228,30 @@ func TestAnnotationSavedAt_distinguishesWritesWithinSameSecond(t *testing.T) {
 		t.Fatalf("第一次保存失败: %v", err)
 	}
 	first := annotationSavedAt("a.md")
-	if err := saveAnnotations("a.md", []Annotation{{ID: "v2"}}); err != nil {
-		t.Fatalf("第二次保存失败: %v", err)
+
+	// Windows 上文件 mtime 的粒度可以到 ~15.6ms，背靠背两次写入可能撞成同一个时间戳。
+	// 所以给一个远小于 1 秒的重试窗口：既等得到时钟走一格，又仍然证明水位没有粗到「整秒」——
+	// 整秒粒度正是秒级水位的漏检来源（同一秒内的两次改动会被认为没变过）。
+	second := first
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for second == first && time.Now().Before(deadline) {
+		if err := saveAnnotations("a.md", []Annotation{{ID: "v2"}}); err != nil {
+			t.Fatalf("保存失败: %v", err)
+		}
+		second = annotationSavedAt("a.md")
+		if second == first {
+			<-time.After(2 * time.Millisecond)
+		}
 	}
-	second := annotationSavedAt("a.md")
 
 	if first == "" || second == "" {
 		t.Fatalf("两次保存之后水位不该为空: %q / %q", first, second)
 	}
-	if first == second {
-		t.Fatalf("同一秒内的两次写入水位撞成同一个值 %q：水位精度没到纳秒级", first)
+	if second == first {
+		t.Fatalf("200ms 内多次写入水位始终是 %q：没等到亚秒级变化", first)
+	}
+	if !strings.Contains(second, ".") {
+		t.Fatalf("水位 %q 不带小数秒，精度粗于纳秒级", second)
 	}
 	for _, s := range []string{first, second} {
 		if _, err := time.Parse(time.RFC3339Nano, s); err != nil {

@@ -51,14 +51,15 @@ jobs:
           go tool cover -func=coverage.out | tail -1 | tee -a "$GITHUB_STEP_SUMMARY"
           go tool cover -func=coverage.out | grep -v '100.0%' | grep -v '^total:' || true
 
-      # 覆盖率红线：Windows 侧应当 100.0%；Linux 侧因为 frpc.go 里
-      # `if filepath.Separator == '\'` 是编译期常量、该分支在 Linux 物理不可达，上限就是 99.9%。
+      # 覆盖率红线：两个平台都要求 100.0%。
+      # （frpc 可执行文件名那处平台差异已经参数化成 frpcBinNames(sep)，
+      #   所以不再是「Linux 上物理不可达」的死分支。）
       - name: coverage gate
         shell: bash
         run: |
           total=$(go tool cover -func=coverage.out | awk '/^total:/ {print $NF}' | tr -d '%')
-          echo "整包语句覆盖率 $total%，要求 >= 99.9%"
-          awk -v t="$total" 'BEGIN { exit (t + 0 >= 99.9) ? 0 : 1 }'
+          echo "整包语句覆盖率 $total%，要求 = 100.0"
+          awk -v t="$total" 'BEGIN { exit (t + 0 >= 100.0) ? 0 : 1 }'
 
       - uses: actions/upload-artifact@v4
         if: always()

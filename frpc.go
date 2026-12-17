@@ -111,6 +111,18 @@ func redactFrp(s string) string {
 	return redactCred(s)
 }
 
+// frpcBinNames 给出该平台上可能承载 frpc 的文件名。
+// 分隔符做成参数（而不是就地读 filepath.Separator）是为了让覆盖率可证：
+// filepath.Separator 是编译期常量，Linux 上「== '\\\\'」那条分支在原地永远不可达，
+// 打桩也改不动它；参数化之后 Linux 那次跑也能把两个分支都执行到。
+func frpcBinNames(sep rune) []string {
+	names := []string{"frpc"}
+	if sep == '\\' {
+		names = append(names, "frpc.exe")
+	}
+	return names
+}
+
 // frpcFindBin 按「显式环境变量 → PATH → 当前目录 → 配置文件所在目录」的顺序找 frpc。
 // Windows 上用户常把 frpc.exe 直接放在工作目录里，PATH 里没有也要能用。
 func frpcFindBin(cfgPath string) (string, error) {
@@ -125,10 +137,7 @@ func frpcFindBin(cfgPath string) (string, error) {
 	if p, err := exec.LookPath("frpc"); err == nil {
 		return p, nil
 	}
-	names := []string{"frpc"}
-	if filepath.Separator == '\\' {
-		names = append(names, "frpc.exe")
-	}
+	names := frpcBinNames(filepath.Separator)
 	dirs := []string{}
 	if wd, err := os.Getwd(); err == nil {
 		dirs = append(dirs, wd)

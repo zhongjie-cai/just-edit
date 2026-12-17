@@ -308,6 +308,21 @@ func TestRedactFrp_secretsAndURLCred(t *testing.T) {
 
 // ---------------- frpcFindBin ----------------
 
+// 分支：只有 Windows 的分隔符才追加 frpc.exe。
+// 这段判断原来就地比较 filepath.Separator —— 它是编译期常量，Linux 上那条分支物理不可达，
+// 打桩也救不了（没有可调用的入口）。frpcBinNames 把分隔符收成参数之后，两个分支在任一次
+// 跑测里都能真正执行，Linux 侧覆盖率因此也能做到 100.0%。
+func TestFrpcBinNames_windowsVersusPosix(t *testing.T) {
+	win := frpcBinNames('\\')
+	if len(win) != 2 || win[0] != "frpc" || win[1] != "frpc.exe" {
+		t.Fatalf("Windows 分隔符应给出 frpc 与 frpc.exe: %v", win)
+	}
+	posix := frpcBinNames('/')
+	if len(posix) != 1 || posix[0] != "frpc" {
+		t.Fatalf("POSIX 分隔符不该追加 frpc.exe: %v", posix)
+	}
+}
+
 // 分支：JUST_EDIT_FRPC_BIN 指向真实存在的文件 → 直接采用其绝对路径。
 func TestFrpcFindBin_envBinValid(t *testing.T) {
 	dir := t.TempDir()
