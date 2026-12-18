@@ -43,14 +43,20 @@ func main() {
 		os.Exit(runCredentialHelper(os.Args))
 	}
 
-	// 配置优先级：命令行参数 > 环境变量 > 默认值（root "."、addr ":8080"、frpc-config ""）。
+	// 配置优先级：命令行参数 > 环境变量 > 默认值（root "."、addr ":8080"、frpc-config ""、登录两项都空）。
 	// 做法是把环境变量当作 flag 的默认值，显式给出的参数自然盖过它。
+	// 唯一的例外是 -password：它的默认值刻意留空，否则 `just-edit -h` 会把环境变量里的口令打印出来。
 	envRootVal, envAddrVal, envFrpcVal := os.Getenv(envRoot), os.Getenv(envAddr), os.Getenv(envFrpcConfig)
-	var addr, frpcConfig string
+	envLoginUserVal, envLoginPassVal := os.Getenv(envLoginUser), os.Getenv(envLoginPass)
+	var addr, frpcConfig, loginUser, loginPass string
 	flag.StringVar(&rootDir, "root", envOr(envRoot, "."), "稿件根目录：只允许读写该目录下的文件（也可用环境变量 "+envRoot+"）")
 	flag.StringVar(&addr, "addr", envOr(envAddr, ":8080"), "监听地址，如 :8080 或 0.0.0.0:8080（也可用环境变量 "+envAddr+"）")
 	flag.StringVar(&frpcConfig, "frpc-config", envOr(envFrpcConfig, ""),
 		"frpc 配置文件路径：存在时启动即拉起 frpc 建隧道，状态见 /api/frp/status（也可用环境变量 "+envFrpcConfig+"；留空 = 不启用）")
+	flag.StringVar(&loginUser, flagLoginUser, envOr(envLoginUser, ""),
+		"登录用户名：与口令都非空才启用登录（也可用环境变量 "+envLoginUser+"）")
+	flag.StringVar(&loginPass, flagLoginPass, "",
+		"登录口令：留空则取环境变量 "+envLoginPass+"（口令写在命令行会进 shell 历史与进程列表，长期部署建议只用环境变量）")
 	flag.Parse()
 
 	explicit := map[string]bool{}
@@ -69,9 +75,12 @@ func main() {
 		rootDir, configSource(explicit["root"], envRoot, envRootVal),
 		addr, configSource(explicit["addr"], envAddr, envAddrVal),
 		frpcShown, configSource(explicit["frpc-config"], envFrpcConfig, envFrpcVal))
-	// 登录：两个环境变量都非空才启用；只告诉外界「有没有启用」和用户名，口令不进日志。
-	if setupLogin() {
-		log.Printf("login required (HTTP Basic, user=%s)", authUser)
+	// 登录：用户名与口令都非空才启用。来源仍是「参数 > 环境变量」，日志只写启用与否、用户名和来源，口令本身绝不进日志。
+	loginUser, loginPass = loginValues(loginUser, loginPass)
+	if setupLogin(loginUser, loginPass) {
+		log.Printf("login required (HTTP Basic, user=%s, 用户名来自 %s, 口令来自 %s)", authUser,
+			configSource(explicit[flagLoginUser], envLoginUser, envLoginUserVal),
+			configSource(explicit[flagLoginPass], envLoginPass, envLoginPassVal))
 	}
 	if err := os.MkdirAll(filepath.Join(rootDir, ".just-edit"), 0o755); err != nil {
 		log.Fatal(err)

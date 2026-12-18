@@ -13,6 +13,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -35,10 +37,8 @@ func basicHeaderFor(user, pass string) string {
 
 // 测：两个都非空 → 启用，并把用户名口令读进包级配置。
 func TestSetupLogin_bothSetEnables(t *testing.T) {
-	t.Setenv(envLoginUser, "editor")
-	t.Setenv(envLoginPass, "p@ss 词")
-	if !setupLogin() {
-		t.Fatal("两个环境变量都非空时应当启用登录")
+	if !setupLogin("editor", "p@ss 词") {
+		t.Fatal("用户名与口令都非空时应当启用登录")
 	}
 	if authUser != "editor" || authPass != "p@ss 词" {
 		t.Fatalf("读进来的凭据不对: user=%q pass=%q", authUser, authPass)
@@ -50,9 +50,7 @@ func TestSetupLogin_bothSetEnables(t *testing.T) {
 
 // 测：用户名两侧空格会被清掉（复制粘贴常带空格）；口令**不**清（空格可能是口令的一部分）。
 func TestSetupLogin_trimsUserOnly(t *testing.T) {
-	t.Setenv(envLoginUser, "  editor  ")
-	t.Setenv(envLoginPass, " p@ss ")
-	if !setupLogin() {
+	if !setupLogin("  editor  ", " p@ss ") {
 		t.Fatal("应当启用登录")
 	}
 	if authUser != "editor" {
@@ -63,29 +61,80 @@ func TestSetupLogin_trimsUserOnly(t *testing.T) {
 	}
 }
 
-// 表驱动：只配一个 / 两个都不配 → 一律不启用（半套配置等于谁也进不来，明确失败比静默锁死好）。
+// 表驱动：只给一个 / 两个都不给 → 一律不启用（半套配置等于谁也进不来，明确失败比静默锁死好）。
 func TestSetupLogin_halfConfiguredStaysOff(t *testing.T) {
 	cases := []struct {
 		name string
 		user string
 		pass string
 	}{
-		{"只配用户名", "editor", ""},
-		{"用户名是空格", "   ", "secret"},
-		{"只配口令", "", "secret"},
-		{"两个都不配", "", ""},
+		{"只给用户名", "editor", ""},
+		{"用户名只有空格", "   ", "secret"},
+		{"只给口令", "", "secret"},
+		{"两个都不给", "", ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv(envLoginUser, c.user)
-			t.Setenv(envLoginPass, c.pass)
-			if setupLogin() {
+			if setupLogin(c.user, c.pass) {
 				t.Fatalf("半套配置不该启用登录: user=%q pass=%q", c.user, c.pass)
 			}
 			if authEnabled {
 				t.Fatal("authEnabled 应为 false")
 			}
 		})
+	}
+}
+
+// 测：来源优先级「命令行参数 > 环境变量」，用户名与口令各取各的；
+// 环境变量里的空白按「未设置」处理（与 root / addr / frpc-config 同一条口径）。
+// 需要「前后带空格的口令」就走 -password：参数值不会被裁边。
+func TestLoginValues_precedence(t *testing.T) {
+	t.Setenv(envLoginUser, "env-user")
+	t.Setenv(envLoginPass, "env pass")
+
+	if u, p := loginValues("", ""); u != "env-user" || p != "env pass" {
+		t.Fatalf("参数留空时应当落到环境变量: user=%q pass=%q", u, p)
+	}
+	if u, p := loginValues("flag-user", "flag-pass"); u != "flag-user" || p != "flag-pass" {
+		t.Fatalf("参数应当盖过环境变量: user=%q pass=%q", u, p)
+	}
+	// 一边给参数、一边只有环境变量：两项各自独立解析，不会出现「参数把另一项也清空」。
+	if u, p := loginValues("flag-user", ""); u != "flag-user" || p != "env pass" {
+		t.Fatalf("混合来源不对: user=%q pass=%q", u, p)
+	}
+	if u, p := loginValues("", "  spaced  "); u != "env-user" || p != "  spaced  " {
+		t.Fatalf("参数给的口令不该被裁边: user=%q pass=%q", u, p)
+	}
+
+	t.Setenv(envLoginUser, "   ")
+	t.Setenv(envLoginPass, "")
+	if u, p := loginValues("", ""); u != "" || p != "" {
+		t.Fatalf("环境变量只有空白时应视为未设置: user=%q pass=%q", u, p)
+	}
+}
+
+// 锁一条安全性质：`-password` 这个 flag 的默认值必须写死成空串。
+// 别的参数都把环境变量当默认值（于是 `-h` 会打印出当前生效值），口令要是也这么写，
+// `just-edit -h` 就会把环境变量里的明文口令印出来 —— 这条一旦改动，测试必须红。
+// 用户名不是秘密，`-login` 保留「默认值 = 环境变量」的写法，顺带钉住两个参数确实注册了。
+func TestMain_passwordFlagDefaultNeverLeaksEnv(t *testing.T) {
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatalf("读 main.go 失败: %v", err)
+	}
+	code := string(src)
+	if !regexp.MustCompile(`flag\.StringVar\(&loginPass,\s*flagLoginPass,\s*""`).MatchString(code) {
+		t.Fatal(`-password 的 flag 默认值必须是空串（不能取环境变量），否则 -h 会打印出口令`)
+	}
+	if !regexp.MustCompile(`flag\.StringVar\(&loginUser,\s*flagLoginUser,\s*envOr\(envLoginUser, ""\)`).MatchString(code) {
+		t.Fatal(`-login应当注册为「默认值取 JUST_EDIT_LOGIN_USER」，与其它参数同一套优先级写法`)
+	}
+	if !regexp.MustCompile(`setupLogin\(loginUser,\s*loginPass\)`).MatchString(code) {
+		t.Fatal("main 里必须把合并好的用户名与口令交给 setupLogin")
+	}
+	// 日志里只允许出现 authUser，不能把 authPass 打进启动日志。
+	if regexp.MustCompile(`log\.Printf\([^)]*authPass`).MatchString(code) {
+		t.Fatal("启动日志里不允许出现口令")
 	}
 }
 

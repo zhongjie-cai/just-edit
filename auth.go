@@ -1,10 +1,11 @@
-// auth.go —— 登录：HTTP Basic 认证，由两个环境变量开关。
+// auth.go —— 登录：HTTP Basic 认证，由两个环境变量或两个命令行参数开关。
 //
 // 只按用户要求做「最简可用」的那一档：不做会话、不做 cookie、不做多用户、不写盘，
-// 口令只在进程内存里活一份（来自环境变量）。
+// 口令只在进程内存里活一份（来自参数 / 环境变量）。
 //
-// 开关：JUST_EDIT_LOGIN_USER 与 JUST_EDIT_LOGIN_PASS **两个都非空**才启用；
-// 只设置其中一个视为配错，会打警告并保持关闭 —— 半套配置等于谁也进不来，
+// 开关：用户名与口令 **两个都非空**才启用。来源优先级与其它配置一致：
+// 命令行参数（-login / -password）> 环境变量（JUST_EDIT_LOGIN_USER / JUST_EDIT_LOGIN_PASS）。
+// 只提供了其中一个视为配错，会打警告并保持关闭 —— 半套配置等于谁也进不来，
 // 与其静默变成「锁死」，不如显式提醒。
 //
 // 保护范围：所有 /api/* 接口。以下三类刻意不保护，都是必要豁免：
@@ -27,6 +28,10 @@ import (
 const (
 	envLoginUser = "JUST_EDIT_LOGIN_USER"
 	envLoginPass = "JUST_EDIT_LOGIN_PASS" // 口令不做 TrimSpace：前后空格也可能是口令的一部分
+
+	// 与两个环境变量等价的命令行参数名（优先级：参数 > 环境变量）。
+	flagLoginUser = "login"
+	flagLoginPass = "password"
 )
 
 // 包级配置：main 启动时读一次；测试里直接改这几个值也能跑（不用起子进程）。
@@ -36,14 +41,32 @@ var (
 	authPass    = ""
 )
 
-// setupLogin 读环境变量并返回是否启用。只配了一个时打警告并按「未启用」处理。
-func setupLogin() bool {
-	u := strings.TrimSpace(os.Getenv(envLoginUser))
-	p := os.Getenv(envLoginPass)
+// loginValues 按「命令行参数 > 环境变量」合并登录的两项配置（空 = 未提供）。
+// 单独抽出来是为了能直接测优先级，不用去伪造 flag 解析。
+// 环境变量沿用「只有空白视为未设置」的口径（裁掉两侧空白）；参数值原样保留，
+// 这样「前后带空格的口令」也能老老实实用 -password 传进去。
+func loginValues(flagUser, flagPass string) (string, string) {
+	user, pass := flagUser, flagPass
+	if strings.TrimSpace(user) == "" {
+		user = strings.TrimSpace(os.Getenv(envLoginUser))
+	}
+	if strings.TrimSpace(pass) == "" {
+		pass = strings.TrimSpace(os.Getenv(envLoginPass))
+	}
+	return user, pass
+}
+
+// setupLogin 接收「已经按优先级合并好」的用户名与口令（main 负责参数与环境变量的取舍），
+// 返回登录是否启用。只提供了一个时打警告并按「未启用」处理。
+// 用户名两侧空格清掉（复制粘贴常带空格），口令原样保留。
+func setupLogin(user, pass string) bool {
+	u := strings.TrimSpace(user)
+	p := pass
 	authUser, authPass = u, p
 	authEnabled = u != "" && p != ""
 	if (u == "") != (p == "") {
-		log.Printf("警告：%s 与 %s 只设置了其中一个，登录未开启（需要两个都非空）", envLoginUser, envLoginPass)
+		log.Printf("警告：登录用户名与口令只提供了其中一个（参数 -%s / -%s，或环境变量 %s / %s），登录未开启（需要两个都非空）",
+			flagLoginUser, flagLoginPass, envLoginUser, envLoginPass)
 	}
 	return authEnabled
 }

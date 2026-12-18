@@ -59,7 +59,7 @@ func clearStartupEnv(t *testing.T) {
 // visitCallback 为 true 时，flag.Visit 的桩会把真回调叫起来一次（覆盖 main 里那个闭包）。
 func stubStartupBoilerplate(m gomocker.Mocker, visitCallback bool) {
 	m.Stub(log.Printf).Returns().Once()
-	m.Stub(flag.StringVar).Returns().Times(3)
+	m.Stub(flag.StringVar).Returns().Times(5)
 	m.Stub(flag.Parse).Returns().Once()
 	if visitCallback {
 		m.Mock(flag.Visit).Expects(gomocker.Anything()).Returns().
