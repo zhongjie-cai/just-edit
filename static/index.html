@@ -133,6 +133,23 @@
       </aside>
     </main>
 
+    <!-- 登录遮罩：只在 /api/auth-status 说 required=true 时由 app.js 打开。
+         没登录时下面这套界面壳子虽然在，但所有 /api/* 都会 401，拿不到任何稿件内容。 -->
+    <div id="loginMask" class="login-mask" hidden>
+      <form class="login-card" id="loginForm" autocomplete="on">
+        <div class="login-title">需要登录</div>
+        <p class="login-hint">这台 just-edit 服务器开启了登录，请先输入用户名与口令。</p>
+        <label class="login-field"
+          >用户名：<input id="loginUser" type="text" autocomplete="username" spellcheck="false"
+        /></label>
+        <label class="login-field"
+          >口令：<input id="loginPass" type="password" autocomplete="current-password"
+        /></label>
+        <div class="login-msg" id="loginMsg" role="alert"></div>
+        <div class="login-foot"><button class="login-ok" type="submit">登录</button></div>
+      </form>
+    </div>
+
     <div id="modalRoot"></div>
 
     <script src="js/markdown.js"></script>

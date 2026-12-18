@@ -2,8 +2,10 @@ package main
 
 // API 契约测试的公共设施（只被 api_test.go 用）。
 //
-// 思路：把「线上那张路由表」原样挂起来 —— withCORS(newMux(static)) 放进 httptest.Server，
+// 思路：把「线上的整条链」原样挂起来 —— withCORS(withAuth(newMux(static))) 放进 httptest.Server，
 // 然后用真 http.Client 发真请求，从客户端视角断言「方法 × 状态码 × 响应体形状 × 错误语义」。
+// 中间件顺序与 main.go 一致；没配登录时 withAuth 是直通的，所以既有契约断言不受影响，
+// 而 auth_test.go 里那两条契约用例正是把 authEnabled 打开来跑同一台服务器。
 // handler 内部各分支已由 main_test.go / documents_test.go / annotations_test.go /
 // git_http_test.go / frpc_test.go 逐个覆盖，这里刻意不重复那些断言。
 //
@@ -56,6 +58,9 @@ func apiSnapshotGlobals(t *testing.T, root string) {
 	withGitRepo(t, false)
 	withCredStore(t, nil)
 	setupFrpcGlobals(t)
+	// 登录默认关闭。auth_test.go 里的用例用 withLogin 自己开、自己还原；这里再兜一道，
+	// 免得某个用例漏还原就把后面的契约测试全变成 401。
+	withLogin(t, false, "", "")
 }
 
 // newAPIEnv 默认环境：静态目录为空目录（只为让 "/" 兜底成 404，方便区分「没路由到」）。
@@ -79,7 +84,7 @@ func newAPIEnvWithStaticAt(t *testing.T, static fs.FS, root string) *apiEnv {
 	}
 	apiSnapshotGlobals(t, root)
 	mux := newMux(static)
-	srv := httptest.NewServer(withCORS(mux))
+	srv := httptest.NewServer(withCORS(withAuth(mux)))
 	t.Cleanup(srv.Close) // 最后注册 → 最先执行：服务器关掉后不会再有 handler 在跑
 	return &apiEnv{t: t, srv: srv, mux: mux, root: root, client: srv.Client()}
 }

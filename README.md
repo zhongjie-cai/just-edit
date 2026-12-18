@@ -14,6 +14,8 @@
 
 - 加载稿件：递归列出稿件根目录（`-root`）下的 `.md/.markdown/.txt`（跳过文件名以 `.` 开头的条目，按路径排序），
   下拉加载，前端渲染成类 Word 正文。
+- 登录（可选）：同时设置环境变量 `JUST_EDIT_LOGIN_USER` 与 `JUST_EDIT_LOGIN_PASS`，打开主界面就会先弹登录框；
+  没登录时所有 `/api/*` 一律 401，任何稿件内容都拿不到，界面也是死的。实现是 HTTP Basic，见「登录」。
 - 稿件间跳转：预览区里指向另一篇稿件的**相对链接**（`[第二章](ch02.md)`、`[回目录](../index.md)`）
   就地打开那篇稿件，不会跳去 HTTP 服务的根路径；下拉框左右还有「上一个 / 下一个」按钮，
   按列表顺序在稿件之间跳，见「预览里的链接与稿件跳转」。
@@ -70,6 +72,7 @@ go build -o just-edit .
 | `-root`        | `JUST_EDIT_ROOT`        | `.`     | 稿件根目录：所有读写都被限制在该目录内    |
 | `-addr`        | `JUST_EDIT_ADDR`        | `:8080` | 监听地址，如 `:8080` 或 `0.0.0.0:8080`    |
 | `-frpc-config` | `JUST_EDIT_FRPC_CONFIG` | 空      | frpc 配置文件路径；留空 = 不启用 frp 隧道 |
+| —（只走环境变量） | `JUST_EDIT_LOGIN_USER` + `JUST_EDIT_LOGIN_PASS` | 空 | 两个都非空才启用登录（HTTP Basic）；只设一个会打警告并保持关闭，见「登录」 |
 
 ```bash
 # 只用环境变量
@@ -183,7 +186,7 @@ Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本�
 
 测试分五层：Go 单元层（每个 `.go` 一份同名 `_test.go`）、API 契约层（`api_test.go` / `api_helpers_test.go`）、
 跨模块集成层（`integration_test.go`）、前端 JS 自测层（`jsunit/`）、浏览器端到端层（`e2e/`）。
-Go 三层合计 **366 个 Test**：Windows 与 Linux 两侧整包语句覆盖率都是
+Go 三层合计 **381 个 Test**：Windows 与 Linux 两侧整包语句覆盖率都是
 **100.0%**（两侧的差异分支靠参数化处理，见本节末尾「平台分界」）。
 JS 自测层 **23 个 test**（纯字符串进、纯字符串出的规则），e2e 层 **15 条用例**（真浏览器点真界面）。
 跑法（脚本已固化关键参数）：
@@ -247,13 +250,18 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
   并在收尾用没被打桩的 `(*os.Process).Wait` 收尸，避免 Linux 上留僵尸。
 
 - 分三层：每个 `.go` 一份同名 `_test.go` 是**单元层**（逐 handler / 逐函数打分支），
-  `api_test.go` + `api_helpers_test.go` 是**API 契约层**——用 `httptest.NewServer(withCORS(newMux(...)))`
-  起真服务打真路由表，锁「方法 × 状态码 × JSON 字段集合 × 错误语义」，并核对路由表与 `main.go` 源码不漂移
-  （24 条接口 + `/` 兜底 + `/api/` 未知接口兜底，谁多谁少都失败）；
-  `integration_test.go` 是**跨模块场景层**，把「稿件文件 / 标注 / 导出 / 上传 / git」串成真实流程，
+  `api_test.go` + `api_helpers_test.go` 是**API 契约层**——用 `httptest.NewServer(withCORS(withAuth(newMux(...))))`
+  （与 `main.go` 同一条中间件链）起真服务打真路由表，锁「方法 × 状态码 × JSON 字段集合 × 错误语义」，
+  并核对路由表与 `main.go` 源码不漂移
+  （25 条接口 + `/` 兜底 + `/api/` 未知接口兜底，多一条或少一条都失败）；
+  `integration_test.go` 是**跨模块场景层**，把「稿件文件 / 标注 / 导出 / 上传 / git / 登录」串成真实流程，
   核三处视图一致（响应 == 磁盘 == 再读一次）、并发写靠 `savedAt` 水位挡住、
   以及「一个模块失败不污染另一个模块的数据」——每个坏路径用例都对整个稿件根做前后快照比对，
   多出或少掉任何一个文件都算失败。git / frpc 一律打桩，测试不联网、不真起进程。
+- **登录这条契约单独锁**（`auth_test.go`）：单元层覆盖配置读取（两个环境变量都非空才启用、只配一个会警告并关闭、
+  用户名 trim 而口令不 trim、UTF-8 凭据）、`Authorization` 各种畸形写法、定长时间比较、豁免路径与 401 形状；
+  契约层用同一份 `apiPathsWant` 清单逐条断言「不带凭据 → 401 + `WWW-Authenticate`」「带对凭据 → 不再是 401」，
+  所以以后新增接口忘了纳入保护会被直接抓红。
 - **前端 JS 自测层**（`jsunit/*.test.cjs`，跑法 `node --test jsunit/*.test.cjs`）：用 `node:vm` 把 `static/js`
   里的浏览器脚本装进一个只含 `window` 的空上下文，取出 `MD` / `Ann` 直接断言纯逻辑——Markdown 的块级与行内规则、
   转义、链接分类与危险协议白名单、行内代码不被二次解析、`renderAnnotations` 对畸形 `range` 的容忍、
@@ -303,7 +311,8 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
 
 ```
 just-edit/                 全部 .go 都在同一个 package main，按职责分文件、不引子包
-  main.go                  启动：参数/环境变量、go:embed 静态资源、路由表、CORS、退出时的信号处理
+  main.go                  启动：参数/环境变量、go:embed 静态资源、路由表、CORS / 登录中间件、退出时的信号处理
+  auth.go                  登录：JUST_EDIT_LOGIN_USER / _PASS 开关、HTTP Basic 中间件、/api/auth-status
   documents.go             稿件文件：数据模型（Range / Annotation）、目录列表、读 / 写 / 上传
   annotations.go           审阅标注：.just-edit/ 持久化读写、增删改查接口、导出 JSON / Markdown
   git.go                   Git：内存态凭据 + 自充一次性 credential helper + 状态 / 分支 / 提交 / 远端接口
@@ -312,8 +321,9 @@ just-edit/                 全部 .go 都在同一个 package main，按职责�
   frpc_guard_other.go      非 Linux：普通启动，退出只靠 SIGINT/SIGTERM/SIGHUP
   util.go                  小工具：JSON 响应、resolve() 路径解析（防穿越）、环境变量读取、地址显示
   *_test.go                单元层：每个 .go 一份同名测试（util / main / documents / annotations / git /
-                           git_http / frpc / frpc_guard_other / frpc_guard_linux）；契约层：api_test.go +
-                           api_helpers_test.go 用真 HTTP 打真路由表；集成层：integration_test.go 跨模块场景。
+                           git_http / frpc / frpc_guard_other / frpc_guard_linux / auth）；契约层：api_test.go +
+                           api_helpers_test.go 用真 HTTP 打真路由表（挂的就是线上那条
+                           withCORS(withAuth(mux)) 链）；集成层：integration_test.go 跨模块场景。
                            全部用 gomocker v2 打桩，见「测试与覆盖率」
   scripts/                   仓库自己的小工具（只用 Node 内置模块）：check-badges.cjs 核对覆盖率徽章、
                              cover2lcov.cjs 把 Go profile 与 JS 合并结果转成 LCOV 交给 Coveralls
@@ -342,9 +352,39 @@ just-edit/                 全部 .go 都在同一个 package main，按职责�
 所有 `.go` 文件都在同一个 `package main` 里按职责分文件（没有子包、没有内部 API 边界）：
 加接口时路由在 `main.go` 注册，实现放对应职责的文件；跨平台的子进程处理用 build tag 分文件。
 
+## 登录
+
+启用方式只有一个：启动时**同时**提供两个环境变量（刻意不做命令行参数，免得口令出现在进程命令行与 shell 历史里）。
+
+```bash
+JUST_EDIT_LOGIN_USER=编辑 JUST_EDIT_LOGIN_PASS='p@ss 词' ./just-edit -root /srv/books
+```
+
+- 两个都非空才启用；只设其中一个会打一行警告并按「未启用」运行 —— 半套配置等于谁也进不来，
+  明确提醒比静默锁死好。用户名两侧空格会被清掉，口令不清（空格可能就是口令的一部分）；
+  用户名与口令按 **UTF-8** 比较，中文可用。
+- 启用后走 **HTTP Basic**（`Authorization: Basic …`），保护范围是**所有 `/api/*`**。只有三处豁免：
+  `/healthz`（存活探针，不含稿件数据）、`/api/auth-status`（前端要先问「这台服务器要不要登录」），
+  以及静态前端本身（登录框就是前端的一部分，静态资源里没有稿件内容）。
+  也就是：不登录看得到界面壳子，但一篇稿件的正文都拿不到。
+- 缺凭据或凭据不对 → `401` + `WWW-Authenticate: Basic realm="just-edit"` + `{"error":"login required"}`。
+  比较用 `crypto/subtle` 定长时间，不给「靠时间差枚举用户名」留口子；用户名与口令都不写日志、不落盘，
+  只在进程内存里活一份。
+- 前端流程：页面加载后先 `GET /api/auth-status`，`required=true` 就把登录遮罩挂上，
+  并且**在这之前不做任何初始化**（不绑事件、不加载稿件列表），所以不登录界面就是死的。
+  登录成功后 `Basic …` 只存在内存变量里（不进 `localStorage` / `sessionStorage`），此后每次后台调用都带上；
+  任何接口回 401 都会把遮罩挂回并清空凭据。**刷新页面需要重新登录**是有意取舍：
+  共用电脑的场景下，把口令留在浏览器里比多输一次更糟。
+- 导出（JSON / MD）走 `fetch` + blob 下载，不再用页面导航 —— 导航带不上 `Authorization` 头。
+- 直接在地址栏打开 `/api/…` 时，因为有 `WWW-Authenticate`，浏览器会弹原生 Basic 登录框，输对了同样能取数据。
+- Basic 是**可逆的 base64，不是加密**：它挡误闯，不挡窃听。公网部署请前置 HTTPS 反代，
+  或者用本项目的 frp 隧道（见「frp 隧道（可选）」）把端口收在本地。
+  会话 / cookie / token / 多用户 / 失败次数限制这些**刻意没做**，需要的话得另开一轮设计。
+
 ## 安全与限制
 
-- **没有账号体系**。CORS 是 `Access-Control-Allow-Origin: *`（只放通 GET/POST/OPTIONS 与 `Content-Type`），
+- 默认**没有账号体系**（可选手动开启登录，见「登录」：只有单组用户名口令 + HTTP Basic，没有会话与多用户）。
+  CORS 是 `Access-Control-Allow-Origin: *`（只放通 GET/POST/OPTIONS 与 `Content-Type`），
   便于局域网内前端联调；远端暴露请务必前置 Nginx/Caddy 做 HTTPS + 鉴权，请勿裸奔到公网。
 - 路径穿越已防护：`resolve()` 把相对路径限制在 `-root` 之内，上传接口再用 `filepath.Base` 剥离任何目录成分；
   前端解析预览里的相对链接时只承认服务器列出的稿件路径，`../` 越不出根目录。
@@ -484,10 +524,13 @@ Android Chrome / Edge 的选择手柄都会触发；**iOS / iPadOS Safari 长按
 `/healthz` 返回 `{"status":"ok","version":"…"}`（版本号取自 `main.go` 里的包级 `version`，构建脚本会用
 `-ldflags "-X main.version=…"` 覆盖它，见「构建脚本」）。所有接口的错误响应统一是 `{"error":"…"}`
 （`application/json; charset=utf-8`），细节见下面的「错误与状态码约定」。
+启用登录后（见「登录」），下表里除 `/healthz` 与 `/api/auth-status` 之外每一条都要带
+`Authorization: Basic …`，不带或带错一律 `401`，其它状态码语义不变。
 
 | 方法 | 路径                              | 请求                                                           | 说明                                                                |
 | ---- | --------------------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------- |
-| GET  | /healthz                          | —                                                              | 健康检查 / 版本号                                                   |
+| GET  | /healthz                          | —                                                              | 健康检查 / 版本号（免登录）                                         |
+| GET  | /api/auth-status                  | —                                                              | `{"required":true\|false}`：前端据此决定弹不弹登录框（免登录、只回一个字段） |
 | GET  | /api/files                        | —                                                              | 列出稿件；遍历出错时响应额外带 `warning`                            |
 | GET  | /api/file?path=                   | —                                                              | 读取稿件正文（`text/markdown`）；指向 `.just-edit/` → 400           |
 | POST | /api/file?path=                   | 原始 Markdown 文本（≤ 64 MiB，超出 413）                       | 保存正文：先写 `.tmp` 再 `rename`，返回 `saved_bytes`               |
@@ -518,7 +561,9 @@ Android Chrome / Edge 的选择手柄都会触发；**iOS / iPadOS Safari 长按
 
 - **统一形状**：错误一律 `{"error":"…"}`；git 失败还多带一个 `category`。未注册的 `/api/...` 不再掉进
   静态兜底，而是 `404 {"error":"unknown api endpoint"}`（`application/json`，照样带 CORS 三件套）。
-- **守卫顺序统一**：方法 → 是否 Git 仓库 → 参数。24 条接口全部有方法守卫，误用方法在任何状态下都是 `405`，
+- **登录**：启用后缺 / 错凭据 → `401 {"error":"login required"}`，并带 `WWW-Authenticate: Basic realm="just-edit"`。
+  判定发生在所有 handler 之前，所以 401 时不会有半套状态、也不会执行任何 git / 磁盘写。
+- **守卫顺序统一**：方法 → 是否 Git 仓库 → 参数。25 条接口全部有方法守卫，误用方法在任何状态下都是 `405`，
   文案只有 `GET only` / `POST only` / `GET/POST only` 三种。
 - **路径**：缺 `path` → `400 "missing ?path="`；越出 `-root` → `400 "path escapes root"`；
   指到 `.just-edit/`（含目录本身，以及 `./`、`../`、反斜杠、大小写各种写法）→ `400 "reserved path"`。

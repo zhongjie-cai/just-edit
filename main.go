@@ -69,6 +69,10 @@ func main() {
 		rootDir, configSource(explicit["root"], envRoot, envRootVal),
 		addr, configSource(explicit["addr"], envAddr, envAddrVal),
 		frpcShown, configSource(explicit["frpc-config"], envFrpcConfig, envFrpcVal))
+	// 登录：两个环境变量都非空才启用；只告诉外界「有没有启用」和用户名，口令不进日志。
+	if setupLogin() {
+		log.Printf("login required (HTTP Basic, user=%s)", authUser)
+	}
 	if err := os.MkdirAll(filepath.Join(rootDir, ".just-edit"), 0o755); err != nil {
 		log.Fatal(err)
 	}
@@ -96,8 +100,10 @@ func main() {
 	mux := newMux(static)
 
 	srv := &http.Server{
-		Addr:              addr,
-		Handler:           withCORS(mux),
+		Addr: addr,
+		// 顺序：先 CORS（含预检直接回 204），再登录检查，最后路由表。
+		// 中间件本身在没配登录时是直通的（见 auth.go），所以默认行为跟以前完全一致。
+		Handler:           withCORS(withAuth(mux)),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	// 退出兜底 1（所有平台）：Ctrl-C / SIGTERM（docker stop、systemd）/ SIGHUP（终端断开）时主动收 frpc。
@@ -126,6 +132,7 @@ func main() {
 func newMux(static fs.FS) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", handleHealth)
+	mux.HandleFunc("/api/auth-status", handleAuthStatus)
 	mux.HandleFunc("/api/files", handleListFiles)
 	mux.HandleFunc("/api/file", handleFile)
 	mux.HandleFunc("/api/annotations", handleAnnotations)

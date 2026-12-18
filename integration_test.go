@@ -15,6 +15,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -429,4 +431,107 @@ func withGitRepoForIntegration(t *testing.T, v bool) {
 	old := isGitRepo
 	isGitRepo = v
 	t.Cleanup(func() { isGitRepo = old })
+}
+
+// 场景：启用登录后的完整流程。要钉的不是「401 长什么样」（auth_test.go 已逐接口锁过），
+// 而是登录这道门**不改变既有链路**：不登录只能拿到界面壳子（静态 "/" 仍 200、
+// /api/auth-status 回答 required=true），登录后 列表 → 读正文 → 打标注 → 导出 一路语义不变。
+func TestIntegration_LoginGateWrapsTheWholeWorkflow(t *testing.T) {
+	static, err := fs.Sub(staticFolder, "static")
+	if err != nil {
+		t.Fatalf("取内嵌静态资源失败: %v", err)
+	}
+	env := newAPIEnvWithStatic(t, static)
+	env.writeManuscript("a.md", "# A\n\n正文一段。\n")
+	env.writeManuscript("b.md", "# B\n\n另一段正文。\n")
+	// 先启用登录，再逐项断言。凭据用中文，顺带钉 UTF-8 用户名/口令可用。
+	withLogin(t, true, "编辑", "p@ss 词")
+
+	// 没登录：数据接口一律 401 + Basic 挑战；前端本身可达，也问得到「要不要登录」。
+	env.get("/api/files").needError(t, http.StatusUnauthorized, "login required")
+	env.get("/api/file?"+apiQ(map[string]string{"path": "a.md"})).needError(t, http.StatusUnauthorized, "login required")
+	env.postJSON("/api/annotations/add?path=a.md", integAnn("x1", "comment", 2, 4, "正文", "别处看不到")).
+		needError(t, http.StatusUnauthorized, "login required")
+	if got := env.get("/api/files").header.Get("WWW-Authenticate"); !strings.HasPrefix(got, `Basic realm="just-edit"`) {
+		t.Fatalf("401 应带 Basic 挑战头，实际 %q", got)
+	}
+	shell := env.get("/").needStatus(t, http.StatusOK)
+	if !strings.Contains(shell.text(), `id="loginMask"`) {
+		t.Fatal("登录功能上线后，未登录也应能拿到带登录框的前端页面（否则前端没法问要不要登录）")
+	}
+	status := env.get("/api/auth-status").needStatus(t, http.StatusOK).needJSON(t)
+	needKeys(t, status, "required")
+	if status["required"] != true {
+		t.Fatalf("/api/auth-status 应说 required=true: %v", status)
+	}
+
+	// 登录之后：同一批接口恢复原有语义。
+	authed := func(method, target, body string) *apiResp {
+		var rd io.Reader
+		if body != "" {
+			rd = strings.NewReader(body)
+		}
+		r, err := http.NewRequest(method, env.srv.URL+target, rd)
+		if err != nil {
+			t.Fatalf("%s %s 构造请求失败: %v", method, target, err)
+		}
+		if body != "" {
+			r.Header.Set("Content-Type", "application/json")
+		}
+		r.Header.Set("Authorization", basicHeaderFor("编辑", "p@ss 词"))
+		res, err := env.client.Do(r)
+		if err != nil {
+			t.Fatalf("%s %s 失败: %v", method, target, err)
+		}
+		defer res.Body.Close()
+		data, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatalf("读 %s 响应失败: %v", target, err)
+		}
+		return &apiResp{method: method, target: target, status: res.StatusCode, header: res.Header, body: data}
+	}
+
+	listObj := authed(http.MethodGet, "/api/files", "").needStatus(t, http.StatusOK).needJSON(t)
+	if names := integFilePaths(t, listObj); len(names) != 2 {
+		t.Fatalf("登录后稿件列表不对: %v", names)
+	}
+	body := authed(http.MethodGet, "/api/file?"+apiQ(map[string]string{"path": "a.md"}), "").needStatus(t, http.StatusOK)
+	if !strings.Contains(body.text(), "正文一段") {
+		t.Fatalf("登录后读不到正文: %q", body.text())
+	}
+	added := authed(http.MethodPost, "/api/annotations/add?"+apiQ(map[string]string{"path": "a.md"}),
+		integAnn("x1", "comment", 2, 6, "正文一段", "登录后加的"))
+	added.needStatus(t, http.StatusOK)
+	savedAt := needRFC3339Nano(t, added.needJSON(t), "savedAt")
+	if disk := env.mustReadAnnotationsDisk("a.md"); !strings.Contains(disk, "登录后加的") {
+		t.Fatalf("登录后写的标注没落盘: %s", disk)
+	}
+
+	exported := authed(http.MethodGet, "/api/export/json?"+apiQ(map[string]string{"path": "a.md"}), "").
+		needStatus(t, http.StatusOK)
+	if got := exported.header.Get("Content-Disposition"); !strings.Contains(got, "a.annotations.json") {
+		t.Errorf("导出文件名不对: %q", got)
+	}
+	var doc annotationsFile
+	if err := json.Unmarshal(exported.body, &doc); err != nil || len(doc.Annotations) != 1 {
+		t.Fatalf("导出内容与落盘不一致: %v (%s)", err, exported.text())
+	}
+	if got := env.needSavedAtOnDisk(added.needJSON(t), "a.md"); got != savedAt {
+		t.Fatalf("写入返回的水位 %q 与磁盘上的 %q 不一致", savedAt, got)
+	}
+
+	// 口令差一个字符就整条链路都进不来（不是「部分接口放行」）。
+	wrong, err := http.NewRequest(http.MethodGet, env.srv.URL+"/api/files", nil)
+	if err != nil {
+		t.Fatalf("构造错凭据请求失败: %v", err)
+	}
+	wrong.Header.Set("Authorization", basicHeaderFor("编辑", "p@ss 词X"))
+	res, err := env.client.Do(wrong)
+	if err != nil {
+		t.Fatalf("错凭据请求失败: %v", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("口令差一个字符应当 401，实际 %d", res.StatusCode)
+	}
 }

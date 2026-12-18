@@ -10,12 +10,18 @@
     dirty: false,
     mode: 'preview', // preview | edit
     fileList: [], // 下拉里的稿件路径（后端已按路径排序），供「上一个 / 下一个」与相对链接校验用
-    sel: null // 预览区最近一次选中的 {start,end,text}：切类型 / 点按钮 / 触摸长按后选区被系统收掉，标注仍落在这一段上
+    sel: null, // 预览区最近一次选中的 {start,end,text}：切类型 / 点按钮 / 触摸长按后选区被系统收掉，标注仍落在这一段上
+    authRequired: false, // 服务器要不要登录（/api/auth-status 的 required）
+    authHeader: '' // 登录成功后存下的 "Basic xxx"；只在内存里，不进 localStorage，刷新页面就要重新登录
   };
 
   // Git 凭据状态：用户名 / host 等可公开信息。密码与令牌从不进浏览器存储，
   // 只在弹窗输入框里短暂存在，保存后交由服务器持有（服务器也只放内存）。
   var gitCred = { configured: false, username: '', host: '', source: '' };
+
+  // booted：界面真正开始初始化（绑定事件、加载稿件列表）的标志。
+  // 需要登录的服务器上，这一步要等登录成功之后才做。
+  var booted = false;
 
   // frp 隧道状态：服务器启动时若给了 -frpc-config 会拉起 frpc，这里只读展示它的状态。
   var frpSt = null; // { ok, frpc: {...}, admin?: {...} }
@@ -56,6 +62,11 @@
     els.btnReplace = $('btnReplace');
     els.btnReplaceAll = $('btnReplaceAll');
     els.btnCloseFind = $('btnCloseFind');
+    els.loginMask = $('loginMask');
+    els.loginForm = $('loginForm');
+    els.loginUser = $('loginUser');
+    els.loginPass = $('loginPass');
+    els.loginMsg = $('loginMsg');
   }
 
   function setStatus(msg) { els.status.textContent = msg; }
@@ -223,12 +234,83 @@
     });
   }
 
+  // 所有后台调用都走这里：登录后带上 Authorization 头，并把非 2xx 变成 Error。
   function api(url, opts) {
-    return fetch(url, opts).then(function (res) {
+    var o = opts || {};
+    if (state.authHeader) {
+      o.headers = Object.assign({ Authorization: state.authHeader }, o.headers || {});
+    }
+    return fetch(url, o).then(function (res) {
+      if (res.status === 401) {
+        // 服务器要登录（或者凭据因为服务器重启之类的原因失效了）：把界面退回登录态
+        requireLoginNow('登录已失效，请重新登录');
+        return res.json().catch(function () { return {}; }).then(function (b) {
+          throw new Error((b && b.error) || 'login required');
+        });
+      }
       if (!res.ok) return res.json().catch(function () { return {}; }).then(function (b) {
         throw new Error((b && b.error) || ('HTTP ' + res.status));
       });
       return res;
+    });
+  }
+
+  // ---------- 登录 ----------
+  // 服务器同时配了 JUST_EDIT_LOGIN_USER 与 JUST_EDIT_LOGIN_PASS 就必须登录。
+  // 流程：先问 /api/auth-status（这个接口不要凭据，只回答要不要登录）→ 要登录就把遮罩挂上，
+  // 后面的界面绑定与稿件加载一概不做；登录成功后把 "Basic …" 存在内存里，api() 每次调用都带上。
+  // 口令不进 localStorage / sessionStorage，所以刷新页面要重新登录 —— 故意的。
+  function basicHeader(user, pass) {
+    // btoa 只吃 Latin-1：用户名或口令里有中文就得先按 UTF-8 转一遍再编码
+    return 'Basic ' + btoa(unescape(encodeURIComponent(user + ':' + pass)));
+  }
+
+  function showLogin(text) {
+    if (els.loginMask) els.loginMask.hidden = false;
+    if (els.loginMsg) {
+      els.loginMsg.textContent = text || '';
+      els.loginMsg.className = 'login-msg';
+    }
+    if (els.loginUser) els.loginUser.focus();
+  }
+
+  function hideLogin() {
+    if (els.loginMask) els.loginMask.hidden = true;
+    if (els.loginPass) els.loginPass.value = ''; // 口令不留在输入框里
+  }
+
+  // requireLoginNow：任何接口回 401 时退回登录态（凭据清空 + 遮罩挂回）。
+  function requireLoginNow(text) {
+    state.authHeader = '';
+    state.authRequired = true;
+    showLogin(text);
+    setStatus(text);
+  }
+
+  function loginFeedback(text, ok) {
+    if (!els.loginMsg) return;
+    els.loginMsg.textContent = text;
+    els.loginMsg.className = ok ? 'login-msg ok' : 'login-msg';
+  }
+
+  function attemptLogin() {
+    var user = (els.loginUser && els.loginUser.value) || '';
+    var pass = (els.loginPass && els.loginPass.value) || '';
+    if (!user || !pass) { loginFeedback('用户名和口令都要填', false); return Promise.resolve(false); }
+    var header = basicHeader(user, pass);
+    // 拿 /api/files 当探针：它要凭据、很便宜，200 就说明这套用户名口令可用。
+    return fetch('/api/files', { headers: { Authorization: header } }).then(function (res) {
+      if (res.status === 401) { loginFeedback('用户名或口令不对', false); return false; }
+      if (!res.ok) { return res.text().then(function () { loginFeedback('登录失败：HTTP ' + res.status, false); return false; }); }
+      state.authHeader = header;
+      loginFeedback('已登录', true);
+      hideLogin();
+      setStatus('已登录');
+      if (!booted) { booted = true; startApp(); }
+      return true;
+    }).catch(function (e) {
+      loginFeedback('登录失败：' + e.message, false);
+      return false;
     });
   }
 
@@ -680,14 +762,42 @@
   }
 
   // ---------- 导出 ----------
-  function exportJSON() {
-    if (!state.path) { setStatus('请先加载稿件'); return; }
-    window.location.href = '/api/export/json?path=' + encodeURIComponent(state.path);
+  // 导出走 fetch + blob 下载，不再用 window.location.href 导航：
+  // 服务器要求登录时，导航带不上 Authorization 头（浏览器只会用弹原生框的方式要凭据），
+  // 走 fetch 就能复用 api() 里那份凭据，文件名也从 Content-Disposition 里取。
+  function filenameFromDisposition(v) {
+    if (!v) return '';
+    var m = v.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i);
+    if (!m) return '';
+    try { return decodeURIComponent(m[1]); } catch (e) { return m[1]; }
   }
-  function exportMD() {
-    if (!state.path) { setStatus('请先加载稿件'); return; }
-    window.location.href = '/api/export/md?path=' + encodeURIComponent(state.path);
+
+  function saveBlob(name, blob) {
+    var a = document.createElement('a');
+    var href = URL.createObjectURL(blob);
+    a.href = href;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(href); a.remove(); }, 1000);
   }
+
+  function exportAs(kind) {
+    if (!state.path) { setStatus('请先加载稿件'); return Promise.resolve(false); }
+    var url = '/api/export/' + kind + '?path=' + encodeURIComponent(state.path);
+    return api(url).then(function (res) {
+      var name = filenameFromDisposition(res.headers.get('Content-Disposition'));
+      if (!name) {
+        // 服务端没给文件名就自己拼一个，与后端那套命名保持一致（去掉稿件扩展名 + 用途后缀）
+        name = state.path.replace(/\.[^.]+$/, '') + (kind === 'json' ? '.annotations.json' : '.reviewed.md');
+      }
+      return res.blob().then(function (b) { saveBlob(name, b); return name; });
+    }).then(function (name) { setStatus('已导出 ' + name); return true; })
+      .catch(function (e) { setStatus('导出失败: ' + e.message); return false; });
+  }
+
+  function exportJSON() { return exportAs('json'); }
+  function exportMD() { return exportAs('md'); }
 
   // ---------- 上传 / Git / 弹窗 ----------
   function esc(s) {
@@ -1165,6 +1275,36 @@
     cacheEls();
     setupTheme();
     setupMenuAlpha();
+    if (els.loginForm) {
+      els.loginForm.addEventListener('submit', function (e) {
+        e.preventDefault(); // 表单不真的提交，登录走 fetch，凭据才进得来
+        attemptLogin();
+      });
+    }
+    // 先问服务器要不要登录（/api/auth-status 不要凭据）。要登录就只挂遮罩，
+    // 下面的绑定、稿件加载一概不做 —— 「没登录就打不开主界面」是这么保证的，
+    // 而且就算硬去调接口，那边也只有 401。
+    fetch('/api/auth-status')
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (d && d.required) {
+          state.authRequired = true;
+          showLogin('');
+          setStatus('请先登录');
+          return;
+        }
+        startApp();
+      })
+      .catch(function () {
+        // 问不到（老服务器没这个接口之类）就按不需要登录继续；
+        // 真需要的话后面任何一次 api() 都会因 401 把遮罩挂回来。
+        startApp();
+      });
+  }
+
+  // startApp 是「已经可以干活」之后的初始化：绑定事件、拉稿件列表。
+  function startApp() {
+    booted = true;
     bind();
     setMode('preview');
     els.findPanel.style.display = 'none';

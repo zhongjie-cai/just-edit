@@ -56,11 +56,12 @@ import (
 
 // ---------------- 契约 1：路由表完整性 + CORS + 预检 ----------------
 
-// apiPathsWant：main.go 里注册的 24 个 API 路径（不含 "/" 静态兜底）。
+// apiPathsWant：main.go 里注册的 25 个 API 路径（不含 "/" 静态兜底）。
 // 这份清单会和 main.go 源码双向核对（见 TestAPI_RouteTable_EveryRegisteredPath…），
 // 线上少注册 / 多注册 / 清单漏一条都会失败。
 var apiPathsWant = []string{
 	"/healthz",
+	"/api/auth-status",
 	"/api/files",
 	"/api/file",
 	"/api/annotations",
@@ -93,7 +94,7 @@ const apiBogusPath = "/api/definitely-not-registered"
 const apiFallbackPattern = "/api/"
 
 // 锁契约 1：
-// a) main.go 注册的路由集合 == 清单里的 24 个 API 路径 + "/"（静态兜底）+ "/api/"（API 兜底，双向核对）；
+// a) main.go 注册的路由集合 == 清单里的 25 个 API 路径 + "/"（静态兜底）+ "/api/"（API 兜底，双向核对）；
 // b) 每条 API 路径都被路由到"自己"（mux 自省 pattern 等于路径本身，而不是兜底 pattern），
 // 并且响应是 application/json —— 静态兜底只会给 text/plain 的 "404 page not found"；
 // c) 未注册的路径落到 "/api/" 兜底 → 404 + JSON {"error":"unknown api endpoint"}（不再是静态兜底的 text/plain）；
@@ -102,8 +103,8 @@ const apiFallbackPattern = "/api/"
 //
 // d) 每个响应都带 CORS 三件套（apiEnv.send 里对每个请求统一断言）。
 func TestAPI_RouteTable_EveryRegisteredPathIsRoutedAndCarriesCORS(t *testing.T) {
-	if len(apiPathsWant) != 24 {
-		t.Fatalf("清单里的 API 路径数 = %d, want 24", len(apiPathsWant))
+	if len(apiPathsWant) != 25 {
+		t.Fatalf("清单里的 API 路径数 = %d, want 25", len(apiPathsWant))
 	}
 	registered := routePatternsFromSource(t)
 	count := map[string]int{}
@@ -138,6 +139,7 @@ func TestAPI_RouteTable_EveryRegisteredPathIsRoutedAndCarriesCORS(t *testing.T) 
 		wantStatus int
 	}{
 		{"/healthz", http.StatusOK},
+		{"/api/auth-status", http.StatusOK}, // 免登录：只回答 required=true/false
 		{"/api/files", http.StatusOK},
 		{"/api/file", http.StatusBadRequest},                     // 缺 ?path=
 		{"/api/annotations", http.StatusBadRequest},              // 缺 ?path=
@@ -403,8 +405,9 @@ func TestAPI_MethodMatrix_MethodGuardWinsOverNonRepoGitCheck(t *testing.T) {
 	env.get("/api/git/status").needStatus(t, http.StatusOK)
 
 	// 收尾批次：/api/git/branches 与 /api/git/remotes 也补上了 GET-only 守卫，
-	// 至此 24 条接口全部有方法守卫 —— 非仓库态下误用方法一律 405，方法用对才轮到仓库判定。
-	for _, p := range []string{"/api/git/branches", "/api/git/remotes"} {
+	// 登录功能新增的 /api/auth-status 同样是 GET-only，
+	// 至此 25 条接口全部有方法守卫 —— 非仓库态下误用方法一律 405，方法用对才轮到仓库判定。
+	for _, p := range []string{"/api/git/branches", "/api/git/remotes", "/api/auth-status"} {
 		for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
 			resp := env.send(method, p, strings.NewReader(`{}`), "application/json")
 			resp.needError(t, http.StatusMethodNotAllowed, "GET only")

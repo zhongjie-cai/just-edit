@@ -34,8 +34,11 @@ import (
 func keepGlobalsRestored(t *testing.T) {
 	t.Helper()
 	oldRoot, oldGit, oldCred := rootDir, isGitRepo, gitCredStore
+	oldAuth := authEnabled
+	oldAuthUser, oldAuthPass := authUser, authPass
 	t.Cleanup(func() {
 		rootDir, isGitRepo, gitCredStore = oldRoot, oldGit, oldCred
+		authEnabled, authUser, authPass = oldAuth, oldAuthUser, oldAuthPass
 	})
 }
 
@@ -48,6 +51,8 @@ func clearStartupEnv(t *testing.T) {
 	t.Setenv(helperEnvUser, "")
 	t.Setenv(helperEnvPass, "")
 	t.Setenv(helperEnvHost, "")
+	t.Setenv(envLoginUser, "")
+	t.Setenv(envLoginPass, "")
 }
 
 // stubStartupBoilerplate 打桩 main() 开头那段「读参数」的固定动作。
@@ -295,6 +300,36 @@ func TestMain_happyPathDetectsGitRepoAndStopsOnSignal(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("没等到 os.Exit 被调用")
+	}
+}
+
+// 分支 2b：配了 JUST_EDIT_LOGIN_USER / JUST_EDIT_LOGIN_PASS → main 里启用登录这一步走到
+// （authEnabled 变 true，并多打一行「login required」日志；不配就是直通，见其它用例）。
+func TestMain_enablesLoginWhenBothEnvSet(t *testing.T) {
+	keepGlobalsRestored(t)
+	clearStartupEnv(t)
+	t.Setenv(envLoginUser, "编辑")
+	t.Setenv(envLoginPass, "p@ss 词")
+	rootDir = t.TempDir()
+	authEnabled = false
+
+	m := gomocker.NewMocker(t)
+	stubStartupBoilerplate(m, false)
+	m.Mock(isCredentialHelperCall).Expects(gomocker.Anything()).Returns(false).Once()
+	m.Stub(filepath.Abs).Returns(`C:\fake\root`, nil).Once()
+	m.Stub(os.MkdirAll).Returns(nil).Once()
+	m.Stub(exec.LookPath).Returns("", exec.ErrNotFound).Once() // 没有 git，isGitRepo 保持 false
+	m.Stub(startFrpc).Returns().Once()
+	m.Stub(signal.Notify).Returns().Once()
+	m.Mock((*http.Server).ListenAndServe).Expects(gomocker.Anything()).Returns(nil).Once()
+
+	main()
+
+	if !authEnabled {
+		t.Fatal("两个登录环境变量都非空时 main 应当启用登录")
+	}
+	if authUser != "编辑" || authPass != "p@ss 词" {
+		t.Fatalf("登录配置没读对: user=%q pass=%q", authUser, authPass)
 	}
 }
 
