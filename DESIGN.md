@@ -159,6 +159,35 @@ Android Chrome / Edge 的选择手柄都会触发；**iOS / iPadOS Safari 长按
   前端在稿件有未保存改动时会先弹确认。
 - 凭据未加载时不会注入助手，机器上原有的 GCM / ssh-agent 认证路径不受影响。
 
+## 容器里的「可疑所有权」（dubious ownership）
+
+git 2.35.2 起会比对**仓库属主的 uid** 与当前进程 uid，不一致就直接拒绝干活：
+`fatal: detected dubious ownership in repository at '/opt/data'`。NAS 把卷挂进容器时这几乎是必然 ——
+卷里目录的属主是设备自己的 uid（群晖 / 威联通常见 1023、1000），镜像里的运行用户是另一个；
+**这条看的不是权限**，所以「我在 NAS 上已经给了读写权限」并不能绕过它。
+
+做法（`git.go` 的 `safeDirArgs` / `dubiousOwnershipPath` / `runGitCmd`）：
+
+- 每条 git 命令都自带 `-c safe.directory=<rootDir 的绝对路径>`，作用范围就是操作者自己配的那个稿件根。
+  **不用 `safe.directory=*`**：那等于把这条保护整个关掉，而这台机器上跑的往往是一台公网可达的服务。
+  也不用 `git config --global --add safe.directory …`：那会改容器里的全局配置，换容器 / 换镜像就没了，
+  还会污染同一容器里的其它 git 操作。
+- `-root` 是某仓库的**子目录**时（README 里说这种情况也算 `gitRepo: true`），git 点的是上层那个工作树根，
+  只白名单 `rootDir` 不够。于是解析 git 自己给出的文案里的路径（`… in repository at '<路径>'`），
+  按**它点名的那一个**再补一条并重试一次 —— 一次为限，且路径来自 git 的输出而不是用户输入，
+  不会变成「让请求方指定任意路径加白名单」的口子。
+- 补救发生时打一行日志（只写路径，不写凭据），部署侧能看出「为什么第二次才成功」。
+- `runGit` 与 `runGitAuth` 都汇到 `runGitCmd`，所以启动探测（`rev-parse --is-inside-work-tree`）、
+  状态面板、fetch / pull / push、克隆与凭据助手用的都是同一套参数，不存在「某条路忘了加」。
+
+验证方式（不靠猜）：在一个 Linux 容器里把目录属主留成 root、权限 `777`，用 `setpriv --reuid=12345` 跑：
+裸 `git rev-parse --is-inside-work-tree` 复现上面那句 fatal；换成 `just-edit` 同一 uid 启动，
+日志即 `gitRepo: true`，`/api/git/status` 能给出 `branch` / `changes` / `recent`。
+同一 uid 下跑克隆（远端用不可达的 `.invalid`）也走完 `init` + `remote add` + `fetch`，失败后 `.git` 被撤销。
+部署侧更干净的替代办法是把容器跑成卷属主那个用户（`--user 1023:100`），见 README「容器部署」。
+
+## 克隆：为什么不是 `git clone .`
+
 ## 克隆：为什么不是 `git clone .`
 
 需求是「把远程仓库装进当前工作目录」，而这个目录就是 `-root`（稿件根）。直觉写法 `git clone <url> .` 在这里几乎必挂：

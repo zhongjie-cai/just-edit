@@ -264,10 +264,60 @@ func runGit(args ...string) (string, string, error) {
 	return runGitAuth(false, args...)
 }
 
-// runGitAuth 执行 git 命令；useAuth=true 时挂上一次性凭据助手，把内存里的登录信息喂给 git。
-// 所有 git 调用都设 GIT_TERMINAL_PROMPT=0，避免 git 卡在服务器终端的账号/密码提示上。
+// safeDirArgs 给每条 git 命令都前置 `-c safe.directory=<目录>`。
+//
+// git 2.35.2 起有「可疑所有权」保护：仓库属主的 uid 与当前进程不一致就直接拒绝干活 ——
+// `fatal: detected dubious ownership in repository at '/opt/data'`。
+// 容器里这几乎是必然：镜像里的运行用户与 NAS 卷里那个目录的属主往往不是同一个 uid，
+// 哪怕目录本身读写权限完全开放也一样（这条看的不是权限，是属主）。
+// 这里只把「自己配置的那个稿件根目录」写进白名单，**不用 safe.directory=\***，
+// 那等于把这条保护整个关掉。
+func safeDirArgs(extra string) []string {
+	args := []string{"-c", "safe.directory=" + rootDir}
+	if extra != "" && extra != rootDir {
+		args = append(args, "-c", "safe.directory="+extra)
+	}
+	return args
+}
+
+// dubiousOwnershipPath 从 git 的报错里取出它说的那个工作树路径，取不到返回空串。
+// -root 位于某个仓库的子目录时，git 报的是**上层**那个仓库根（不是 rootDir），
+// 白名单只加 rootDir 就不够，得按它给的路径补一条再试一次。
+//
+//	fatal: detected dubious ownership in repository at '/opt/data/books'
+func dubiousOwnershipPath(text string) string {
+	const marker = "detected dubious ownership in repository at '"
+	i := strings.Index(strings.ToLower(text), strings.ToLower(marker))
+	if i < 0 {
+		return ""
+	}
+	rest := text[i+len(marker):]
+	end := strings.Index(rest, "'")
+	if end <= 0 {
+		return ""
+	}
+	return rest[:end]
+}
+
 func runGitAuth(useAuth bool, args ...string) (string, string, error) {
-	full := args
+	out, eerr, err := runGitCmd(useAuth, "", args...)
+	if err == nil {
+		return out, eerr, err
+	}
+	// 只在「可疑所有权」这一类上补救：按 git 自己给出的路径补一条白名单，重试一次。
+	if extra := dubiousOwnershipPath(eerr); extra != "" && extra != rootDir {
+		log.Printf("git 报「可疑所有权」（%s）：补一条 safe.directory 后重试一次；"+
+			"这是容器里卷属主 uid 与镜像运行用户不一致的典型现象", extra)
+		return runGitCmd(useAuth, extra, args...)
+	}
+	return out, eerr, err
+}
+
+// runGitCmd 真正拼参数并执行：safe.directory 白名单在最前，带凭据时再插一次性助手。
+// useAuth=true 时挂上一次性凭据助手，把内存里的登录信息喂给 git。
+// 所有 git 调用都设 GIT_TERMINAL_PROMPT=0，避免 git 卡在服务器终端的账号/密码提示上。
+func runGitCmd(useAuth bool, extraSafeDir string, args ...string) (string, string, error) {
+	full := append(safeDirArgs(extraSafeDir), args...)
 	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	if useAuth {
 		credMu.Lock()
@@ -278,7 +328,8 @@ func runGitAuth(useAuth bool, args ...string) (string, string, error) {
 				// 两条 -c：先用空值 credential.helper= 清空机器上已配好的助手（如 Git Credential
 				// Manager），否则它会抢先应答，用户在网页里填的凭据就被绕过；再把助手设成本
 				// 可执行文件的路径（正斜杠形式：含 / 的值 git 直接当路径执行，不查 git-credential-*）。
-				full = append([]string{"-c", "credential.helper=", "-c", "credential.helper=" + helper}, args...)
+				cred := []string{"-c", "credential.helper=", "-c", "credential.helper=" + helper}
+				full = append(append(safeDirArgs(extraSafeDir), cred...), args...)
 				env = append(env,
 					helperEnvUser+"="+c.Username,
 					helperEnvPass+"="+c.Password,

@@ -81,12 +81,12 @@ go build -o just-edit .
 配置有三个来源，**优先级：命令行参数 > 环境变量 > 默认值**（`-h` 会把当前生效的默认值直接打印出来，
 唯一的例外是 `-password`：它的默认值刻意留空，免得 `just-edit -h` 把环境变量里的口令打印出来）：
 
-| 参数           | 对应环境变量            | 默认值  | 说明                                      |
-| -------------- | ----------------------- | ------- | ----------------------------------------- |
-| `-root`        | `JUST_EDIT_ROOT`        | `.`     | 稿件根目录：所有读写都被限制在该目录内    |
-| `-addr`        | `JUST_EDIT_ADDR`        | `:8080` | 监听地址，如 `:8080` 或 `0.0.0.0:8080`    |
-| `-frpc-config` | `JUST_EDIT_FRPC_CONFIG` | 空      | frpc 配置文件路径；留空 = 不启用 frp 隧道 |
-| `-login`       | `JUST_EDIT_LOGIN_USER`  | 空      | 登录用户名                                |
+| 参数           | 对应环境变量            | 默认值  | 说明                                               |
+| -------------- | ----------------------- | ------- | -------------------------------------------------- |
+| `-root`        | `JUST_EDIT_ROOT`        | `.`     | 稿件根目录：所有读写都被限制在该目录内             |
+| `-addr`        | `JUST_EDIT_ADDR`        | `:8080` | 监听地址，如 `:8080` 或 `0.0.0.0:8080`             |
+| `-frpc-config` | `JUST_EDIT_FRPC_CONFIG` | 空      | frpc 配置文件路径；留空 = 不启用 frp 隧道          |
+| `-login`       | `JUST_EDIT_LOGIN_USER`  | 空      | 登录用户名                                         |
 | `-password`    | `JUST_EDIT_LOGIN_PASS`  | 空      | 登录口令；与用户名**都非空**才启用登录，见「登录」 |
 
 ```bash
@@ -127,33 +127,57 @@ login required (HTTP Basic, user=编辑, 用户名来自 flag, 口令来自 env 
 所以版本号只需要在 `main.go` 一处维护。本机编译同理：`go build -ldflags "-X main.version=1.2.3" .`。
 
 ```bash
-docker build --build-arg VERSION=1.0.0 -t just-edit:1.0.0 .
+docker build --build-arg VERSION=1.2.1 -t just-edit:1.2.1 .
 # 想让版本号跟着 tag 走：docker build --build-arg VERSION="$(git describe --tags --always)" -t just-edit .
 
 # 常规跑法：稿件目录挂到 /opt/data，启动参数直接追加在镜像名后面
 docker run -d --name just-edit -p 8080:8080 \
-  -v /srv/books:/opt/data just-edit:1.0.0 -root /opt/data -addr 0.0.0.0:8080
+  -v /srv/books:/opt/data just-edit:1.2.1 -root /opt/data -addr 0.0.0.0:8080
 
 # 等价的另一种写法：用环境变量配置（命令行参数优先级更高）
 docker run -d --name just-edit -p 9090:9090 \
   -e JUST_EDIT_ROOT=/opt/data -e JUST_EDIT_ADDR=0.0.0.0:9090 \
-  -v /srv/books:/opt/data just-edit:1.0.0
+  -v /srv/books:/opt/data just-edit:1.2.1
 
 # 想让私有远端免手工登录，可在启动时预置凭据（只进进程内存，不落盘）
 docker run -d --name just-edit -p 8080:8080 \
   -e JUST_EDIT_GIT_USER=octocat -e JUST_EDIT_GIT_PASS=ghp_xxxxx -e JUST_EDIT_GIT_HOST=github.com \
-  -v /srv/books:/opt/data just-edit:1.0.0
+  -v /srv/books:/opt/data just-edit:1.2.1
 
 # 顺带把 frp 隧道也带进容器：frpc 配置只读挂进来（镜像里已带 frpc）
 docker run -d --name just-edit -p 8080:8080 \
   -v /srv/books:/opt/data -v /srv/frp/frpc.toml:/opt/frpc.toml:ro \
-  just-edit:1.0.0 -root /opt/data -addr 0.0.0.0:8080 -frpc-config /opt/frpc.toml
+  just-edit:1.2.1 -root /opt/data -addr 0.0.0.0:8080 -frpc-config /opt/frpc.toml
 
 # 离线分发：导出镜像归档，换机器用 docker load 读入
-docker save -o just-edit.v1.0.0.tar just-edit:1.0.0
+docker save -o just-edit.v1.2.1.tar just-edit:1.2.1
 ```
 
 务必用卷挂载 `-v` 到 `/opt/data`，否则稿件与标注会随容器销毁而丢失。
+
+### 容器 / NAS 上要用 git：属主不一致会被 git 拒绝（已自动处理）
+
+NAS 的卷挂进容器后，卷里目录的属主 uid（群晖 / 威联通常见是 1023、1000）几乎总与镜像里运行用户的 uid 不一致。
+git 2.35.2 起有「可疑所有权」保护，遇到这种不一致就直接拒绝干活，哪怕目录读写权限完全开放：
+
+```
+fatal: detected dubious ownership in repository at '/opt/data'
+To add an exception for this directory, call:
+
+	git config --global --add safe.directory /opt/data
+```
+
+从 **v1.2.1** 起本程序自己处理这件事：每条 git 命令都自带 `-c safe.directory=<-root 的绝对路径>`；
+如果 `-root` 在某仓库的子目录里、git 点的是上层那个工作树根，就按**它自己报出的那个路径**再补一条并重试一次（日志里会写明）。
+刻意**不用** `safe.directory=*` —— 那等于把这条保护整个关掉。
+
+如果你更想从部署侧解决，把容器跑成与卷属主同一个用户最干净（不必改 git 配置，也不用依赖上面的处理）：
+
+```bash
+# 先看卷属主：ls -ln /srv/books 取那个 uid:gid
+docker run -d --name just-edit -p 8080:8080 --user 1023:100 \
+  -v /srv/books:/opt/data just-edit:1.2.1 -root /opt/data
+```
 
 ## 登录
 

@@ -31,7 +31,7 @@ Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本�
 .\build.ps1 -Target jstest                        # 只跑前端 JS 自测（纯 Node，不开浏览器）
 .\build.ps1 -Target e2e                           # 只跑浏览器端到端（本机要有 Chrome/Edge）
 .\build.ps1 -Target check,linux                   # 只做检查与编译
-.\build.ps1 -Target docker,save -Version 1.2.0 -Image registry.example.com/just-edit
+.\build.ps1 -Target docker,save -Version 1.2.1 -Image registry.example.com/just-edit
 .\build.ps1 -Target docker,save -DryRun           # 干跑：只打印将要执行的命令
 ```
 
@@ -41,7 +41,7 @@ Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本�
 ./build.sh jstest                                 # 只跑前端 JS 自测（纯 Node，不开浏览器）
 ./build.sh e2e                                    # 只跑浏览器端到端（本机要有 Chrome/Chromium）
 ./build.sh check linux                            # 只做检查与交叉编译
-./build.sh docker save -V 1.2.0 -i registry.example.com/just-edit
+./build.sh docker save -V 1.2.1 -i registry.example.com/just-edit
 ./build.sh -n docker save                         # 干跑
 ```
 
@@ -54,7 +54,7 @@ Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本�
 
 测试分五层：Go 单元层（每个 `.go` 一份同名 `_test.go`）、API 契约层（`api_test.go` / `api_helpers_test.go`）、
 跨模块集成层（`integration_test.go`）、前端 JS 自测层（`jsunit/`）、浏览器端到端层（`e2e/`）。
-Go 三层合计 **408 个 Test**：Windows 与 Linux 两侧整包语句覆盖率都是
+Go 三层合计 **412 个 Test**：Windows 与 Linux 两侧整包语句覆盖率都是
 **100.0%**（两侧的差异分支靠参数化处理，见本节末尾「平台分界」）。
 JS 自测层 **23 个 test**（纯字符串进、纯字符串出的规则），e2e 层 **18 条用例**（真浏览器点真界面）。
 跑法（脚本已固化关键参数）：
@@ -129,6 +129,10 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
 - **登录这条契约单独锁**（`auth_test.go`）：单元层覆盖配置读取（两个环境变量都非空才启用、只配一个会警告并关闭、
   用户名 trim 而口令不 trim、UTF-8 凭据）、`Authorization` 各种畸形写法、定长时间比较、豁免路径与 401 形状；
   契约层用同一份 `apiPathsWant` 清单逐条断言「不带凭据 → 401 + `WWW-Authenticate`」「带对凭据 → 不再是 401」，
+- **git 的命令行形状本身是契约**：`runGitCmd` 给每条 git 命令前置 `-c safe.directory=<rootDir>`
+  （容器 / NAS 卷属主与镜像运行用户的 uid 不一致时，git 2.35.2+ 会拒绝干活），测试直接断被执行程序的 `Args`；
+  「可疑所有权」文案里 git 点名的**别的**路径会补一条白名单并重试一次 —— 重试用例打桩 `runGitCmd`，
+  断第二次多带了哪条；普通失败、以及「点名的就是 rootDir 自己」两种情况都断**不重试**（否则原地打转）。
   所以以后新增接口忘了纳入保护会被直接抓红。
 - **前端 JS 自测层**（`jsunit/*.test.cjs`，跑法 `node --test jsunit/*.test.cjs`；夹具怎么造、window 空上下文怎么搭见 `jsunit/README.md`）：用 `node:vm` 把 `static/js`
   里的浏览器脚本装进一个只含 `window` 的空上下文，取出 `MD` / `Ann` 直接断言纯逻辑——Markdown 的块级与行内规则、

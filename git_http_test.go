@@ -114,7 +114,8 @@ func TestRunGitAuth_NoAuth_BuildsCmdAndPropagatesRunError(t *testing.T) {
 	if captured == nil {
 		t.Fatal("未捕获到被执行 (*exec.Cmd)")
 	}
-	if want := []string{"git", "status", "--porcelain"}; !reflect.DeepEqual(captured.Args, want) {
+	// 每条 git 命令都自带 safe.directory（容器里 NAS 卷属主与镜像用户不同 uid 时，git 会拒绝干活）。
+	if want := []string{"git", "-c", "safe.directory=" + rootDir, "status", "--porcelain"}; !reflect.DeepEqual(captured.Args, want) {
 		t.Fatalf("参数 = %v, want %v", captured.Args, want)
 	}
 	if captured.Path != "C:/fake/git.exe" {
@@ -151,8 +152,8 @@ func TestRunGitAuth_UseAuthNoCred_NoHelperInjection(t *testing.T) {
 	if err != nil || out != "" || eerr != "" {
 		t.Fatalf("Run 桩返回 nil 时应零输出零错误: out=%q eerr=%q err=%v", out, eerr, err)
 	}
-	if want := []string{"git", "pull", "origin"}; !reflect.DeepEqual(captured.Args, want) {
-		t.Fatalf("无凭据时参数不该被改写: %v", captured.Args)
+	if want := []string{"git", "-c", "safe.directory=" + rootDir, "pull", "origin"}; !reflect.DeepEqual(captured.Args, want) {
+		t.Fatalf("无凭据时只该带 safe.directory，不该有别的 -c: %v", captured.Args)
 	}
 }
 
@@ -173,8 +174,8 @@ func TestRunGitAuth_UseAuthHelperPathError_KeepsPlainArgs(t *testing.T) {
 	if _, _, err := runGitAuth(true, "fetch"); err != nil {
 		t.Fatalf("不该报错: %v", err)
 	}
-	if want := []string{"git", "fetch"}; !reflect.DeepEqual(captured.Args, want) {
-		t.Fatalf("selfHelperPath 失败时参数不该带 -c: %v", captured.Args)
+	if want := []string{"git", "-c", "safe.directory=" + rootDir, "fetch"}; !reflect.DeepEqual(captured.Args, want) {
+		t.Fatalf("selfHelperPath 失败时不该带 credential.helper，但 safe.directory 仍要在: %v", captured.Args)
 	}
 	for _, kv := range captured.Env {
 		if strings.HasPrefix(kv, helperEnvPass+"=") {
@@ -203,6 +204,7 @@ func TestRunGitAuth_UseAuthInjectsHelperArgsAndEnv(t *testing.T) {
 	}
 	want := []string{
 		"git",
+		"-c", "safe.directory=" + rootDir,
 		"-c", "credential.helper=",
 		"-c", "credential.helper=C:/app/just-edit.exe",
 		"fetch", "origin",
@@ -1614,5 +1616,107 @@ func TestHandleGitLsRemote_CapsAt200Branches(t *testing.T) {
 	}
 	if list[0] != "b000" || list[199] != "b199" {
 		t.Fatalf("首尾不对: %v / %v", list[0], list[199])
+	}
+}
+
+// ---------------- safe.directory：容器里「可疑所有权」的补救 ----------------
+
+func TestSafeDirArgs(t *testing.T) {
+	withRootDir(t, "/opt/data")
+	if got := safeDirArgs(""); !reflect.DeepEqual(got, []string{"-c", "safe.directory=/opt/data"}) {
+		t.Errorf("默认只该带稿件根自己: %v", got)
+	}
+	if got := safeDirArgs("/opt/data"); !reflect.DeepEqual(got, []string{"-c", "safe.directory=/opt/data"}) {
+		t.Errorf("extra 与 rootDir 相同时不该重复一条: %v", got)
+	}
+	if got := safeDirArgs("/opt/data/books"); !reflect.DeepEqual(got, []string{
+		"-c", "safe.directory=/opt/data", "-c", "safe.directory=/opt/data/books",
+	}) {
+		t.Errorf("extra 应当追加一条: %v", got)
+	}
+}
+
+func TestDubiousOwnershipPath(t *testing.T) {
+	cases := []struct {
+		name, in, want string
+	}{
+		{"NAS 上的实际文案", "fatal: detected dubious ownership in repository at '/opt/data'\n" +
+			"To add an exception for this directory, call:\n\n\tgit config --global --add safe.directory /opt/data", "/opt/data"},
+		{"大小写混着写", "fatal: Detected Dubious Ownership in repository at '/srv/books'", "/srv/books"},
+		{"别的错误不算", "fatal: not a git repository (or any of the parent directories): .git", ""},
+		{"缺右引号", "fatal: detected dubious ownership in repository at '/opt/data", ""},
+		{"引号里是空的", "fatal: detected dubious ownership in repository at ''", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := dubiousOwnershipPath(c.in); got != c.want {
+				t.Errorf("got %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// 测：git 抱怨「可疑所有权」时，按它自己给出的路径补一条白名单再试一次。
+// 场景就是 -root 位于某个仓库的子目录：git 报的是上层那个工作树根，只白名单 rootDir 不够。
+// 这里打桩 runGitCmd（真正拼参数与执行那一层），断的是「重试时多带了哪条白名单」。
+func TestRunGitAuth_RetriesOnceWithThePathGitNamed(t *testing.T) {
+	root := t.TempDir()
+	withRootDir(t, root)
+	const gitNamed = "/opt/data/books"
+
+	m := gomocker.NewMocker(t)
+	m.Mock(runGitCmd).
+		Expects(false, "", "rev-parse", "--is-inside-work-tree").
+		Returns("", "fatal: detected dubious ownership in repository at '"+gitNamed+"'", errors.New("exit status 128")).
+		Once()
+	m.Mock(runGitCmd).
+		Expects(false, gitNamed, "rev-parse", "--is-inside-work-tree").
+		Returns("true\n", "", nil).
+		Once()
+
+	out, eerr, err := runGit("rev-parse", "--is-inside-work-tree")
+	if err != nil {
+		t.Fatalf("重试（多一条白名单）之后应当成功: err=%v eerr=%q", err, eerr)
+	}
+	if out != "true\n" || eerr != "" {
+		t.Errorf("应返回重试那次的结果: out=%q eerr=%q", out, eerr)
+	}
+}
+
+// 测：别的失败不重试；「可疑所有权」但 git 点的就是 rootDir 自己时也不重试
+// （第一次已经带过这条白名单，再试一遍只会原地打转）。
+func TestRunGitAuth_OtherFailuresAreNotRetried(t *testing.T) {
+	cases := []struct {
+		name string
+		text func(root string) string
+	}{
+		{"普通失败", func(string) string { return "fatal: not a git repository (or any of the parent directories): .git" }},
+		{"可疑所有权但说的就是自己", func(root string) string {
+			return "fatal: detected dubious ownership in repository at '" + root + "'"
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			root := t.TempDir()
+			withRootDir(t, root)
+			calls := 0
+			m := gomocker.NewMocker(t)
+			m.Mock(runGitCmd).
+				Expects(false, "", "status", "--porcelain").
+				Returns("", c.text(root), errors.New("exit status 128")).
+				SideEffects(gomocker.GeneralSideEffect(0, func() { calls++ })).
+				Once()
+
+			_, eerr, err := runGit("status", "--porcelain")
+			if err == nil {
+				t.Fatal("失败应原样返回")
+			}
+			if calls != 1 {
+				t.Fatalf("不该重试，实际调用 %d 次", calls)
+			}
+			if !strings.Contains(eerr, "fatal:") {
+				t.Errorf("stderr 应原样带回: %q", eerr)
+			}
+		})
 	}
 }
