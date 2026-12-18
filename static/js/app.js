@@ -242,11 +242,13 @@
     }
     return fetch(url, o).then(function (res) {
       if (res.status === 401) {
-        // 服务器要登录（或者凭据因为服务器重启之类的原因失效了）：把界面退回登录态
+        // 服务器要登录（或者凭据因为服务器重启之类的原因失效了）：把界面退回登录态。
+        // 这里刻意不去读服务端那句 "login required"：调用方的 catch 会把它拼成
+        // 「加载失败: login required」这种技术文案顶掉状态栏，用户看了也不知道该干什么。
         requireLoginNow('登录已失效，请重新登录');
-        return res.json().catch(function () { return {}; }).then(function (b) {
-          throw new Error((b && b.error) || 'login required');
-        });
+        var e = new Error('登录已失效，请重新登录');
+        e.authRequired = true; // 想让状态栏别再被覆盖的调用方可以认这个标记
+        throw e;
       }
       if (!res.ok) return res.json().catch(function () { return {}; }).then(function (b) {
         throw new Error((b && b.error) || ('HTTP ' + res.status));

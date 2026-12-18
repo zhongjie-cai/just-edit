@@ -101,32 +101,38 @@ const readme = fs.readFileSync(readmePath, 'utf8');
 const problems = [];
 const ok = [];
 
-function check(label, measured) {
+// tol：允许的偏差（百分点）。Go 的 profile 是确定性的，卡到 0.05 等于「逐位一致」；
+// JS 的数字来自浏览器 V8，CI 上 Chrome/Chromium 版本与操作系统都跟本机不同，采集到的行集会抖零点几个点，
+// 卡太死就是让 CI 因为浏览器版本变红。JS 用 ±1.0：够抓到「徽章写错」和「覆盖率真跌了」，又不会被坑。
+function check(label, measured, tol) {
   const shown = badgeValue(label);
   const want = Number(measured.toFixed(1));
+  const limit = tol === undefined ? 0.05 : tol;
   if (!shown) {
     problems.push('README 里没找到 ' + label + ' coverage 徽章。应当有一行：\n  ' + badge(label, measured));
     return;
   }
-  if (Math.abs(shown.pct - want) > 0.05) {
+  if (Math.abs(shown.pct - want) > limit) {
     problems.push(
       label + ' 徽章写的是 ' + shown.pct.toFixed(1) + '%，实测 ' + want.toFixed(1) + '%。换成：\n  ' +
       badge(label, measured)
     );
     return;
   }
-  if (shown.color !== colorFor(want)) {
+  // 颜色只在「跟实测档位不符、而且也不是徽章自己那个数该有的颜色」时才报，
+  // 免得 JS 那点跨档位的抖动变成假警报（比如实测 84.9 / 徽章 85.1）。
+  if (shown.color !== colorFor(want) && shown.color !== colorFor(shown.pct)) {
     problems.push(
       label + ' 徽章颜色 ' + shown.color + ' 与实测 ' + want.toFixed(1) + '% 不配。用：\n  ' +
       badge(label, measured)
     );
     return;
   }
-  ok.push(label + ' 徽章 ' + want.toFixed(1) + '% 与实测一致');
+  ok.push(label + ' 徽章 ' + want.toFixed(1) + '% 与实测一致（容差 ' + limit + '）');
 }
 
 if (goProfile) check('Go', goTotal(goProfile));
-if (jsReport) check('JS', jsCombined(jsReport));
+if (jsReport) check('JS', jsCombined(jsReport), 1.0);
 
 if (ok.length) console.log(ok.join('\n'));
 if (problems.length) {

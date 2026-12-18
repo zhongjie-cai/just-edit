@@ -2,8 +2,9 @@
 // run.cjs —— just-edit 前端端到端测试唯一入口：node e2e/run.cjs
 //
 // 零第三方依赖：只用 Node 内置模块 + Node >= 21 的内置 WebSocket，直接说 Chrome DevTools Protocol。
-// 流程：go build 出被测二进制 → 起 just-edit（临时稿件目录 + 空闲端口）→ 起 headless Chrome/Edge
-// → 连 page target 的 CDP → 跑 15 个用例（每条独立 PASS/FAIL）→ 收尾杀进程、删临时目录。
+// 流程：go build 出被测二进制 → 起 just-edit（临时稿件目录 + 空闲端口 + 开启登录的两个环境变量）
+// → 起 headless Chrome/Edge → 连 page target 的 CDP → 在「就绪」阶段走真实登录表单解锁界面
+// → 跑 17 个用例（每条独立 PASS/FAIL；其中一条会在中途把服务按原端口换口令重启）→ 收尾杀进程、删临时目录。
 //
 // 任何一条 FAIL 就退出码非 0。等待一律「轮询条件 + 超时」，超时给明确失败信息。
 
@@ -38,6 +39,23 @@ const BROWSER_NAMES = process.platform === 'win32'
   ? ['chrome.exe', 'msedge.exe']
   : ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'chrome', 'microsoft-edge'];
 
+// ---------------- 登录（被测服务整程都开着登录） ----------------
+// JUST_EDIT_LOGIN_USER 与 JUST_EDIT_LOGIN_PASS 两个都非空，Go 侧 withAuth 才启用（见 auth.go）。
+// 整套用例都在「启用登录」的模式下跑，不测「不配登录」的分支（那是 Go 侧 auth_test.go 的事）。
+// 凭据故意用中文 + 带空格：钉住「按 UTF-8 比较，不是 ASCII 也能登录」这条。
+// 用户名两端多打的空格由前端 trim（app.js attemptLogin），服务端读环境变量时也 TrimSpace ——
+// 用例 15 就是拿 ' 编辑 ' 登录的，专门覆盖这条口径一致。
+// 挑战头只对「导航请求」发（auth.go wantsLoginChallenge），所以页内 fetch 的 401 能正常回到 JS。
+const LOGIN_USER = '编辑';
+const LOGIN_PASS = 'p@ss 词';
+const LOGIN_WRONG_PASS = 'p@ss 词不对';
+const LOGIN_PASS2 = 'p@ss 词第二轮'; // 用例 16「凭据轮换」重启服务时换上的第二个口令
+
+// 夹具名单（服务端按路径字节序返回，JS 的 sort 对 BMP 字符同序，见 fixtures.sortedPaths 注释）。
+// 凡是断 #fileSelect 的地方都用这两个，加夹具不用到处改断言：DOC_OPTIONS = 占位 + 稿件数。
+const DOC_PATHS = fixtures.sortedPaths();
+const DOC_OPTIONS = DOC_PATHS.length + 1;
+
 // ---------------- 运行期状态 ----------------
 let page = null; // page target 的 CDP 客户端
 let browser = null; // browser 端点的 CDP 客户端
@@ -53,14 +71,24 @@ let exePath = '';
 let browserBin = '';
 let coverageOn = false; // Profiler.startPreciseCoverage 是否开成功
 const covStore = {};    // 文件名 -> { src, hits:每字符命中次数 }，逐条用例累积
+const downloadEvents = []; // Browser.downloadWillBegin / downloadProgress 事件（导出用例用）
+// activePass：当前生效的口令。用例 16 会在跑测中途把服务按同一端口重启并换口令，
+// 于是 Node 侧自检、页内 fetch 包装器的 b64、后续用例的 fetch 全都跟着它走（见 restartServerWithPassword）。
+let activePass = LOGIN_PASS;
+// 页内请求的实际请求头与响应状态（Network 域，只读不拦）：断「包装器到底注入没注入凭据」用。
+const netReq = []; // { id, url, method, auth, status }
+let netOn = false;
+let serverStopping = false; // 用例 16 主动重启服务时，别把「进程退出」记成提前退出
 
 // JS_COV_FLOORS：浏览器层的行覆盖率下限（口径与 jsunit/coverage.cjs 一致：只统计有内容的行）。
-// 本机实测：app.js 66.76%、annotations.js 93.58%、markdown.js 97.08%；下限取实测往下留 4~7 个点，
-// 目的不是数字好看，而是「有人把用例删了 / 用例被跳过 / 界面改版后点不到了」时会变红。
-// app.js 剩下的三百多行是 git 各弹窗、上传、frp 状态面板、上一个/下一个稿件这些没被点到的路径。
+// 本机实测（登录整链 + 凭据轮换 + 导出下载名两条退路，17 条）：app.js 70.01%、annotations.js 93.58%、markdown.js 97.08%。
+// 下限按「实测往下留 4~7 个点」取：app.js 60 → 64（登录遮罩 / 登录表单 / 带空格用户名 / auth-status 问询 /
+// Blob 导出 / requireLoginNow 这些以前点不到的路径把实测抬了近 4 个点，下限跟着抬才仍然有「用例被删就变红」的效力）；
+// annotations.js / markdown.js 维持 90 / 95（这两份的浏览器层没变化，抬太高会让 Linux CI / Edge 的抖动变红）。
+// app.js 剩下的三百七十行是 git 各弹窗、上传、frp 状态面板、上一个/下一个稿件这些没被点到的路径。
 // 想抬数字就往 run.cjs 里加用例；确认是有意少点了哪块，就同步改这里并写清原因。
 const JS_COV_FLOORS = {
-  'app.js': 60,
+  'app.js': 64,
   'annotations.js': 90,
   'markdown.js': 95
 };
@@ -93,10 +121,255 @@ function clip(s, n) {
 }
 
 // ---------------- 页内执行 ----------------
-function js(body, timeoutMs) { return page.evaluateFn(body, timeoutMs); }
+// js() 的超时信息带上页内代码开头：整条用例里几十次求值，光看「Runtime.evaluate 超时」根本不知道是哪一段。
+function js(body, timeoutMs) {
+  return page.evaluateFn(body, timeoutMs).catch(function (e) {
+    throw new Error(e.message + ' —— 页内代码：' + clip(String(body).replace(/\s+/g, ' '), 150));
+  });
+}
 function jsWait(body, timeoutMs, label) { return page.waitForFn(body, timeoutMs, label); }
+function appUrl() { return 'http://127.0.0.1:' + appPort + '/'; }
 
-// 页内 fetch 读标注（同源，走真实接口）
+// ---------------- 登录：页内 fetch 包装器 + 走真实表单登录 ----------------
+// 服务全程开着登录，页内测试直接 fetch('/api/…') 也必须带 Basic 凭据，否则一律 401。
+// 做法：把原始 fetch 存起来包一层 —— 同源 + /api/ 开头 + 不是 /api/auth-status +
+// 调用方自己没给 Authorization 时才补上；app.js 的 api() 登录后本来就会带，包装器不会覆盖它。
+// 开关：window.__jeAuthOff === true 时完全不注入（登录用例要靠它拿「不登录就是 401」的证据）。
+// base64 在页内现算（btoa 只吃 Latin-1，先按 UTF-8 转一遍，与 app.js 同一个写法），
+// 不在 Node 侧拼好再塞字符串，少一处转义坑。Page.reload 会清掉页内状态，每次导航 / 刷新后都要重装。
+// 每次调用都顺手把 __jeAuthB64 按 activePass 重算一遍：用例 16 会在跑测中途换口令，
+// 包装器里那份凭据必须跟着换（闭包只在发请求时读 window.__jeAuthB64，所以刷新全局就够）。
+async function installFetchAuthWrapper() {
+  const body = [
+    'window.__jeAuthCreds = ' + JSON.stringify(LOGIN_USER + ':' + activePass) + ';',
+    'window.__jeAuthB64 = btoa(unescape(encodeURIComponent(window.__jeAuthCreds)));',
+    'if (window.__jeFetchWrapped) return "refreshed";',
+    'window.__jeFetchRaw = window.fetch.bind(window);',
+    'window.fetch = function (input, init) {',
+    '  var raw = window.__jeFetchRaw;',
+    '  if (window.__jeAuthOff) return raw(input, init);',
+    '  var u = (typeof input === "string" || input instanceof URL) ? String(input) : null;',
+    '  if (u === null) return raw(input, init);', // Request 之类一律放行，不碰语义
+    '  var abs; try { abs = new URL(u, location.href); } catch (e) { return raw(input, init); }',
+    '  if (abs.origin !== location.origin) return raw(input, init);',
+    '  if (abs.pathname.indexOf("/api/") !== 0 || abs.pathname === "/api/auth-status") return raw(input, init);',
+    '  var o = init ? Object.assign({}, init) : {};',
+    '  var h = new Headers(o.headers || {});',
+    '  if (h.has("Authorization")) return raw(input, o);',
+    '  h.set("Authorization", "Basic " + window.__jeAuthB64);',
+    '  o.headers = h;',
+    '  return raw(input, o);',
+    '};',
+    'window.__jeFetchWrapped = true;',
+    'return "installed";'
+  ].join(' ');
+  const v = await js(body);
+  assert(v === 'installed' || v === 'refreshed', '页内 fetch 包装器没装上：' + fmt(v));
+  return v;
+}
+
+// 登录界面 + 数据加载状态一次性掏出来（失败信息才有用）
+function pageLoginState() {
+  const body = [
+    'const mask = document.querySelector("#loginMask");',
+    'const sel = document.querySelector("#fileSelect");',
+    'return {',
+    '  maskExists: !!mask,',
+    '  maskHidden: mask ? !!mask.hidden : true,',
+    '  hasForm: !!document.querySelector("#loginForm"),',
+    '  hasOkBtn: !!document.querySelector(".login-ok"),',
+    '  msg: (document.querySelector("#loginMsg") || {}).textContent || "",',
+    '  user: (document.querySelector("#loginUser") || {}).value || "",',
+    '  passLen: ((document.querySelector("#loginPass") || {}).value || "").length,',
+    '  fileOptions: sel ? sel.options.length : -1,',
+    '  fileValues: sel ? Array.prototype.map.call(sel.options, function (o) { return o.value; }).join("|") : "",',
+    '  status: document.querySelector("#status").textContent.trim(),',
+    '  docTitle: document.querySelector("#docTitle").textContent.trim(),',
+    '  wrapped: !!window.__jeFetchWrapped,',
+    '  authOff: window.__jeAuthOff === true',
+    '};'
+  ].join(' ');
+  return js(body);
+}
+
+// 等登录遮罩出现（壳子渲染完 + /api/auth-status 回 required=true 之后才会出现）
+async function waitLoginMask(timeoutMs, label) {
+  await jsWait(
+    'const m = document.querySelector("#loginMask");' +
+    'return !!m && !m.hidden && !!document.querySelector("#loginUser") && !!document.querySelector("#loginPass");',
+    timeoutMs || 10000,
+    label || '登录遮罩出现（#loginMask 不再 hidden，#loginUser / #loginPass 都在）'
+  );
+}
+
+// 往登录表单写值并派发 submit（app.js 里 submit 被 preventDefault，登录走 fetch 才带得上凭据）
+async function submitLoginForm(user, pass) {
+  return js(
+    'const u = document.querySelector("#loginUser");' +
+    'const p = document.querySelector("#loginPass");' +
+    'const f = document.querySelector("#loginForm");' +
+    'if (!u || !p || !f) throw new Error("登录表单控件不齐全");' +
+    'u.value = ' + JSON.stringify(user) + ';' +
+    'p.value = ' + JSON.stringify(pass) + ';' +
+    'const ev = new Event("submit", { bubbles: true, cancelable: true });' +
+    'f.dispatchEvent(ev);' +
+    'return { defaultPrevented: ev.defaultPrevented, hasOkBtn: !!document.querySelector(".login-ok") };'
+  );
+}
+
+// 登录成功后应用才继续初始化（startApp：绑定事件 + 拉稿件列表 + 自动加载第一份）
+async function waitLoggedInReady(timeoutMs) {
+  const limit = timeoutMs || 15000;
+  // 占位 option + 夹具份数（现在 6 份）= DOC_OPTIONS 个 option；
+  // 没登录时列表是空的，所以这条同时证明「登录前不加载数据」。
+  await jsWait(
+    'const m = document.querySelector("#loginMask");' +
+    'return !!m && m.hidden && document.querySelectorAll("#fileSelect option").length >= ' + DOC_OPTIONS + ';',
+    limit,
+    '登录成功后遮罩收起且 #fileSelect 填上稿件列表（占位 + ' + DOC_PATHS.length + ' 份夹具）'
+  );
+  await jsWait(
+    "return document.querySelector('#docTitle').textContent.trim() === 'ch01.md';",
+    limit,
+    '登录成功后自动加载列表里第一份稿件（ch01.md）'
+  );
+}
+
+// 就绪阶段（用例循环之前 / 每次刷新之后）：等遮罩 → 装 fetch 包装器 → 真实 UI 登录 → 等主界面活过来。
+// 凭据只活在内存里（app.js 不写 localStorage），所以每刷新一次就得重新登录一遍。
+async function loginThroughUI(stageLabel) {
+  const tag = stageLabel || '登录';
+  const t0 = Date.now();
+  try {
+    await waitLoginMask(10000);
+  } catch (e) {
+    const probe = await pageLoginState().catch(function (e2) { return '取页内状态失败: ' + e2.message; });
+    throw new Error(tag + '：没等到登录遮罩 —— ' + e.message + '；页内状态：' + clip(fmt(probe), 500));
+  }
+  await installFetchAuthWrapper();
+  const submitted = await submitLoginForm(LOGIN_USER, activePass);
+  if (submitted.defaultPrevented !== true) {
+    throw new Error(tag + '：登录表单 submit 没被 preventDefault（表单会真导航，凭据带不上）');
+  }
+  try {
+    await waitLoggedInReady(15000);
+  } catch (e) {
+    const probe = await pageLoginState().catch(function (e2) { return '取页内状态失败: ' + e2.message; });
+    throw new Error(tag + '：登录没让界面活过来 —— ' + e.message + '；页内状态：' + clip(fmt(probe), 500));
+  }
+  observations.push(tag + '阶段耗时（遮罩出现 → 登录表单提交 → 列表填充 + 自动加载）：' + (Date.now() - t0) + 'ms');
+  return submitted;
+}
+
+// 状态栏变更记录：setStatus 写得很频繁（frpc 轮询 / 加载稿件都会顶掉上一句），
+// 「已登录」这种一闪而过的文案靠事后读 #status 必然偶发漏掉，所以在页内挂一个 MutationObserver 记账。
+async function startStatusRecorder() {
+  await js(
+    'const el = document.querySelector("#status");' +
+    'if (!el) throw new Error("没有 #status");' +
+    'if (window.__jeStatusObserver) window.__jeStatusObserver.disconnect();' +
+    // 故意不把「当前文案」塞进记录：导出用例每条各清一次记录，若把上一条的「已导出 …」
+    // 当成记录的第一项，下一条会在真文案出现之前就被旧文案糊过去（第一跑就是这么红的）。
+    'window.__jeStatusLog = [];' +
+    'window.__jeStatusObserver = new MutationObserver(function () {' +
+    '  const v = el.textContent.trim();' +
+    '  const last = window.__jeStatusLog[window.__jeStatusLog.length - 1];' +
+    '  if (v !== last) window.__jeStatusLog.push(v);' +
+    '});' +
+    'window.__jeStatusObserver.observe(el, { childList: true, characterData: true, subtree: true });' +
+    'return true;'
+  );
+}
+function statusLog() { return js('return window.__jeStatusLog || [];'); }
+
+// 在状态栏变更记录里等某句话出现过（前缀匹配），超时把整条变更记录进失败信息
+async function waitStatusEntry(prefix, timeoutMs, label) {
+  const limit = timeoutMs || 6000;
+  const deadline = Date.now() + limit;
+  let last = null;
+  while (Date.now() < deadline) {
+    last = await statusLog();
+    const hit = (last || []).filter(function (s) { return String(s).indexOf(prefix) === 0; });
+    if (hit.length) return hit[hit.length - 1];
+    await sleep(100);
+  }
+  throw new Error('等待状态栏出现「' + prefix + '…」超时（' + limit + 'ms）：' + (label || '') +
+    ' —— 实际变更记录 ' + clip(fmt(last), 400));
+}
+
+// 轮询临时下载目录：等「按 basename 认出的那一份新文件」出现且大小稳定（Blob 下载不是网络请求，只能这么验）。
+// 中文 / 带空格 / 带分号的文件名要靠 path.parse().name 来认，别再用整名前缀匹配 ——
+// `第一章 稿件.annotations.json` 与 `第一章 稿件.reviewed.md` 共享同一段主干，前缀匹配会互相认错。
+// sinceNames：点开之前就存在的文件名，用来避开「同名文件已落过盘」的情况（Chrome 会另存成 `xxx (1).json`）。
+// 返回 { name, size, abs } 或 null（拿不到证据时由调用方决定记观察还是判失败）。
+async function waitDownloadFile(realName, timeoutMs, sinceNames) {
+  const want = path.parse(String(realName)).name;
+  const skip = sinceNames || [];
+  const limit = timeoutMs || 8000;
+  const deadline = Date.now() + limit;
+  while (Date.now() < deadline) {
+    let entries = [];
+    try { entries = fs.readdirSync(downloadDir); } catch (e) { /* 目录还没被浏览器碰过 */ }
+    const hit = entries.filter(function (f) {
+      return skip.indexOf(f) < 0 && path.parse(f).name.indexOf(want) === 0;
+    })[0];
+    if (hit) {
+      const abs = path.join(downloadDir, hit);
+      let size = -1;
+      for (let i = 0; i < 5; i++) {
+        const s2 = fs.existsSync(abs) ? fs.statSync(abs).size : -1;
+        if (s2 > 0 && s2 === size) break; // 大小两次一样才算写完了
+        size = s2;
+        await sleep(120);
+      }
+      if (size > 0) return { name: hit, size: size, abs: abs };
+    }
+    await sleep(120);
+  }
+  return null;
+}
+function takeDownloadEvents(sinceIndex) {
+  return downloadEvents.slice(sinceIndex);
+}
+
+// ---------------- 页内请求头的观察（Network 域，只读不拦） ----------------
+// 服务端现在只对「导航请求」发 WWW-Authenticate（auth.go wantsLoginChallenge），
+// 页内 fetch 的 401 能正常回到 JS，所以以前那套「Request 阶段截获 + Node 重放 + fulfillRequest」
+// 的脚手架已经拆掉。要断「包装器到底注入没注入凭据」，改用 Network 域被动观察：
+// requestWillBeSent 给出实际发出去请求头，responseReceived 把状态码回填到同一条记录上。
+function onRequestHeaderCapture() {
+  page.on('Network.requestWillBeSent', function (p) {
+    if (!netOn) return;
+    const req = p.request || {};
+    netReq.push({
+      id: p.requestId,
+      url: req.url || '',
+      method: req.method || 'GET',
+      auth: String((req.headers && (req.headers.Authorization || req.headers.authorization)) || ''),
+      status: 0
+    });
+  });
+  page.on('Network.responseReceived', function (p) {
+    if (!netOn) return;
+    const rec = netReq.filter(function (x) { return x.id === p.requestId; })[0];
+    if (rec) rec.status = (p.response && p.response.status) || 0;
+  });
+}
+async function startRequestHeaderProbe() {
+  netReq.length = 0;
+  netOn = true;
+  await page.send('Network.enable');
+}
+async function stopRequestHeaderProbe() {
+  netOn = false;
+  await page.send('Network.disable').catch(function () { /* noop */ });
+}
+// 按 URL 精确取观察到的请求（含查询串时传完整 URL）
+function netRequests(url) {
+  return netReq.filter(function (x) { return x.url === url; });
+}
+
+// 页内 fetch 读标注（同源，走真实接口；凭据由 installFetchAuthWrapper 装的包装器补上）
 async function fetchAnnotations(relPath) {
   return js(
     "const r = await fetch('/api/annotations?path=' + encodeURIComponent(" + JSON.stringify(relPath) + "));" +
@@ -327,22 +600,121 @@ function planDialog(plan) {
 }
 
 // ---------------- 启动 / 收尾 ----------------
-async function startServer() {
-  appPort = await cdp.getFreePort();
-  serverProc = cp.spawn(exePath, ['-root', docsDir, '-addr', '127.0.0.1:' + appPort], {
-    cwd: tmpRoot,
-    stdio: 'ignore',
-    windowsHide: true,
-    // Linux/macOS：让子进程自成进程组，收尾时 `kill -pid` 才能连它自己拉起的孩子一起收；
-    // 不加这个，cdp.killTree 里的 process.kill(-pid) 会 ESRCH（Linux CI 上就是这么漏杀的）。
-    detached: process.platform !== 'win32'
+// 登录自检（Node 侧，不经浏览器）：登录真的开着、豁免面就是那两处、当前口令真的能用。
+// 启动时和「凭据轮换」重启后各跑一遍（带 tag / oldPass），将来 env 传丢或拼错会立刻说清楚，
+// 而不是卡在「等登录遮罩超时」。顺带钉两条本轮修掉的行为：
+//   · 401 只给「导航形状」的请求发 WWW-Authenticate（Accept: */* 的 API 请求不发）；
+//   · CORS 预检不被登录挡，且 Access-Control-Allow-Headers 里含 Authorization。
+async function loginSelfCheck(tag, pass, oldPass) {
+  const base = 'http://127.0.0.1:' + appPort;
+  const st = await cdp.httpJson(base + '/api/auth-status');
+  assertEq(st.status, 200, tag + '：免登录的 /api/auth-status 应 200，实际 ' + st.status);
+  assertEq(st.data && st.data.required, true, tag + '：/api/auth-status 没报 required=true（登录没启用？环境变量没传进去？）');
+  const anon = await cdp.httpRequest(base + '/api/files', { headers: { Accept: '*/*' } });
+  assertEq(anon.status, 401, tag + '：不带凭据的 /api/files 应 401');
+  assertEq(String(anon.headers['www-authenticate'] || ''), '', tag + '：API 形状（Accept: */*）的 401 不该带 WWW-Authenticate，否则页内 fetch 会被 Chrome 的认证弹窗挂住');
+  assertEq(String(anon.text).trim(), '{"error":"login required"}', tag + '：401 响应体不对');
+  const nav = await cdp.httpRequest(base + '/api/files', { headers: { 'Sec-Fetch-Mode': 'navigate', Accept: 'text/html,application/xhtml+xml' } });
+  assertEq(nav.status, 401, tag + '：导航形状的 /api/files 也该 401');
+  assertEq(String(nav.headers['www-authenticate'] || ''), 'Basic realm="just-edit", charset="UTF-8"', tag + '：导航形状的 401 必须带 Basic 挑战（地址栏直接打开时浏览器要能弹框）');
+  const bad = await cdp.httpRequest(base + '/api/files', {
+    headers: { Authorization: 'Basic ' + Buffer.from(LOGIN_USER + ':错的口令', 'utf8').toString('base64') }
   });
-  // 子进程句柄不该成为「Node 不肯退出」的理由：结果打印完就必须能退出。
-  if (typeof serverProc.unref === 'function') serverProc.unref();
-  serverProc.on('exit', function (code, signal) {
-    observations.push('just-edit 进程提前退出：code=' + code + ' signal=' + signal);
+  assertEq(bad.status, 401, tag + '：错凭据的 /api/files 应 401');
+  const good = await cdp.httpRequest(base + '/api/files', {
+    headers: { Authorization: 'Basic ' + Buffer.from(LOGIN_USER + ':' + pass, 'utf8').toString('base64') }
   });
-  await cdp.waitForHttp('http://127.0.0.1:' + appPort + '/healthz', 20000, 'just-edit /healthz');
+  assertEq(good.status, 200, tag + '：当前口令（含中文与空格）的 /api/files 应 200');
+  if (oldPass) {
+    const stale = await cdp.httpRequest(base + '/api/files', {
+      headers: { Authorization: 'Basic ' + Buffer.from(LOGIN_USER + ':' + oldPass, 'utf8').toString('base64') }
+    });
+    assertEq(stale.status, 401, tag + '：轮换之后旧口令应已失效');
+  }
+  const pre = await cdp.httpRequest(base + '/api/files', {
+    method: 'OPTIONS',
+    headers: { Origin: 'http://example.com', 'Access-Control-Request-Method': 'GET', 'Access-Control-Request-Headers': 'content-type, authorization' }
+  });
+  assertEq(pre.status, 204, tag + '：CORS 预检不该被登录挡（withCORS 在 withAuth 外面一层）');
+  assert(/authorization/i.test(String(pre.headers['access-control-allow-headers'] || '')),
+    tag + '：Access-Control-Allow-Headers 里要允许 Authorization，实际 ' + fmt(pre.headers['access-control-allow-headers']));
+  observations.push(tag + '：auth-status required=true；API 形状 401 无挑战头 / 导航形状 401 带 Basic 挑战；' +
+    '错凭据 401、当前口令 200' + (oldPass ? '、旧口令已失效' : '') +
+    '；CORS 预检 204 + Allow-Headers=' + fmt(pre.headers['access-control-allow-headers']));
+}
+
+// startServer(fixedPort, check)：fixedPort 给「凭据轮换」用（同一个端口重起），
+// check = { tag, oldPass } 决定登录自检怎么说、要不要顺手断旧口令已失效。
+async function startServer(fixedPort, check) {
+  appPort = fixedPort || await cdp.getFreePort();
+  const healthUrl = 'http://127.0.0.1:' + appPort + '/healthz';
+  // 轮换重起时端口可能还没被上一个进程放手：整段「spawn + 等健康」最多试三轮，
+  // 一次 EADDRINUSE 就判死会把好好的用例搞红。
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    serverProc = cp.spawn(exePath, ['-root', docsDir, '-addr', '127.0.0.1:' + appPort], {
+      cwd: tmpRoot,
+      stdio: 'ignore',
+      windowsHide: true,
+      // Linux/macOS：让子进程自成进程组，收尾时 `kill -pid` 才能连它自己拉起的孩子一起收；
+      // 不加这个，cdp.killTree 里的 process.kill(-pid) 会 ESRCH（Linux CI 上就是这么漏杀的）。
+      detached: process.platform !== 'win32',
+      // 开启登录：必须传 process.env 的整份拷贝再补这两个，只传这两个会把 PATH / SystemRoot 之类丢掉，
+      // 服务直接起不来（/healthz 轮询就会超时，报错还看不出是登录的锅）。口令用 activePass（轮换用例会换它）。
+      env: Object.assign({}, process.env, {
+        JUST_EDIT_LOGIN_USER: LOGIN_USER,
+        JUST_EDIT_LOGIN_PASS: activePass
+      })
+    });
+    // 子进程句柄不该成为「Node 不肯退出」的理由：结果打印完就必须能退出。
+    if (typeof serverProc.unref === 'function') serverProc.unref();
+    const proc = serverProc;
+    proc.on('exit', function (code, signal) {
+      if (serverStopping) return; // 用例 16 主动重启，不是「提前退出」
+      observations.push('just-edit 进程提前退出：code=' + code + ' signal=' + signal);
+    });
+    try {
+      await cdp.waitForHttp(healthUrl, fixedPort ? 8000 : 20000, 'just-edit /healthz');
+      lastErr = null;
+      break;
+    } catch (e) {
+      lastErr = e;
+      try { cdp.killTree(proc.pid, 'just-edit'); } catch (e2) { /* 已经退了 */ }
+      observations.push('just-edit 第 ' + attempt + ' 次启动没就绪（端口 ' + appPort + '）：' + e.message);
+      await sleep(600);
+    }
+  }
+  if (lastErr) throw new Error('just-edit 起不来（端口 ' + appPort + '，试了 3 次）：' + lastErr.message);
+  await loginSelfCheck((check && check.tag) || '启动自检', activePass, check && check.oldPass);
+}
+
+// 把服务按同一个端口重启，只换 JUST_EDIT_LOGIN_PASS：页面保持打开、界面上还揣着旧凭据，
+// 于是 app.js 自己的 api() 会收到 401 —— 这就是「登录失效退回遮罩」这条路径的真实触发方式。
+async function restartServerWithPassword(newPass) {
+  assert(serverProc && serverProc.pid, '没有可重启的 just-edit 进程');
+  const oldPid = serverProc.pid;
+  const oldPass = activePass;
+  serverStopping = true;
+  cdp.killTree(oldPid, 'just-edit');
+  // 等旧进程真的把端口放手（连不上 /healthz 就是放手了）
+  const t0 = Date.now();
+  let released = false;
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    try {
+      await cdp.httpRequest('http://127.0.0.1:' + appPort + '/healthz', { timeoutMs: 1500 });
+    } catch (e) {
+      released = true;
+      break;
+    }
+    await sleep(150);
+  }
+  activePass = newPass;
+  await startServer(appPort, { tag: '轮换后自检', oldPass: oldPass });
+  serverStopping = false;
+  observations.push('服务按原端口 ' + appPort + ' 重启（PID ' + oldPid + ' → ' + serverProc.pid + '，' +
+    (Date.now() - t0) + 'ms，端口放手' + (released ? '成功' : '没等到但重起成功') + '），JUST_EDIT_LOGIN_PASS 已换成第二个口令');
+  return { oldPid: oldPid, newPid: serverProc.pid, oldPass: oldPass, newPass: newPass };
 }
 
 async function startBrowser() {
@@ -381,6 +753,15 @@ async function startBrowser() {
         behavior: 'allow',
         downloadPath: downloadDir,
         eventsEnabled: true
+      });
+      // eventsEnabled 就是为下面这两个事件服务的。导出走的是 Blob 下载（app.js 造 <a download> 点一下），
+      // 它不是网络请求，Fetch.enable 拦不到；「下载真发生了」的证据只有这两条：
+      // ① 这里的事件（suggestedFilename 就是文件名），② 下载目录里真的出现该文件。
+      browser.on('Browser.downloadWillBegin', function (p) {
+        downloadEvents.push({ kind: 'begin', name: p.suggestedFilename || '', url: p.url || '', guid: p.guid || '' });
+      });
+      browser.on('Browser.downloadProgress', function (p) {
+        downloadEvents.push({ kind: p.state || 'progress', name: p.suggestedFilename || '', url: p.url || '', guid: p.guid || '' });
       });
     } catch (e) {
       observations.push('Browser.setDownloadBehavior 不可用：' + e.message);
@@ -435,37 +816,40 @@ async function attachPageInstrumentation() {
       observations.push('Page.handleJavaScriptDialog 失败：' + e.message);
     });
   });
+  // 页内请求头观察（Network 域，只读不拦；登录用例要用它断凭据注入）
+  onRequestHeaderCapture();
 }
 
 async function navigateToApp() {
   const t0 = Date.now();
   const loadP = page.waitForEvent('Page.loadEventFired', 20000, 'Page.loadEventFired');
-  await page.send('Page.navigate', { url: 'http://127.0.0.1:' + appPort + '/' });
+  await page.send('Page.navigate', { url: appUrl() });
   await loadP;
-  // 首屏就绪闸口：init() 里 loadFileList() → loadFile() 是异步的，
-  // load 事件时列表往往还没填；这里用轮询等它填上，用例才不会被竞态坑。
-  await jsWait(
-    "return document.querySelectorAll('#fileSelect option').length >= 4;",
-    15000,
-    '首屏 #fileSelect 填上 3 份稿件'
-  );
-  await jsWait(
-    "return document.querySelector('#docTitle').textContent.trim() === 'ch01.md';",
-    15000,
-    '首屏自动加载第一份稿件'
-  );
+  // 首屏就绪闸口：服务开着登录，所以 load 之后只有壳子 + 遮罩，
+  // 稿件列表 / 事件绑定一概没做。就绪 = 遮罩出现 → 页内装 fetch 凭据包装器 → 真实表单登录 →
+  // 列表填上且自动加载第一份稿件。这一段属于「就绪」阶段，排在用例循环之前。
+  await loginThroughUI('首屏');
   const focus = await js("return document.hasFocus() + '/' + document.visibilityState;");
-  observations.push('首屏就绪耗时（load → 列表填充 + 自动加载）：' + (Date.now() - t0) + 'ms；页聚焦 hasFocus/visibility=' + focus);
+  observations.push('首屏就绪耗时（load → 登录 → 列表填充 + 自动加载）：' + (Date.now() - t0) + 'ms；页聚焦 hasFocus/visibility=' + focus);
 }
 
-async function reloadApp() {
+// 只刷新、不管登录：给「登录对话框」用例用（它要自己断言刷新后回到遮罩态）。
+async function reloadBare() {
   const loadP = page.waitForEvent('Page.loadEventFired', 20000, 'reload 后的 Page.loadEventFired');
   await page.send('Page.reload', { ignoreCache: true });
   await loadP;
 }
 
+// 刷新后必须重新登录（凭据只在内存里，app.js 故意不写 localStorage / sessionStorage），
+// 顺带重装页内 fetch 包装器 —— 刷新把它一起清掉了。
+async function reloadApp() {
+  await reloadBare();
+  await loginThroughUI('reload');
+}
+
 async function cleanup() {
   const notes = [];
+  try { await stopRequestHeaderProbe(); } catch (e) { notes.push('关掉 Network 请求头观察失败: ' + e.message); }
   try { if (page) page.close(); } catch (e) { notes.push('断开 page CDP 失败: ' + e.message); }
   try {
     if (browser) {
@@ -511,8 +895,11 @@ testCase(1, '首屏：标题 / 工具栏按钮 / 文件列表填进 #fileSelect 
   );
   assertEq(doc.title, 'Just Edit · 在线稿件编辑审阅', 'document.title 不对');
   assertEq(doc.missing.length, 0, '首屏缺少这些控件：' + doc.missing.join(','));
-  const expected = ['', 'ch01.md', 'concurrent.md', 'sub/another.md', 'unsafe.md'];
-  assertEq(doc.fileOptions.join('|'), expected.join('|'), '#fileSelect 的选项不是 /api/files 那四份稿件');
+  // 名单与顺序都得对上：占位 + 服务端按路径字节序返回的 6 份夹具（DOC_PATHS 来自 fixtures.sortedPaths）
+  const expected = [''].concat(DOC_PATHS);
+  assertEq(doc.fileOptions.join('|'), expected.join('|'), '#fileSelect 的选项不是 /api/files 那份排序后的夹具名单');
+  assert(doc.fileOptions.indexOf('we;ird.md') >= 0, '名单里没有文件名带分号的夹具');
+  assert(doc.fileOptions.indexOf('第一章 稿件.md') >= 0, '名单里没有文件名带中文和空格的夹具');
   await jsWait(
     "return document.querySelector('#docTitle').textContent.trim() === 'ch01.md';",
     10000,
@@ -1005,23 +1392,30 @@ testCase(12, '乐观并发：外部先写标注推水位，UI 再保存被 409 �
   observations.push('用例 12：409 后本地卡片仍留在侧栏（不回滚，避免顶掉别人的改动），但侧栏有「标注未保存」提示；重新加载稿件后提示收起');
 });
 
-testCase(13, '导出：#btnExportJson / #btnExportMd 的跳转地址正确，接口 200 + Content-Disposition', async function () {
+testCase(13, '导出：接口 200 + 下载头正确；点真实按钮走 Blob 下载（状态栏「已导出 …」+ 落进下载目录 + 不导航）', async function () {
   await loadDocViaUI('ch01.md');
   const checks = [
-    { btn: '#btnExportJson', api: '/api/export/json?path=ch01.md', disposition: 'ch01.annotations.json', contentType: 'application/json' },
-    { btn: '#btnExportMd', api: '/api/export/md?path=ch01.md', disposition: 'ch01.reviewed.md', contentType: 'text/markdown' }
+    { btn: '#btnExportJson', api: '/api/export/json?path=ch01.md', disposition: 'ch01.annotations.json', contentType: 'application/json', same: 'exact' },
+    { btn: '#btnExportMd', api: '/api/export/md?path=ch01.md', disposition: 'ch01.reviewed.md', contentType: 'text/markdown', same: 'time-normalized' }
   ];
+  // 导出 MD 的头注释里嵌了秒级时间戳（`| time: <RFC3339> -->`），两次请求之间跨一秒字节就不等，
+  // 所以 MD 比对先把 time 归一化；JSON 没有水印，按字节全等比。
+  const normExport = function (s) { return String(s).replace(/time: [^|\n]+/, 'time: <水印>'); };
+  // 1) 接口本身：带凭据（页内 fetch 走包装器）→ 200 + Content-Type + Content-Disposition + 响应体
+  const apiBody = {};
   for (const c of checks) {
     const got = await js(
       "const r = await fetch(" + JSON.stringify(c.api) + ");" +
       "const t = await r.text();" +
-      "return { status: r.status, cd: r.headers.get('content-disposition'), ct: r.headers.get('content-type'), len: t.length, head: t.slice(0, 60) };"
+      "return { status: r.status, cd: r.headers.get('content-disposition'), ct: r.headers.get('content-type')," +
+      " len: t.length, head: t.slice(0, 60), body: t };"
     );
-    assertEq(got.status, 200, c.api + ' 状态码不对');
+    assertEq(got.status, 200, c.api + ' 状态码不对（登录后导出也该带上凭据）');
     assert(got.cd && got.cd.indexOf(c.disposition) >= 0, c.api + ' 的 Content-Disposition 不对：' + fmt(got.cd));
     assert(got.ct && got.ct.indexOf(c.contentType) === 0, c.api + ' 的 Content-Type 不对：' + fmt(got.ct));
     assert(got.len > 20, c.api + ' 响应体太短：' + got.len);
     assert(got.head.length > 0, c.api + ' 响应体为空');
+    apiBody[c.disposition] = got.body;
   }
   const jsonBody = await js(
     "const r = await fetch('/api/export/json?path=ch01.md');" +
@@ -1031,23 +1425,187 @@ testCase(13, '导出：#btnExportJson / #btnExportMd 的跳转地址正确，接
   assertEq(jsonBody.file, 'ch01.md', '导出 JSON 里的 file 字段不对');
   assertEq(jsonBody.count, 0, '导出 JSON 里标注数应为 0（用例 8 已删光）');
 
-  // 真实按钮：拦下导航请求，确认跳转地址就是上面那个 URL
-  await page.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/export/*', requestStage: 'Request' }] });
+  // 2) 真实按钮。前端已经不再 window.location.href 导航，而是 api()（带凭据）→ res.blob() →
+  //    造 <a download> 点一下 → 状态栏「已导出 <文件名>」（文件名取自 Content-Disposition）。
+  //    所以老写法「Fetch.enable 拦导航断 URL」失效：Blob 下载不是网络请求，拦不到下载本身。
+  //    现在断三件事：状态栏文案、下载产物落到临时下载目录且内容与接口响应一致、没发生任何导航。
+  const navEvents = [];
+  const offs = [
+    page.on('Page.frameStartedLoading', function (p) { navEvents.push('frameStartedLoading#' + (p.frameId || '')); }),
+    page.on('Page.frameNavigated', function (p) { navEvents.push('frameNavigated:' + ((p.frame && p.frame.url) || '')); }),
+    page.on('Page.navigatedWithinDocument', function (p) { navEvents.push('navigatedWithinDocument:' + p.url); }),
+    page.on('Page.loadEventFired', function () { navEvents.push('loadEventFired'); })
+  ];
+  const hrefBefore = await js('return document.location.href;');
+  const dlProof = [];
   try {
     for (const c of checks) {
-      const pausedP = page.waitForEvent('Fetch.requestPaused', 6000, c.btn + ' 的导航请求');
-      await js("document.querySelector(" + JSON.stringify(c.btn) + ").click(); return true;");
-      const paused = await pausedP;
-      const url = (paused.request && paused.request.url) || '';
-      const expected = 'http://127.0.0.1:' + appPort + c.api;
-      assertEq(url, expected, c.btn + ' 点击后的跳转地址不对');
-      await page.send('Fetch.continueRequest', { requestId: paused.requestId }).catch(function (e) {
-        observations.push(c.btn + ' 的导出请求放行失败：' + e.message);
-      });
+      const evFrom = downloadEvents.length;
+      await startStatusRecorder(); // 每条各清一次记录，免得上一条的「已导出 …」冒充这一条
+      await js('document.querySelector(' + JSON.stringify(c.btn) + ').click(); return true;');
+      const st = await waitStatusEntry('已导出 ', 8000, c.btn + ' 点完之后');
+      assertEq(st, '已导出 ' + c.disposition, c.btn + ' 之后状态栏的导出文案不对');
+      const begun = takeDownloadEvents(evFrom).filter(function (e) { return e.kind === 'begin'; });
+      const file = await waitDownloadFile(c.disposition, 8000);
+      if (begun.length) {
+        assertEq(begun[0].name, c.disposition, c.btn + ' 的 Browser.downloadWillBegin 文件名不对：' + clip(fmt(begun.map(function (e) { return e.name; })), 200));
+        assert(/^blob:/.test(begun[0].url), c.btn + ' 的下载 URL 不是 blob:（说明还在走导航下载？）：' + begun[0].url);
+      }
+      if (file) {
+        assertEq(file.name, c.disposition, c.btn + ' 落到下载目录里的文件名不对：' + file.name);
+        assert(file.size > 20, c.btn + ' 落盘文件太小：' + file.size + ' 字节');
+        const text = fs.readFileSync(file.abs, 'utf8');
+        if (c.same === 'exact') {
+          assertEq(text, apiBody[c.disposition], c.btn + ' 落盘内容与接口响应体不一致');
+        } else {
+          assert(/time: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(text), c.btn + ' 落盘的 MD 头注释里没有 time 水印：' + clip(text, 120));
+          assertEq(normExport(text), normExport(apiBody[c.disposition]), c.btn + ' 落盘内容与接口响应体不一致（已归一化 time 水印）');
+        }
+        dlProof.push(c.btn + ' → ' + file.name + '（' + file.size + ' 字节' + (begun.length ? '，有 downloadWillBegin 事件' : '，仅靠下载目录轮询确认') + '）');
+      } else if (begun.length) {
+        dlProof.push(c.btn + ' → 只有 downloadWillBegin 事件（文件名 ' + begun[0].name + '），下载目录里没等到文件');
+      } else {
+        dlProof.push(c.btn + ' → 没有任何下载证据');
+      }
     }
+    // 3) 文件名本身带分号 / 带中文和空格的两份夹具：下载名必须是「真名」。
+    //    服务端现在同时发 filename="<ASCII 兜底>"（敏感字符换成下划线）与 filename*=UTF-8''<百分号编码真名>，
+    //    前端要优先取后者：既不能退回 we_ird… / ______…，也不能在分号处被截一刀，更不能变乱码。
+    const nameChecks = [
+      { doc: 'we;ird.md', kind: 'json', btn: '#btnExportJson', real: 'we;ird.annotations.json',
+        ascii: 'we_ird.annotations.json', pct: 'we%3Bird.annotations.json' },
+      { doc: '第一章 稿件.md', kind: 'md', btn: '#btnExportMd', real: '第一章 稿件.reviewed.md',
+        ascii: '______.reviewed.md', pct: '%E7%AC%AC%E4%B8%80%E7%AB%A0%20%E7%A8%BF%E4%BB%B6.reviewed.md' }
+    ];
+    for (const c of nameChecks) {
+      await loadDocViaUI(c.doc);
+      const got = await js(
+        "const r = await fetch('/api/export/" + c.kind + "?path=' + encodeURIComponent(" + JSON.stringify(c.doc) + "));" +
+        "const t = await r.text();" +
+        "return { status: r.status, cd: r.headers.get('content-disposition'), len: t.length };"
+      );
+      assertEq(got.status, 200, '/api/export/' + c.kind + '?path=' + c.doc + ' 状态码不对');
+      assert(got.len > 20, '/api/export/' + c.kind + '?path=' + c.doc + ' 响应体太短：' + got.len);
+      // 页内 fetch 读到的响应头里两条都得在（这就是 RFC 5987 的回归锁）
+      assert(got.cd && got.cd.indexOf('filename="' + c.ascii + '"') >= 0, c.doc + ' 的 ASCII 兜底名不对：' + fmt(got.cd));
+      assert(got.cd && got.cd.indexOf("filename*=UTF-8''" + c.pct) >= 0, c.doc + ' 少了 filename*=UTF-8 那份真名：' + fmt(got.cd));
+      const evFrom = downloadEvents.length;
+      await startStatusRecorder();
+      await js('document.querySelector(' + JSON.stringify(c.btn) + ').click(); return true;');
+      const st2 = await waitStatusEntry('已导出 ', 8000, c.btn + '（' + c.doc + '）点完之后');
+      assertEq(st2, '已导出 ' + c.real, c.btn + ' 导出 ' + c.doc + ' 之后状态栏里的下载名不对');
+      const begun = takeDownloadEvents(evFrom).filter(function (e) { return e.kind === 'begin'; });
+      assert(begun.length === 1, c.btn + ' 导出 ' + c.doc + ' 应当只产生一次下载，实际 ' + begun.length);
+      assertEq(begun[0].name, c.real, c.doc + ' 在浏览器里最终的下载名（downloadWillBegin.suggestedFilename）不对');
+      assert(/^blob:/.test(begun[0].url), c.doc + ' 的下载 URL 不是 blob:：' + begun[0].url);
+      const file2 = await waitDownloadFile(c.real, 8000);
+      assert(file2, c.doc + ' 的导出没落到下载目录（浏览器提议名 ' + fmt(begun[0].name) + '，目录里 ' +
+        clip(fmt(fs.readdirSync(downloadDir)), 240) + '）');
+      assertEq(file2.name, c.real, c.doc + ' 落盘后的文件名不对（被改写成了 ' + fmt(file2.name) + '）');
+      assert(file2.size > 20, c.doc + ' 落盘文件太小：' + file2.size);
+      const diskText = fs.readFileSync(file2.abs, 'utf8');
+      // 导出正文里带 `| file: <稿件路径> |` 头注释，用它确认这份稿件真的被导出了
+      assert(diskText.indexOf(c.doc) >= 0, c.doc + ' 的落盘内容里没有这份稿件的路径：' + clip(diskText, 120));
+      dlProof.push(c.btn + '(' + c.doc + ') → ' + file2.name + '（' + file2.size + ' 字节，downloadWillBegin 同名）');
+    }
+    // 4) 改写导出响应头，验前端取下载名的两条退路（都换没导出过的稿件，免得状态栏与文件名撞车）：
+    //    · drop  —— 整个剥掉 Content-Disposition：前端只能按后端命名自己拼（app.js exportAs 的兜底分支）；
+    //               状态栏还写出 concurrent.annotations.json，就说明那个名字只可能是自己拼出来的。
+    //    · ascii —— 只留 filename="…"（ASCII 兜底名、没有 filename*）：前端必须取引号里那份，
+    //               这是「老浏览器不认 RFC 5987」的那条路（也是当年在分号处截断的老 bug 所在的位置）。
+    //    注：这版 Chrome 的 Fetch.requestPaused 用 responseStatusCode（旧版叫 responseCode）、
+    //    responseHeaders 是 [{name,value}] 数组（旧版是对象），Response 阶段还不带 responseBody，
+    //    所以要先 Fetch.getResponseBody 取一次，再用改写后的头 fulfillRequest 回放回去。
+    const headerEntries = function (h) {
+      if (Array.isArray(h)) return h.map(function (x) { return { name: String(x.name), value: String(x.value) }; });
+      return Object.keys(h || {}).map(function (k) { return { name: k, value: String(h[k]) }; });
+    };
+    async function exportWithHeaderRewrite(mode, doc, btn, expectName) {
+      await loadDocViaUI(doc);
+      await page.send('Fetch.enable', {
+        patterns: [{ urlPattern: 'http://127.0.0.1:' + appPort + '/api/export/*', requestStage: 'Response' }]
+      });
+      let rewritten = 0;
+      const offFetch = page.on('Fetch.requestPaused', function (p) {
+        const code = p.responseStatusCode || p.responseCode || 200;
+        const all = headerEntries(p.responseHeaders);
+        let keep;
+        if (mode === 'drop') {
+          keep = all.filter(function (x) { return x.name.toLowerCase() !== 'content-disposition'; });
+        } else {
+          keep = all.map(function (x) {
+            return x.name.toLowerCase() === 'content-disposition'
+              ? { name: x.name, value: 'attachment; filename="' + expectName + '"' }
+              : x;
+          });
+        }
+        if (mode === 'drop') {
+          if (keep.length !== all.length) rewritten++;
+        } else {
+          rewritten++;
+        }
+        page.send('Fetch.getResponseBody', { requestId: p.requestId }, 8000)
+          .then(function (b) {
+            return page.send('Fetch.fulfillRequest', {
+              requestId: p.requestId,
+              responseCode: code,
+              responseHeaders: keep,
+              body: b.base64Encoded ? b.body : Buffer.from(String(b.body || ''), 'utf8').toString('base64')
+            });
+          })
+          .catch(function (e) {
+            observations.push('改写导出响应头后回放失败（改用 continueResponse）：' + e.message);
+            return page.send('Fetch.continueResponse', { requestId: p.requestId, responseCode: code, responseHeaders: keep })
+              .catch(function (e2) { observations.push('continueResponse 也失败：' + e2.message); });
+          });
+      });
+      try {
+        const evFrom = downloadEvents.length;
+        const beforeFiles = fs.readdirSync(downloadDir);
+        await startStatusRecorder();
+        await js('document.querySelector(' + JSON.stringify(btn) + ').click(); return true;');
+        const t0 = Date.now();
+        while (!rewritten && Date.now() - t0 < 4000) await sleep(100);
+        assertEq(rewritten, 1, '导出响应（mode=' + mode + '）没有被截到并改写响应头：rewritten=' + rewritten);
+        const stx = await waitStatusEntry('已导出 ', 8000, '改写响应头（' + mode + '）之后的下载名');
+        assertEq(stx, '已导出 ' + expectName, 'mode=' + mode + ' 时前端取到的下载名不对');
+        const evx = takeDownloadEvents(evFrom).filter(function (e) { return e.kind === 'begin'; });
+        assertEq(evx.length, 1, 'mode=' + mode + ' 的导出应当只产生一次下载，实际 ' + evx.length);
+        assertEq(evx[0].name, expectName, 'mode=' + mode + ' 时浏览器里的下载名不对');
+        const fx = await waitDownloadFile(expectName, 8000, beforeFiles);
+        assert(fx, 'mode=' + mode + ' 的导出没落到下载目录（浏览器提议名 ' + fmt(evx[0].name) + '）');
+        dlProof.push('改写(' + mode + ') → ' + fx.name);
+        return fx;
+      } finally {
+        offFetch();
+        await page.send('Fetch.disable').catch(function () { /* noop */ });
+      }
+    }
+    const dropped = await exportWithHeaderRewrite('drop', 'concurrent.md', '#btnExportJson', 'concurrent.annotations.json');
+    // 落盘内容确实是那份导出（不是空文件）：JSON 能解析、file 字段对得上
+    const diskJson = JSON.parse(fs.readFileSync(dropped.abs, 'utf8'));
+    assertEq(diskJson.file, 'concurrent.md', 'drop 兜底导出落盘的 JSON 里 file 字段不对');
+    assertEq((diskJson.annotations || []).length, 1, 'drop 兜底导出落盘的 JSON 里标注数不对（用例 12 留了 1 条外部标注）');
+    const asciiOnly = await exportWithHeaderRewrite('ascii', 'unsafe.md', '#btnExportJson', 'unsafe.annotations.json');
+    assertEq(asciiOnly.name, 'unsafe.annotations.json', 'ascii 兜底名落盘的文件名不对');
+    const asciiJson = JSON.parse(fs.readFileSync(asciiOnly.abs, 'utf8'));
+    assertEq(asciiJson.file, 'unsafe.md', 'ascii 兜底导出落盘的 JSON 里 file 字段不对');
+    // 没有网络导航发生：地址没变、也没冒出一堆导航事件
+    const hrefAfter = await js('return document.location.href;');
+    assertEq(hrefAfter, hrefBefore, '点导出按钮后发生了页面导航（现在的导出不该导航）');
+    assertEq(navEvents.length, 0, '导出期间出现了导航事件：' + clip(fmt(navEvents), 300));
+    const after = await pageLoginState();
+    assertEq(after.maskHidden, true, '导出后不该被踢回登录遮罩（导出请求必须带着凭据）');
+    assertEq(after.passLen, 0, '登录之后口令不该留在输入框里');
+    assertEq(after.authOff, false, '页内 fetch 注入不该处于关闭状态');
   } finally {
-    await page.send('Fetch.disable').catch(function () { /* noop */ });
+    for (const off of offs) { try { off(); } catch (e) { /* noop */ } }
   }
+  const noFile = dlProof.filter(function (s) { return s.indexOf('没有任何下载证据') >= 0; });
+  assert(noFile.length === 0, '这两个导出按钮没有产生任何下载证据（既没有 downloadWillBegin 事件，下载目录里也没出现文件）：' + clip(fmt(dlProof), 400));
+  const dirOnly = dlProof.filter(function (s) { return s.indexOf('仅靠下载目录轮询确认') >= 0; });
+  if (dirOnly.length) observations.push('导出下载事件（Browser.downloadWillBegin）没送达，改用下载目录轮询确认：' + clip(fmt(dirOnly), 300));
+  observations.push('导出下载证据：' + clip(fmt(dlProof), 400));
 });
 
 testCase(14, '渲染安全与稿件内跳转：危险协议不成锚点，相对链接就地切稿件', async function () {
@@ -1101,7 +1659,195 @@ testCase(14, '渲染安全与稿件内跳转：危险协议不成锚点，相对
   );
 });
 
-testCase(15, '全程零 console 错误 / 零未捕获异常', async function () {
+testCase(15, '登录对话框：刷新回遮罩、未登录页内 fetch 拿到无挑战头的 401、空/错口令有提示、带空格的用户名也能登录', async function () {
+  // 1) 刷新 = 回到未登录态：遮罩重新出现，而且界面是「死的」——不绑定事件、不加载稿件数据
+  await reloadBare();
+  await waitLoginMask(10000, 'Page.reload 之后登录遮罩重新出现（#loginMask 不再 hidden）');
+  const fresh = await pageLoginState();
+  assertEq(fresh.maskHidden, false, '刷新后 #loginMask 应当显示出来');
+  assertEq(fresh.hasForm, true, '缺 form#loginForm');
+  assertEq(fresh.hasOkBtn, true, '缺 .login-ok 提交按钮');
+  assertEq(fresh.wrapped, false, '刷新后页内 fetch 包装器应当已被清掉（页内状态全没了）');
+  assertEq(fresh.fileOptions, 0, '没登录就不该加载稿件列表：#fileSelect 里有 ' + fresh.fileOptions + ' 个 option（' + fresh.fileValues + '）');
+  assertEq(fresh.docTitle, '未选择稿件', '没登录时 #docTitle 不该被填上稿件：' + fmt(fresh.docTitle));
+  assertEq(fresh.status, '请先登录', '未登录时状态栏该写「请先登录」：' + fresh.status);
+
+  // 2) /api/auth-status：免登录、只回答要不要登录，不下发凭据；非 GET → 405
+  const st = await js(
+    "const g = await fetch('/api/auth-status');" +
+    "const gd = await g.json();" +
+    "const p = await fetch('/api/auth-status', { method: 'POST' });" +
+    "const pd = await p.json();" +
+    "const txt = JSON.stringify(gd);" +
+    "return { gs: g.status, grequired: gd.required, gbody: txt, keys: Object.keys(gd).join(',')," +
+    " ps: p.status, perr: pd.error };"
+  );
+  assertEq(st.gs, 200, 'GET /api/auth-status 状态码不对（这个接口要免登录）');
+  assertEq(st.grequired, true, 'GET /api/auth-status 该报 required=true：' + st.gbody);
+  assertEq(st.keys, 'required', 'GET /api/auth-status 除了 required 不该返回别的（凭据不能下发）：' + st.gbody);
+  assertEq(st.ps, 405, 'POST /api/auth-status 状态码不对');
+  assertEq(st.perr, 'GET only', 'POST /api/auth-status 的文案不对');
+
+  // 3) 数据面：不带凭据（关掉包装器注入）就是 401，包装器补上凭据就是 200。
+  //    服务端只对「导航形状」的请求发 WWW-Authenticate，所以页内 fetch 现在能正常拿到 401 ——
+  //    这条断言本身就是那个修复的回归锁：响应里必须没有 WWW-Authenticate。
+  //    凭据到底注入没注入，用 Network 域被动观察实际发出去的请求头来断（不拦、不改请求）。
+  await installFetchAuthWrapper();
+  await startRequestHeaderProbe();
+  const anon = await js(
+    "window.__jeAuthOff = true;" +
+    "let out = null;" +
+    "try {" +
+    "  const r = await fetch('/api/files');" +
+    "  out = { settled: true, status: r.status, wa: r.headers.get('www-authenticate'), ct: r.headers.get('content-type'), body: (await r.text()).trim() };" +
+    "} catch (e) { out = { settled: false, err: String(e && (e.name || e.message)) }; }" +
+    "finally { window.__jeAuthOff = false; }" +
+    "return out;"
+  );
+  const withCreds = await js("const r = await fetch('/api/files'); const d = await r.json();" +
+    "return { status: r.status, n: (d.files || []).length, off: window.__jeAuthOff === true };");
+  await stopRequestHeaderProbe();
+  assertEq(anon.settled, true, '不带凭据的页内 fetch 没有正常 settle（401 又被 Chrome 扣住了？）：' + fmt(anon));
+  assertEq(anon.status, 401, '不登录（不带凭据）时 /api/files 没被挡下来：' + fmt(anon));
+  assertEq(anon.wa, null, '页内请求的 401 不该带 WWW-Authenticate（只有导航请求才发挑战，否则 fetch 会被浏览器挂起）：' + fmt(anon.wa));
+  assertEq(anon.body, '{"error":"login required"}', '401 的响应体不对：' + fmt(anon.body));
+  assertEq(withCreds.status, 200, '包装器补上凭据后 /api/files 应 200（包装器没生效？）：' + fmt(withCreds));
+  assertEq(withCreds.n, DOC_PATHS.length, '包装器补凭据后应读到 ' + DOC_PATHS.length + ' 份夹具稿件，实际 ' + withCreds.n);
+  assertEq(withCreds.off, false, '__jeAuthOff 没关回去（后面的用例会全 401）');
+  const filesUrl = 'http://127.0.0.1:' + appPort + '/api/files';
+  const observed = netRequests(filesUrl);
+  assertEq(observed.length, 2, '观察到的 /api/files 请求应当是两条（不带凭据 + 带凭据），实际 ' + observed.length + '：' + clip(fmt(observed), 300));
+  assertEq(observed[0].auth, '', '__jeAuthOff=true 时页内请求还带着 Authorization（包装器没关掉）：' + clip(fmt(observed[0].auth), 120));
+  assertEq(observed[0].status, 401, 'Network 观察到第一条 /api/files 的状态码不是 401：' + clip(fmt(observed[0]), 200));
+  assert(observed[1].auth.indexOf('Basic ') === 0, '包装器没给第二条 /api/files 补上 Basic 凭据：' + clip(fmt(observed[1].auth), 120));
+  assertEq(observed[1].status, 200, 'Network 观察到第二条 /api/files 的状态码不是 200：' + clip(fmt(observed[1]), 200));
+  observations.push('未登录的页内 fetch：401 + {"error":"login required"}，无 WWW-Authenticate（观察到的请求头里也没有 Authorization）；' +
+    '包装器注入后同一条 200（' + DOC_PATHS.length + ' 份稿件）');
+
+  // 4) 空提交：只给提示，不动界面（这条不发请求，所以不用观察请求头）
+  const empty = await submitLoginForm('', '');
+  assertEq(empty.defaultPrevented, true, '登录表单的 submit 没被 preventDefault（表单会真导航，凭据也就带不上）');
+  await jsWait('return document.querySelector("#loginMsg").textContent.trim() === "用户名和口令都要填";', 4000, '空提交给出「用户名和口令都要填」');
+  const p1 = await pageLoginState();
+  assertEq(p1.maskHidden, false, '空提交后遮罩仍在');
+  assertEq(p1.fileOptions, 0, '空提交后仍不该加载稿件列表');
+  assertEq(p1.status, '请先登录', '空提交不该改状态栏：' + p1.status);
+
+  // 5) 错口令：只给提示，不动界面。这条现在不需要任何截获 —— 服务端的 401 不带挑战头，
+  //    app.js 的 fetch 能正常回来，「用户名或口令不对」应当真的写出来。
+  await startRequestHeaderProbe();
+  const wrong = await submitLoginForm(LOGIN_USER, LOGIN_WRONG_PASS);
+  assertEq(wrong.defaultPrevented, true, '登录表单的 submit 没被 preventDefault');
+  await jsWait('return document.querySelector("#loginMsg").textContent.trim() === "用户名或口令不对";', 5000, '错口令给出「用户名或口令不对」');
+  await stopRequestHeaderProbe();
+  const probe = netRequests(filesUrl);
+  assertEq(probe.length, 1, '错口令这一趟应当只发出一条登录探针，实际 ' + probe.length + '：' + clip(fmt(probe), 300));
+  assertEq(probe[0].auth.indexOf('Basic '), 0, '登录探针没带 Basic 凭据（attemptLogin 没走 basicHeader？）：' + clip(fmt(probe[0].auth), 120));
+  assertEq(probe[0].status, 401, '服务端对错口令那条没回 401：' + clip(fmt(probe[0]), 200));
+  const p2 = await pageLoginState();
+  assertEq(p2.maskHidden, false, '错口令后遮罩仍在');
+  assertEq(p2.fileOptions, 0, '错口令后仍不该加载稿件列表');
+  assertEq(p2.status, '请先登录', '错口令不该改状态栏：' + p2.status);
+
+  // 6) 正确凭据（用户名前后各多一个空格）：解锁整个界面 —— 前端 attemptLogin 要 trim，
+  //    跟服务端读环境变量时的 TrimSpace 同一口径，否则「粘贴多带个空格」只会得到一句误导的提示。
+  await startStatusRecorder(); // 「已登录」会被随后的「共 N 个稿件」顶掉，只能靠变更记录抓
+  const ok = await submitLoginForm(' ' + LOGIN_USER + ' ', LOGIN_PASS);
+  assertEq(ok.defaultPrevented, true, '登录表单的 submit 没被 preventDefault');
+  await jsWait('const m = document.querySelector("#loginMask"); return !!m && m.hidden;', 8000, '带空格的用户名 + 正确口令也能登录（遮罩收起）');
+  const logged = await waitStatusEntry('已登录', 6000, '登录成功后状态栏该出现过「已登录」');
+  assertEq(logged, '已登录', '登录成功后状态栏的文案不对');
+  const p3 = await pageLoginState();
+  assertEq(p3.maskHidden, true, '登录成功后 #loginMask 应 hidden');
+  assertEq(p3.passLen, 0, '登录成功后口令框必须清空');
+  assertEq(p3.msg, '已登录', '#loginMsg 该写「已登录」：' + fmt(p3.msg));
+  assert(p3.fileOptions >= DOC_OPTIONS, '登录后 #fileSelect 该填上夹具稿件，实际 ' + p3.fileOptions + ' 个：' + p3.fileValues);
+  for (const rel of DOC_PATHS) {
+    assert(p3.fileValues.indexOf(rel) >= 0, '登录后 #fileSelect 里没有 ' + rel + '：' + p3.fileValues);
+  }
+  await jsWait("return document.querySelector('#docTitle').textContent.trim() === 'ch01.md';", 10000, '登录后自动加载第一份稿件（界面活了）');
+  observations.push('登录用户名前后各带一个空格（" ' + LOGIN_USER + ' "）登录成功：前端 trim 与服务端 TrimSpace 口径一致');
+
+  // 7) 凭据只活在内存里：口令 / Basic 头都不许落到 storage 里
+  const storage = await js(
+    "const dump = function (s) { try { return Object.keys(s).map(function (k) { return k + '=' + s.getItem(k); }).join('|'); } catch (e) { return ''; } };" +
+    "return { local: dump(localStorage), session: dump(sessionStorage) };"
+  );
+  const allStore = storage.local + '|' + storage.session;
+  assert(allStore.indexOf(LOGIN_PASS) < 0, '口令不该写进 localStorage / sessionStorage：' + clip(fmt(storage), 300));
+  assert(allStore.indexOf(LOGIN_USER) < 0, '用户名不该写进 localStorage / sessionStorage：' + clip(fmt(storage), 300));
+  assert(allStore.indexOf('Basic ') < 0, 'Authorization 头不该写进 storage：' + clip(fmt(storage), 300));
+
+  // 8) 收尾：包装器还在、注入是开着的状态 —— 后面的用例继续在登录态里跑
+  const tail = await pageLoginState();
+  assertEq(tail.wrapped, true, '页内 fetch 包装器还得在（后面用例要用）');
+  assertEq(tail.authOff, false, '__jeAuthOff 必须关掉，恢复凭据注入');
+  observations.push('登录用例：storage 内容 = ' + clip(fmt(storage), 200));
+});
+
+testCase(16, '凭据轮换：服务按原端口换口令重启后，app 自己的 api() 收到 401 就退回登录遮罩，新口令重新登录后界面恢复可用', async function () {
+  // 前置：界面是活的、已加载稿件，app.js 内存里揣着旧凭据（state.authHeader）
+  await loadDocViaUI('ch01.md');
+  const before = await pageLoginState();
+  assertEq(before.maskHidden, true, '轮换之前应当处于登录态');
+
+  // 页面不动，把服务按同一个端口重启，只换 JUST_EDIT_LOGIN_PASS：旧凭据在服务器上立刻失效。
+  await startStatusRecorder();
+  const rot = await restartServerWithPassword(LOGIN_PASS2);
+
+  // 点真实按钮触发 app 自己的 api()：它还带着旧 Authorization → 401（不带挑战头，所以能回到 JS）
+  await js("document.querySelector('#btnLoad').click(); return true;");
+  await jsWait('const m = document.querySelector("#loginMask"); return !!m && !m.hidden;', 8000, '401 之后登录遮罩挂回来（requireLoginNow）');
+  const kicked = await pageLoginState();
+  assertEq(kicked.maskHidden, false, '401 之后 #loginMask 应当显示');
+  assertEq(kicked.msg, '登录已失效，请重新登录', '#loginMsg 该写「登录已失效，请重新登录」：' + fmt(kicked.msg));
+  const log = await statusLog();
+  const iKick = log.indexOf('登录已失效，请重新登录');
+  assert(iKick >= 0, '状态栏变更记录里没有「登录已失效，请重新登录」：' + clip(fmt(log), 400));
+  // requireLoginNow 写完状态栏后，调用方（loadFile）的 catch 还会写一条「加载失败: …」把它顶掉。
+  // 前端在 401 时抛的是中文 Error（不再是服务端的 login required），所以这条也不能出现英文技术文案。
+  const iFail = log.findIndex(function (s) { return s.indexOf('加载失败') === 0; });
+  assert(iFail >= 0, '状态栏变更记录里没有调用方写的那条「加载失败: …」：' + clip(fmt(log), 400));
+  assertEq(log[iFail], '加载失败: 登录已失效，请重新登录', '调用方在 401 下该写中文提示，不该漏出 login required：' + fmt(log[iFail]));
+  // 再往后 frpc 每 6 秒的轮询同样 401 → 又一次 requireLoginNow，文案就停在那。
+  await jsWait('return document.querySelector("#status").textContent.trim() === "登录已失效，请重新登录";', 12000,
+    '状态栏最终停在「登录已失效，请重新登录」（等下一次后台轮询把它刷回来）');
+  observations.push('401 兜底的状态栏实况：先「登录已失效，请重新登录」，被调用方的「加载失败: 登录已失效，请重新登录」顶掉，' +
+    '随后 frpc 轮询的 401 再把它写回来（变更记录：' + clip(fmt(log), 260) + '）');
+
+  // 服务端已经换口令：页内用旧凭据必须 401；包装器也要跟着刷新成新口令
+  await installFetchAuthWrapper();
+  const stale = await js("const r = await fetch('/api/files', { headers: { Authorization: 'Basic ' + btoa(unescape(encodeURIComponent(" +
+    JSON.stringify(LOGIN_USER + ':' + LOGIN_PASS) + "))) } }); return r.status;");
+  assertEq(stale, 401, '页内拿旧凭据打 /api/files 应 401（服务器已经换成第二个口令）');
+  const fresh = await js("const r = await fetch('/api/files'); const d = await r.json(); return { status: r.status, n: (d.files || []).length };");
+  assertEq(fresh.status, 200, '页内包装器换新口令后 /api/files 应 200');
+  assertEq(fresh.n, DOC_PATHS.length, '换新口令后应读到 ' + DOC_PATHS.length + ' 份夹具，实际 ' + fresh.n);
+
+  // 用新口令在真实表单里重新登录（loginThroughUI 里的 activePass 已经是第二个口令）
+  await loginThroughUI('轮换后');
+  const after = await pageLoginState();
+  assertEq(after.maskHidden, true, '用新口令登录后遮罩应收起');
+  assertEq(after.msg, '已登录', '重新登录后 #loginMsg 该是「已登录」：' + fmt(after.msg));
+  assertEq(after.passLen, 0, '重新登录后口令框也要清空');
+
+  // 界面确实恢复可用：换一份稿件、读回正文与标注都得走通（新凭据在 app.js 内存里）
+  await loadDocViaUI('concurrent.md');
+  const doc = await js("const r = await fetch('/api/file?path=' + encodeURIComponent('concurrent.md'));" +
+    "const t = await r.text(); return { status: r.status, head: t.slice(0, 12) };");
+  assertEq(doc.status, 200, '重新登录后 /api/file 应 200');
+  assertEq(doc.head, fixtures.CONCURRENT.slice(0, 12), '重新登录后读回的正文不是那份稿件');
+  const ann = await fetchAnnotations('concurrent.md');
+  assertEq(ann.status, 200, '重新登录后 GET /api/annotations 应 200');
+  await startStatusRecorder();
+  await loadDocViaUI('ch01.md');
+  const loaded = await waitStatusEntry('已加载 ', 8000, '重新登录后加载稿件的标注文案');
+  assertEq(loaded, '已加载 0 条标注', '重新登录后加载 ch01.md 的状态栏文案不对');
+  observations.push('凭据轮换跑通：服务同端口重启（PID ' + rot.oldPid + ' → ' + rot.newPid + '）→ 旧凭据 401 → 遮罩挂回 → ' +
+    '用第二个口令在 UI 里重新登录 → 稿件正文 / 标注 / 状态栏全部恢复');
+});
+
+testCase(17, '全程零 console 错误 / 零未捕获异常', async function () {
   const bad = problems.filter(function (p) { return p.kind === 'exception'; });
   const logs = problems.filter(function (p) { return p.kind !== 'exception'; });
   assertEq(logs.length, 0, 'console error/warning 不为 0：' + clip(fmt(logs), 600));

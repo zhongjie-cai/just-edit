@@ -39,7 +39,7 @@ const ANOTHER = [
   ''
 ].join('\n');
 
-// UNSAFE：正文里写满危险协议写法，专门给「渲染安全」用例（e2e 用例 15）用。
+// UNSAFE：正文里写满危险协议写法，专门给「渲染安全」用例（e2e 用例 14）用。
 // 这些写法必须按字面文本显示，不能被渲染成可点的锚点或可加载的图片。
 const UNSAFE = [
   '# 渲染安全用例',
@@ -50,12 +50,40 @@ const UNSAFE = [
   ''
 ].join('\n');
 
+// WEIRD / CN：这两份的**文件名本身**才是被测对象（正文只是够长够比对）。
+//   we;ird.md      —— 文件名里有分号：HTTP quoted-string 里分号是分隔符，服务端要发
+//                      filename="we_ird…"（ASCII 兜底，敏感字符换成下划线）+ filename*=UTF-8''we%3Bird…，
+//                      前端要优先取后者并 decodeURIComponent；下载名不能退回 we_ird…，更不能被截成 "we"。
+//   第一章 稿件.md —— 文件名里有中文和空格：ASCII 兜底会全变成下划线，真名只能从 filename*=UTF-8''… 带回来；
+//                      浏览器落盘的文件名必须是原样的中文加空格，不能乱码、不能是 ______。
+const WEIRD = [
+  '# 文件名带分号的稿件',
+  '',
+  '这份稿件的用意在文件名而不是正文：服务端要把下载名按 RFC 5987 发出来，前端要从 RFC 5987 那一段取回带分号的真名，浏览器落盘时也不能把分号当分隔符丢掉。正文写这么长是为了导出文件里有内容可比对。',
+  ''
+].join('\n');
+
+const CN = [
+  '# 文件名带中文和空格的稿件',
+  '',
+  '这份稿件的文件名里既有中文也有空格，专门用来验导出下载名在浏览器里的最终形状：兜底的 ASCII 名会全变成下划线，所以只有 RFC 5987 那一条能把真名带回来；导出正文里也会带上这份稿件的标题，方便比对落盘内容。',
+  ''
+].join('\n');
+
 const FIXTURES = {
   'ch01.md': CH01,
   'concurrent.md': CONCURRENT,
   'sub/another.md': ANOTHER,
-  'unsafe.md': UNSAFE
+  'unsafe.md': UNSAFE,
+  'we;ird.md': WEIRD,
+  '第一章 稿件.md': CN
 };
+
+// sortedPaths：夹具路径按服务端 /api/files 的排序口径排（Go 按路径字节序，JS 的 < 对 BMP 字符同序）。
+// 凡是断 #fileSelect 名单的地方都用它，加夹具时不用到处改断言。
+function sortedPaths() {
+  return Object.keys(FIXTURES).slice().sort();
+}
 
 // 建一个临时稿件根目录并把夹具写进去。返回 { dir, files }。
 function createDocsDir(prefix) {
@@ -103,6 +131,9 @@ module.exports = {
   CONCURRENT: CONCURRENT,
   ANOTHER: ANOTHER,
   UNSAFE: UNSAFE,
+  WEIRD: WEIRD,
+  CN: CN,
+  sortedPaths: sortedPaths,
   createDocsDir: createDocsDir,
   createTempRoot: createTempRoot,
   removeTempRoot: removeTempRoot

@@ -3,7 +3,7 @@
 [![CI](https://github.com/zhongjie-cai/just-edit/actions/workflows/ci.yaml/badge.svg)](https://github.com/zhongjie-cai/just-edit/actions/workflows/ci.yaml)
 [![Coverage Status](https://coveralls.io/repos/github/zhongjie-cai/just-edit/badge.svg?branch=main)](https://coveralls.io/github/zhongjie-cai/just-edit?branch=main)
 ![Go 覆盖率](https://img.shields.io/badge/Go%20coverage-100.0%25-brightgreen)
-![JS 覆盖率](https://img.shields.io/badge/JS%20coverage-73.5%25-yellowgreen)
+![JS 覆盖率](https://img.shields.io/badge/JS%20coverage-75.6%25-yellowgreen)
 
 面向长篇书稿的 Web 在线编辑与审阅工具。单二进制 Go HTTP 服务（仅用标准库，零第三方依赖），
 前端静态资源通过 `//go:embed static` 打进二进制，**运行时不需要携带 `static/`**。
@@ -188,7 +188,7 @@ Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本�
 跨模块集成层（`integration_test.go`）、前端 JS 自测层（`jsunit/`）、浏览器端到端层（`e2e/`）。
 Go 三层合计 **386 个 Test**：Windows 与 Linux 两侧整包语句覆盖率都是
 **100.0%**（两侧的差异分支靠参数化处理，见本节末尾「平台分界」）。
-JS 自测层 **23 个 test**（纯字符串进、纯字符串出的规则），e2e 层 **15 条用例**（真浏览器点真界面）。
+JS 自测层 **23 个 test**（纯字符串进、纯字符串出的规则），e2e 层 **17 条用例**（真浏览器点真界面）。
 跑法（脚本已固化关键参数）：
 
 ```powershell
@@ -288,20 +288,31 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
   两枚手写数字的徽章会被 CI 核对：`node scripts/check-badges.cjs --go coverage.out`（test job）与
   `node scripts/check-badges.cjs --js coverage-js-browser.json`（e2e job），数字或颜色与实测不符就判红，
   并把可以照抄的新徽章行打印出来（阈值：≥95 brightgreen、≥85 green、≥70 yellowgreen、≥50 yellow，其余 orange）。
+  容差分两档：Go 的 profile 是确定性的，必须逐位一致（±0.05）；JS 的数字来自浏览器 V8，CI 上的 Chrome / Edge 版本
+  与操作系统都跟本机不同，行集会抖零点几个点，所以 JS 允许 ±1.0 —— 够抓到「徽章写错」与「覆盖率真跌了」，
+  又不会因为 runner 换了个浏览器版本就变红。
 - CI：`.github/workflows/ci.yaml` 在 `ubuntu-latest` 与 `windows-latest` 各跑一遍
   `gofmt -l` + `go vet` + `node --check static/js/*.js` + `node --test jsunit/*.test.cjs`（带覆盖率下限检查）+
   `go test -count=1 -gcflags=all=-l`，
   把覆盖率写进 step summary 并列出所有非 100.0% 的函数，闸门要求整包 = 100.0%（两个平台都是）。
 - **浏览器端端到端测试**（`e2e/`）：`node e2e/run.cjs` 自己起一份真 `just-edit` 二进制（临时稿件目录）
   加本机无头 Chrome / Chromium / Edge，用 Node 内置的 `WebSocket` 直接说 Chrome DevTools Protocol 点真实界面，
-  零 npm 依赖、只连 127.0.0.1。15 条用例覆盖：首屏与稿件列表填充、加载稿件、选区标注条
+  零 npm 依赖、只连 127.0.0.1。**整套用例默认就开着登录跑**：服务带 `JUST_EDIT_LOGIN_USER` / `JUST_EDIT_LOGIN_PASS`
+  （中文用户名 + 带空格的口令）起来，启动阶段先在真实表单里登录一次，所以每条用例都走带凭据的路径。
+  17 条用例覆盖：首屏（遮罩 → 登录 → 列表填充）、加载稿件、选区标注条
   （出现 / 五个按钮文案 / 位于选区下方且不相交 / 换选区贴着新选区跟随 / `pointerdown` 不塌选区 /
   背景 alpha 与 `--menu-alpha` 一致 + 模糊）、点按钮落标注并同步顶栏类型、落盘与重载后还原、
   卡片「修改」（`created_at` 不变 `updated_at` 变）、标记解决与删除、编辑模式下不出标注条 + 保存写回磁盘
   （标题栏星号同时收回）、查找替换、主题与透明度（含 `localStorage` 与重载后仍生效）、
-  并发保存被 409 挡下且侧栏显示「标注未保存」、导出跳转地址与 `Content-Disposition`、
+  并发保存被 409 挡下且侧栏显示「标注未保存」、导出（接口状态码与 `Content-Disposition` 的 RFC 5987 下载名、
+  点按钮真的在下载目录落一份同名文件且**不发生页面导航**；`we;ird.md`、`第一章 稿件.md` 这种名字既不截断也不乱码，
+  服务端只发 ASCII 兜底名、或干脆不发这个头时也有退路）、
   渲染安全（`javascript:` / `data:` / `vbscript:` 不成锚点也不成图片，按字面文本显示）与
-  稿件内相对链接就地切稿件、全程零 console 错误。
+  稿件内相对链接就地切稿件、登录对话框（遮罩挡住一切初始化、空提交与错口令各自的提示、
+  未登录时页内 `fetch` 拿到**不带挑战头**的 401 并且 Promise 正常返回、用户名前后带空格也能登录、
+  口令与 `Basic ` 头都不进 `localStorage` / `sessionStorage`）、凭据轮换（服务在同一端口重起换口令 →
+  点一次「加载」就被 401 打回登录遮罩，再用新口令在真实表单里登录，正文 / 标注 / 状态栏全部恢复）、
+  最后一条是全程零 console 错误。
   跑法：`.\build.ps1 -Target e2e` / `./build.sh e2e`；需要 Node ≥ 21 与本机浏览器，
   `JE_E2E_BROWSER` 可强制指定浏览器可执行文件。已知抖动：无头页起手是未聚焦态，第一次程序化 `addRange`
   偶发不派发 `selectionchange`，脚本会重放同一段选区并把这件事记进观察记录，判定不受影响。
@@ -330,7 +341,7 @@ just-edit/                 全部 .go 都在同一个 package main，按职责�
   jsunit/                    前端 JS 自测：load.cjs（用 node:vm 把浏览器脚本装进空 window）、
                              markdown.test.cjs / annotations.test.cjs（node --test，零 npm 依赖）、
                              coverage.cjs（把 NODE_V8_COVERAGE 聚合成行覆盖率并卡下限）
-  e2e/                       浏览器端到端：run.cjs（入口 + 15 条用例，走 CDP）、cdp.cjs（CDP 客户端与
+  e2e/                       浏览器端到端：run.cjs（入口 + 17 条用例，走 CDP）、cdp.cjs（CDP 客户端与
                              端口 / 进程工具）、fixtures.cjs（夹具稿件）、README.md（怎么跑、怎么加用例）
   .github/workflows/       ci.yaml：ubuntu + windows 跑 gofmt / vet / node --check / node --test jsunit /
                            go test -gcflags=all=-l（卡整包覆盖率 = 100.0%），外加一个 e2e job 跑无头浏览器端到端

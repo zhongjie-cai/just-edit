@@ -29,19 +29,63 @@ node e2e/run.cjs
 
 ## 跑起来是什么样
 
-1. 建临时目录（`%TEMP%\je-e2e-run-XXXX`），里面放四份夹具稿件：
+1. 建临时目录（`%TEMP%\je-e2e-run-XXXX`），里面放六份夹具稿件（名单由 `fixtures.sortedPaths()` 提供给断言用）：
    `ch01.md`（标题 + 4 段够长的中文正文，`稿件` 一词高频出现）、`concurrent.md`（并发用例专用）、
-   `sub/another.md`（子目录列表用例）、`unsafe.md`（写满危险协议 inline，给用例 14 的渲染安全用）。
-2. `go build` 出二进制 → `spawn` 起服务：`-root <临时稿件目录> -addr 127.0.0.1:<空闲端口>`，轮询 `/healthz` 确认就绪。
+   `sub/another.md`（子目录列表用例）、`unsafe.md`（写满危险协议 inline，给用例 14 的渲染安全用）、
+   `we;ird.md` 与 `第一章 稿件.md`（**文件名本身**带分号 / 带中文和空格，给用例 13 的导出下载名用）。
+2. `go build` 出二进制 → `spawn` 起服务：`-root <临时稿件目录> -addr 127.0.0.1:<空闲端口>`，**并且带
+   `JUST_EDIT_LOGIN_USER=编辑` / `JUST_EDIT_LOGIN_PASS='p@ss 词'`**（`env` 传 `process.env` 的整份拷贝再补这两个，
+   只传这两个会把 PATH 丢掉、服务起不来）。整套用例都在「启用登录」的模式下跑；凭据故意含中文与空格，
+   顺带钉住「按 UTF-8 比较」。轮询 `/healthz`（免登录豁免）确认就绪，再跑 `loginSelfCheck()`（Node 侧）：
+   `/api/auth-status` 报 `required=true`、匿名与错凭据的 `/api/files` 是 401、当前口令 200、
+   **API 形状（`Accept: */*`）的 401 不带 `WWW-Authenticate`、导航形状（`Sec-Fetch-Mode: navigate`）才带**、
+   CORS 预检 204 且 `Access-Control-Allow-Headers` 含 `Authorization`。
 3. `spawn` 起无头浏览器：`--headless=new --remote-debugging-port=<空闲端口> --user-data-dir=<临时目录> --no-first-run --disable-gpu --window-size=1280,900`。
-4. `GET /json/list` 找 `type=page` 的 `webSocketDebuggerUrl`，用内置 `WebSocket` 连上；`Page.enable` / `Runtime.enable`，并开 `Emulation.setFocusEmulationEnabled`（无头页起手是「未聚焦」状态，第一次程序化选区偶发不派发 `selectionchange`）。
-5. `Page.navigate` + 等 `Page.loadEventFired`，再轮询等首屏就绪（`#fileSelect` 填满 + 自动加载第一份稿件）。
-6. 全程监听 `Runtime.exceptionThrown` 与 `Runtime.consoleAPICalled`（`type=error|warning`）：**出现即所在用例失败**，用例 15 再断言累计为 0。
-7. 收尾：断开 WS → `Browser.close` → 需要时 `taskkill /T /F` 杀进程树 → 杀掉 just-edit 进程 → 删临时目录（带重试）。
+4. `GET /json/list` 找 `type=page` 的 `webSocketDebuggerUrl`，用内置 `WebSocket` 连上；`Page.enable` / `Runtime.enable`，并开 `Emulation.setFocusEmulationEnabled`（无头页起手是「未聚焦」状态，第一次程序化选区偶发不派发 `selectionchange`）；`Browser.setDownloadBehavior` 把下载指向临时目录并开 `eventsEnabled`（导出用例要用 `Browser.downloadWillBegin`）。
+5. `Page.navigate` + 等 `Page.loadEventFired`，然后进「就绪」阶段（不算用例）：
+   **等登录遮罩出现 → 页内装 fetch 凭据包装器 → 往 `#loginUser` / `#loginPass` 写值并对 `form#loginForm` 派发 `submit` → 轮询等遮罩 hidden、`#fileSelect` 填上、`#docTitle` 变成 `ch01.md`**。
+   凭据只活在 `app.js` 的内存里（不写 storage），所以 `Page.reload` 之后必须重新登录一遍：`reloadApp()` = `reloadBare()` + `loginThroughUI()`，`loginThroughUI` 顺带重装包装器（刷新把它一起清了）。失败信息会带上当时的页内登录状态。
+6. 全程监听 `Runtime.exceptionThrown` 与 `Runtime.consoleAPICalled`（`type=error|warning`）：**出现即所在用例失败**，用例 17 再断言累计为 0。
+7. 收尾：关掉 Network 观察 → 断开 WS → `Browser.close` → 需要时 `taskkill /T /F` 杀进程树 → 杀掉 just-edit 进程（用例 16 换口令重启后的那个 PID）→ 删临时目录（带重试）。
+
 
 页面操作**不依赖真实鼠标键盘事件**：一律用 `Runtime.evaluate`（`awaitPromise` + `returnByValue`）在页内造 `Range` + `getSelection().addRange()`（这就是 `selectionchange` 的真实来源），等过标注条 120ms 防抖再断言。`prompt` / `confirm` / `beforeunload` 这些原生弹窗走 CDP 的 `Page.javascriptDialogOpening` + `Page.handleJavaScriptDialog`，跑输出里会列出「原生对话框交互 N 次」。
 
 等待一律「轮询条件 + 超时」，超时抛明确信息（等多久、等什么条件、最后一次尝试的错误）；标注条这类「不该出现」的断言用 `assertHolds`（先等一段防抖时间再检查条件仍成立）。
+
+### 登录后页内 fetch 怎么带凭据
+
+`installFetchAuthWrapper()` 在页内把原始 `fetch` 存成 `window.__jeFetchRaw` 再包一层：
+**同源 + 路径以 `/api/` 开头 + 不是 `/api/auth-status` + 调用方自己没给 `Authorization`** 时才注入
+`Authorization: Basic <b64>`；base64 在页内现算（`btoa(unescape(encodeURIComponent('用户:口令')))`，和 `app.js` 同一个写法），Node 侧不预先拼字符串，少一处 UTF-8 转义坑。
+`window.__jeAuthOff === true` 时**完全不注入**（只给登录用例制造「不带凭据」的场景用，用完必须关回去）。
+app.js 的 `api()` 本来就会带自己的 `Authorization`，包装器看到已有头就放行，不会覆盖。
+
+### 401 的形状：为什么以前要「重放」，现在不用了
+
+历史背景：页内 `fetch` 一旦拿到带 `WWW-Authenticate` 的 401，Chrome 会先去弹原生 Basic 认证对话框，
+无头没有 UI → 请求永久 pending → Promise 永不 settle（带不带 `Authorization` 都一样，5s / 20s 都观测到过挂死）。
+当时为了测「不带凭据 / 凭据不对」，只能在 Request 阶段截获 + Node 侧原样重放 + `Fetch.fulfillRequest` 喂回页面。
+
+服务端已经改成**只对导航请求发挑战**（`auth.go wantsLoginChallenge`：`Sec-Fetch-Mode: navigate` 或 `Accept` 含 `text/html`），
+页内 fetch / XHR 的 401 只有状态码 + `{"error":"login required"}`。所以那套截获重放脚手架已经删掉
+（`startChallengeReplay` / `stopChallengeReplay` / `onChallengeRequestPaused` / `replayableHeaders` 都不在了）。
+现在：
+
+- 用例 15 直接发页内 `fetch('/api/files')`，断 Promise 正常返回、401、响应体、**且 `www-authenticate` 为 `null`**（这条就是那个修复的回归锁）。
+- 「包装器到底注入没注入凭据」改用 Network 域被动观察：`startRequestHeaderProbe()` / `stopRequestHeaderProbe()` / `netRequests(url)`
+  记下 `Network.requestWillBeSent` 的实际请求头，并由 `Network.responseReceived` 回填状态码 —— 只读、不改请求。
+
+### 凭据轮换（用例 16 为什么要重启服务）
+
+`restartServerWithPassword(LOGIN_PASS2)` 在**页面保持打开**的情况下把 just-edit 按同一个端口杀掉重起，只换 `JUST_EDIT_LOGIN_PASS`
+（`startServer(fixedPort, {tag, oldPass})` 支持指定端口并最多试三轮，避免端口还没放手就判死）。
+记账：全局 `activePass` 是当前生效口令，`loginSelfCheck()`、页内包装器的 b64（`installFetchAuthWrapper()` 每次顺手刷新
+`window.__jeAuthB64`）、以及 `loginThroughUI()` 提交表单都用它 —— 所以轮换之后的所有用例仍在登录态里跑。
+触发方式是点真实按钮 `#btnLoad`：`app.js` 还揣着旧 `state.authHeader` → 401 → `requireLoginNow()` → 遮罩挂回。
+状态栏文案实况（已写进观察记录）：`requireLoginNow` 先写「登录已失效，请重新登录」，紧接着被调用方 `loadFile` 的
+catch 顶成「加载失败: login required」；等下一次 frpc 轮询（6 秒）再 401，那条路径不碰状态栏，文案才停回「登录已失效，请重新登录」。
+所以断言用 `startStatusRecorder()` 变更记录 + 轮询等状态栏最终等于该文案。
 
 ## 用例清单
 
@@ -59,13 +103,15 @@ node e2e/run.cjs
 | 10 | 查找替换：面板打开并自动切编辑模式、两次「查找下一个」命中不同位置、全部替换（confirm）后 textarea 内容变化 + 状态栏文案 |
 | 11 | 主题与透明度：`#theme` = dark → `<html data-theme="dark">`、`meta color-scheme`；`#menuAlpha` = 50 → `--menu-alpha` = 0.50、`#menuAlphaVal` = `50%`、`localStorage['just-edit.menuAlpha']` = '50'；重载后仍生效，且标注条背景 alpha 变成 0.50 |
 | 12 | 乐观并发：页内 `fetch` POST `/api/annotations` 推水位（模拟别处改动）→ UI 再保存 → 状态栏「标注已被别处改动，请重新加载稿件后再编辑」，服务端里**没有**那条新标注、外部那条还在 |
-| 13 | 导出：`fetch` 两个导出 URL 断 200 + `Content-Type` + `Content-Disposition`（`ch01.annotations.json` / `ch01.reviewed.md`）；再用 `Fetch.enable` 拦下按钮导航，断言跳转地址逐字符相同（下载落到临时目录，不污染用户 Downloads） |
+| 13 | 导出：① `fetch` 两个导出 URL（带凭据）断 200 + `Content-Type` + `Content-Disposition`（`ch01.annotations.json` / `ch01.reviewed.md`）；② 点真实 `#btnExportJson` / `#btnExportMd` 断状态栏「已导出 <文件名>」、`Browser.downloadWillBegin` 的名字与 `blob:` URL、产物真的落到临时下载目录且与接口响应体一致（MD 的 `time:` 水印归一化后再比）、点按钮**没有**任何导航（`location.href` 不变 + 没有 `Page.frameStartedLoading` / `loadEventFired`）；③ 文件名带分号（`we;ird.md`）与带中文和空格（`第一章 稿件.md`）的两份夹具：响应头里 `filename="we_ird…"` / `filename="______…"` 与 `filename*=UTF-8''<真名>` 两条都在，浏览器最终下载名必须等于**真名**（`we;ird.annotations.json` / `第一章 稿件.reviewed.md`），不截断、不退化成下划线兜底名、不乱码；④ 改写导出响应头验前端两条退路：`drop`（整个剥掉 `Content-Disposition`，前端必须自己拼出与后端同名）与 `ascii`（只留 `filename="…"`，前端必须取引号里那份）。前端已改成 `api()` + Blob 下载，Blob 不是网络请求，所以老写法「`Fetch.enable` 拦导航断 URL」失效 |
 | 14 | 渲染安全与稿件内跳转：`unsafe.md` 里的 `javascript:` / `data:` / `vbscript:` 链接与图片**不生成锚点/图片**，按字面文本显示；正常外链仍是 `target=_blank rel=noopener`、相对链接带 `data-md-link`，点它就地切稿件（`#docTitle` 变 `ch01.md`），不去请求服务上不存在的 URL |
-| 15 | 全程 console error/warning 与未捕获异常累计为 0 |
+| 15 | 登录对话框：`Page.reload` 之后遮罩重新出现、`#fileSelect` 是空的、状态栏「请先登录」（不登录就不加载数据）；`GET /api/auth-status` → `{"required":true}` 且只回这一个字段、`POST` → 405 `GET only`；`__jeAuthOff=true` 的页内 `fetch('/api/files')` → Promise 正常返回、401、`{"error":"login required"}`、**`WWW-Authenticate` 为 null**，且 Network 观察到那条请求真的没有 `Authorization`；关掉开关后同一条 → 200（Network 里带 `Basic `）；空提交 → 「用户名和口令都要填」、错口令 → 「用户名或口令不对」（两次都断遮罩仍在、列表仍空、`submit` 被 `preventDefault`，错口令那条断服务端回 401）；**用户名写成 ` 编辑 `（前后各一个空格）+ 正确口令 → 登录成功**（前端 trim 与服务端 TrimSpace 同口径）；遮罩 hidden、口令框清空、状态栏出现过「已登录」（靠 `#status` 的 MutationObserver 抓，它马上会被「共 N 个稿件」顶掉）、`#loginMsg` = 「已登录」、列表填上六份夹具并自动加载；`localStorage` / `sessionStorage` 里没有口令、用户名或 `Basic ` |
+| 16 | 凭据轮换：页面不关，服务按同一端口重起并换 `JUST_EDIT_LOGIN_PASS`（Node 侧自检顺带断旧口令已 401、新口令 200）；点真实 `#btnLoad` → app 自己的 `api()` 带旧凭据收 401 → `requireLoginNow()` 把遮罩挂回、`#loginMsg` 写「登录已失效，请重新登录」、状态栏变更记录里先出现该文案再被调用方的「加载失败: login required」顶掉、下一次 frpc 轮询后又停回该文案；页内旧凭据 401 / 包装器刷新成新凭据后 200；用新口令在真实表单里重新登录 → 遮罩收起、`#loginMsg`「已登录」，换稿件读正文与标注全部恢复 |
+| 17 | 全程 console error/warning 与未捕获异常累计为 0 |
 
 ## JS 覆盖率（顺带产出）
 
-跑完 15 条用例后会多出一张表：`static/js` 每个文件在**这轮真实操作**下被执行到的行占比，
+跑完 17 条用例后会多出一张表：`static/js` 每个文件在**这轮真实操作**下被执行到的行占比，
 数据来自 CDP 的 `Profiler.startPreciseCoverage` / `takePreciseCoverage`（不是 Coverage 域，
 无头 page target 不认 `Coverage.enable`）。要点：
 
@@ -75,10 +121,14 @@ node e2e/run.cjs
   `coverage-js-browser.json`（已 gitignore）。
 - 若同目录下有 `coverage-js.json`（先跑 `build.ps1 -Target jstest` 就会生成），表里会多一列「合计」，
   算法是任一层执行到过即算覆盖（合并后 `markdown.js` 与 `annotations.js` 都是 100%）。
-- 下限写在 `run.cjs` 顶部的 `JS_COV_FLOORS`（本机实测 app.js 66.76% / annotations.js 93.58% / markdown.js 97.08%，
-  下限各留 4~7 个点）。不达标整条命令退出码非 0，CI 的 `e2e` job 会因此变红。
-- app.js 剩下没覆盖的三百多行是 git 各弹窗、上传、frp 状态面板、上一个/下一个稿件这些没点到的路径；
-  要抬数字就加用例。
+- 下限写在 `run.cjs` 顶部的 `JS_COV_FLOORS`（本机实测 app.js **70.01%** / annotations.js 93.58% / markdown.js 97.08%，
+  下限取 **64 / 90 / 95**：登录遮罩、登录表单、带空格用户名、auth-status 问询、Blob 导出、`requireLoginNow`、
+  下载名两条退路这些以前点不到的路径把 app.js 抬了近 4 个点，下限跟着抬才仍然有「用例被删掉就变红」的效力；
+  annotations / markdown 的浏览器层没变化，不动）。不达标整条命令退出码非 0，CI 的 `e2e` job 会因此变红。
+- app.js 剩下没覆盖的三百七十行是 git 各弹窗、上传、frp 状态面板、上一个/下一个稿件这些没点到的路径，
+  外加两处刻意留着的：`attemptLogin` 的网络异常 catch（要传输层失败才走得到）与
+  `filenameFromDisposition` 里「`filename=` 不带引号」那条正则（现代服务端不会这么发）。
+  以前那两处「走不到」的登录代码 —— `requireLoginNow` 与 `exportAs` 的自拼文件名兜底 —— 现在都被用例 16 / 13④ 覆盖到了。
 
 ## 怎么加用例
 
@@ -89,6 +139,9 @@ node e2e/run.cjs
 - `assert / assertEq / assertNear`：失败信息自带「期望 / 实际」。
 - `planDialog({ accept, promptText })`：预定下一次 `prompt` / `confirm` 的应答（不预定就默认 accept + 空文本）。
 - `loadDocViaUI(path)`、`ensurePreviewMode()`、`selectInPreview(段落序号, 起始比例, 字数)`、`expectSelBarShown()`、`selBarGeom()`、`cardSnapshot()`、`fetchAnnotations(path)`、`waitServerAnnotations(path, 判定, …)`、`clickCardButton(卡片选择器, 按钮文案)`、`reloadApp()`。
+- 登录相关：`pageLoginState()`（一次性掏出遮罩 / `#loginMsg` / `#fileSelect` / 状态栏 / 包装器开关）、`waitLoginMask()`、`submitLoginForm(用户, 口令)`（派发 `submit`，回 `defaultPrevented`）、`loginThroughUI('阶段名')`（用的是当前 `activePass`）、`reloadBare()`（只刷新不登录，给登录用例用）、`loginSelfCheck(标签, 口令, 旧口令)`（Node 侧断登录开关 + 401 形状 + CORS）、`restartServerWithPassword(新口令)`（同端口重起服务并换口令）、`startRequestHeaderProbe()` / `stopRequestHeaderProbe()` / `netRequests(url)`（Network 域看实际发出去的请求头与状态码，只读不拦）。
+- 下载名与落盘：`waitDownloadFile(真名, 超时, 已存在文件名)` 按 `path.parse().name` 认文件（中文 / 空格 / 分号都能对上，也躲开 Chrome 的 `xxx (1).json` 另存），配合 `Browser.downloadWillBegin` 事件用；用例 13 里的 `exportWithHeaderRewrite(mode, 稿件, 按钮, 期望名)` 会在 Response 阶段改写导出响应头（`drop` 剥掉 `Content-Disposition`、`ascii` 只留 ASCII 兜底名）再点按钮。
+- 抓一闪而过的状态栏文案：`startStatusRecorder()` 挂 `#status` 的 MutationObserver，`waitStatusEntry('前缀')` 在变更记录里等，超时把整条记录打进失败信息（「已登录」「已导出 …」都会被后面的 `setStatus` 顶掉，事后读 `#status` 必然偶发漏）。
 - 要跨用例带数据（比如标注 id）就用 `global.__e2e = Object.assign({}, global.__e2e, { annId })`；下游用例缺数据时应当显式「依赖用例 N」而不是崩在半路。
 - 夹具在 `e2e/fixtures.cjs`：正文别放会被 Markdown 拆碎的 inline 语法，保证「段落 = 一个文本节点」，选区偏移才稳。
 - 发现但不修的问题往 `observations.push('…')` 里记一行，会打在报告里。
@@ -106,5 +159,12 @@ node e2e/run.cjs
   `JE_E2E_DEBUG_HANDLES=1` 时再打句柄清单；CI 里默认开着）。CI 的 `e2e` job 另有 `timeout-minutes: 12` 兜底。
   以前的写法是 `process.kill(-pid, 'SIGKILL')` 但没有 `detached`，子进程不是组长 → `ESRCH`，日志里那句
   「杀进程失败 kill ESRCH」就是它。
-- 用例之间有先后（3→4→5→6→7→8 共用同一条标注，9→10 共用编辑区），单独跑某一条不支持。
+- 用例之间有先后（3→4→5→6→7→8 共用同一条标注，9→10 共用编辑区，12 在 `concurrent.md` 上留的那 1 条外部标注是 13④ 落盘内容比对的前提，15 收尾的登录态是 16 的前置），单独跑某一条不支持。
+- 登录态是**每一遍、每一次刷新之后**单独建立的：就绪阶段（用例循环之前）登录一次；用例 6 与 11 里的 `reloadApp()` 会重新走一遍遮罩登录；用例 15 用 `reloadBare()` 留在未登录态自己控制节奏。第二遍跑不依赖第一遍留下的任何东西（浏览器 profile 也是每遍新建的临时目录）。
+- 导出下载的证据只有两条：`Browser.downloadWillBegin` 事件（文件名 / `blob:` URL）与临时下载目录里真的出现文件。两条都拿不到时才降级成「只断状态栏文案」并记进观察记录 —— 别把用例做成自证。认文件一律按 `path.parse(f).name`，中文 / 空格 / 分号才靠得住（`第一章 稿件.annotations.json` 与 `第一章 稿件.reviewed.md` 共享同一段主干，整名前缀匹配会互相认错）；同名文件已存在时 Chrome 会另存成 `xxx (1).json`，所以 `waitDownloadFile` 要传「点按钮之前目录里已有的文件名」。
+- 导出 MD 的头注释里嵌了秒级 `time:` 水印，同一份稿件两次导出的字节不会一样（跨秒就不同），比对要先归一化；JSON 没有水印，按全等比。
+- 夹具里有 `we;ird.md` 与 `第一章 稿件.md`：分号和中文在 Windows 文件名里都合法，专门用来钉「导出下载名」这条链路（服务端发 `filename="<ASCII 兜底>"` + `filename*=UTF-8''<真名>` 两份，前端优先取后者）。凡是断 `#fileSelect` 名单 / 数量的地方用 `fixtures.sortedPaths()`，别写死份数。
+- 服务端现在只对导航请求发 `WWW-Authenticate`，所以页内 401 能正常回到 JS（见上面「401 的形状」）；`api()` 的 401 → `requireLoginNow()` 兜底由用例 16 的凭据轮换覆盖。要注意状态栏会被调用方的错误分支顶一下，断这种瞬时文案只能靠 `startStatusRecorder()` 的变更记录。
+- CDP 字段命名在不同 Chrome 版本会变：`Fetch.requestPaused` 新版给 `responseStatusCode`（旧版 `responseCode`）、`responseHeaders` 新版是 `[{name,value}]` 数组（旧版是对象）、Response 阶段不带 `responseBody`（要另发一次 `Fetch.getResponseBody`）。改写响应头的地方（用例 13④）已经把这几种都兜住了。
+- 用例 16 会在跑测中途重起服务并换口令：全局 `activePass` 之后指向第二个口令，Node 侧自检、页内包装器 b64、`loginThroughUI` 都跟着它走，别让后面的用例挂在旧凭据上。收尾杀的是重起后的那个 PID。
 - 「首屏就绪」和「选区 → 标注条」都用轮询 + 重放兜底；偶发的「标注条在第 2 次选区派发后才出现」会被记进观察记录，不影响判定。
