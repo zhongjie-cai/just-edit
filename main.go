@@ -28,7 +28,7 @@ const (
 
 var (
 	rootDir   string
-	version   = "1.2.1"
+	version   = "1.2.0"
 	isGitRepo bool
 )
 

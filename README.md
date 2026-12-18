@@ -127,30 +127,30 @@ login required (HTTP Basic, user=编辑, 用户名来自 flag, 口令来自 env 
 所以版本号只需要在 `main.go` 一处维护。本机编译同理：`go build -ldflags "-X main.version=1.2.3" .`。
 
 ```bash
-docker build --build-arg VERSION=1.2.1 -t just-edit:1.2.1 .
+docker build --build-arg VERSION=1.2.0 -t just-edit:1.2.0 .
 # 想让版本号跟着 tag 走：docker build --build-arg VERSION="$(git describe --tags --always)" -t just-edit .
 
 # 常规跑法：稿件目录挂到 /opt/data，启动参数直接追加在镜像名后面
 docker run -d --name just-edit -p 8080:8080 \
-  -v /srv/books:/opt/data just-edit:1.2.1 -root /opt/data -addr 0.0.0.0:8080
+  -v /srv/books:/opt/data just-edit:1.2.0 -root /opt/data -addr 0.0.0.0:8080
 
 # 等价的另一种写法：用环境变量配置（命令行参数优先级更高）
 docker run -d --name just-edit -p 9090:9090 \
   -e JUST_EDIT_ROOT=/opt/data -e JUST_EDIT_ADDR=0.0.0.0:9090 \
-  -v /srv/books:/opt/data just-edit:1.2.1
+  -v /srv/books:/opt/data just-edit:1.2.0
 
 # 想让私有远端免手工登录，可在启动时预置凭据（只进进程内存，不落盘）
 docker run -d --name just-edit -p 8080:8080 \
   -e JUST_EDIT_GIT_USER=octocat -e JUST_EDIT_GIT_PASS=ghp_xxxxx -e JUST_EDIT_GIT_HOST=github.com \
-  -v /srv/books:/opt/data just-edit:1.2.1
+  -v /srv/books:/opt/data just-edit:1.2.0
 
 # 顺带把 frp 隧道也带进容器：frpc 配置只读挂进来（镜像里已带 frpc）
 docker run -d --name just-edit -p 8080:8080 \
   -v /srv/books:/opt/data -v /srv/frp/frpc.toml:/opt/frpc.toml:ro \
-  just-edit:1.2.1 -root /opt/data -addr 0.0.0.0:8080 -frpc-config /opt/frpc.toml
+  just-edit:1.2.0 -root /opt/data -addr 0.0.0.0:8080 -frpc-config /opt/frpc.toml
 
 # 离线分发：导出镜像归档，换机器用 docker load 读入
-docker save -o just-edit.v1.2.1.tar just-edit:1.2.1
+docker save -o just-edit.v1.2.0.tar just-edit:1.2.0
 ```
 
 务必用卷挂载 `-v` 到 `/opt/data`，否则稿件与标注会随容器销毁而丢失。
@@ -167,7 +167,7 @@ To add an exception for this directory, call:
 	git config --global --add safe.directory /opt/data
 ```
 
-从 **v1.2.1** 起本程序自己处理这件事：每条 git 命令都自带 `-c safe.directory=<-root 的绝对路径>`；
+从 **v1.2.0** 起本程序自己处理这件事：每条 git 命令都自带 `-c safe.directory=<-root 的绝对路径>`；
 如果 `-root` 在某仓库的子目录里、git 点的是上层那个工作树根，就按**它自己报出的那个路径**再补一条并重试一次（日志里会写明）。
 刻意**不用** `safe.directory=*` —— 那等于把这条保护整个关掉。
 
@@ -176,7 +176,7 @@ To add an exception for this directory, call:
 ```bash
 # 先看卷属主：ls -ln /srv/books 取那个 uid:gid
 docker run -d --name just-edit -p 8080:8080 --user 1023:100 \
-  -v /srv/books:/opt/data just-edit:1.2.1 -root /opt/data
+  -v /srv/books:/opt/data just-edit:1.2.0 -root /opt/data
 ```
 
 ## 登录

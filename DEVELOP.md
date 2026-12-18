@@ -13,17 +13,17 @@ Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本�
 所以不会出现「镜像 tag 写 1.4.0、二进制里印的还是 1.3.0」。临时换版本号用 `-Version` / `-V`
 （脚本会提醒它与 `main.go` 不一致，且不会去改源码）。
 
-| 目标     | 做什么                                       | 产物                                        |
-| -------- | -------------------------------------------- | ------------------------------------------- |
-| `check`  | `gofmt -l` 有无未格式化文件 + `go vet ./...` | —                                           |
-| `test`   | 单元测试 + 语句覆盖率（自动带 `-gcflags=all=-l`） | `coverage.out`（已 gitignore）             |
-| `jstest` | 前端 JS 自测（`node --test jsunit/*.test.cjs`） | —                                            |
-| `e2e`    | 浏览器端到端（`node e2e/run.cjs`，无头 Chrome/Edge） | —（临时目录跑完自动清理）                |
-| `local`  | 按当前平台编译                               | `dist/just-edit-v<版本>-<goos>-<goarch>`    |
-| `linux`  | `CGO_ENABLED=0` 交叉编译 linux/amd64         | `dist/just-edit-v<版本>-linux-amd64`        |
-| `docker` | `docker build --build-arg VERSION=…`         | 镜像 `just-edit:<版本>`                     |
-| `save`   | `docker save`（本地没这个镜像时先构建）      | `dist/just-edit.v<版本>.tar`                |
-| `all`    | check + test + local + linux + docker + save（不给目标时就是它；不含 `e2e`，它要本机有浏览器） |             |
+| 目标     | 做什么                                                                                         | 产物                                     |
+| -------- | ---------------------------------------------------------------------------------------------- | ---------------------------------------- |
+| `check`  | `gofmt -l` 有无未格式化文件 + `go vet ./...`                                                   | —                                        |
+| `test`   | 单元测试 + 语句覆盖率（自动带 `-gcflags=all=-l`）                                              | `coverage.out`（已 gitignore）           |
+| `jstest` | 前端 JS 自测（`node --test jsunit/*.test.cjs`）                                                | —                                        |
+| `e2e`    | 浏览器端到端（`node e2e/run.cjs`，无头 Chrome/Edge）                                           | —（临时目录跑完自动清理）                |
+| `local`  | 按当前平台编译                                                                                 | `dist/just-edit-v<版本>-<goos>-<goarch>` |
+| `linux`  | `CGO_ENABLED=0` 交叉编译 linux/amd64                                                           | `dist/just-edit-v<版本>-linux-amd64`     |
+| `docker` | `docker build --build-arg VERSION=…`                                                           | 镜像 `just-edit:<版本>`                  |
+| `save`   | `docker save`（本地没这个镜像时先构建）                                                        | `dist/just-edit.v<版本>.tar`             |
+| `all`    | check + test + local + linux + docker + save（不给目标时就是它；不含 `e2e`，它要本机有浏览器） |                                          |
 
 ```powershell
 .\build.ps1                                       # check + test + local + linux + docker + save
@@ -31,7 +31,7 @@ Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本�
 .\build.ps1 -Target jstest                        # 只跑前端 JS 自测（纯 Node，不开浏览器）
 .\build.ps1 -Target e2e                           # 只跑浏览器端到端（本机要有 Chrome/Edge）
 .\build.ps1 -Target check,linux                   # 只做检查与编译
-.\build.ps1 -Target docker,save -Version 1.2.1 -Image registry.example.com/just-edit
+.\build.ps1 -Target docker,save -Version 1.2.0 -Image registry.example.com/just-edit
 .\build.ps1 -Target docker,save -DryRun           # 干跑：只打印将要执行的命令
 ```
 
@@ -41,7 +41,7 @@ Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本�
 ./build.sh jstest                                 # 只跑前端 JS 自测（纯 Node，不开浏览器）
 ./build.sh e2e                                    # 只跑浏览器端到端（本机要有 Chrome/Chromium）
 ./build.sh check linux                            # 只做检查与交叉编译
-./build.sh docker save -V 1.2.1 -i registry.example.com/just-edit
+./build.sh docker save -V 1.2.0 -i registry.example.com/just-edit
 ./build.sh -n docker save                         # 干跑
 ```
 
@@ -94,6 +94,7 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
   `gomocker.GeneralSideEffect` / `gomocker.ParamSideEffect` 在桩里做副作用或把参数取出来断言。
   每段必须以 `Once()` / `Twice()` / `Times(n)` 或 `NotCalled()` 收尾，否则下一个 `Mock/Stub` 直接 Fatalf；
   同一个函数不要混用 `Mock` 与 `Stub`。变参函数用 `Mock` 时，`Expects` 要按展开后的实际参数逐个写。
+
 - **写用例的几条硬规矩**（新增用例照做）：不用 `t.Parallel()`（打桩改的是进程内机器码，必须串行）；
   改过 `rootDir` / `isGitRepo` / `gitCredStore` / frpc 状态等包级变量的用例用 `t.Cleanup` 还原；
   临时目录用 `t.TempDir()`、环境变量用 `t.Setenv()`、handler 用 `httptest.NewRecorder()` + `httptest.NewRequest()`；
