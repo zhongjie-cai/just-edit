@@ -1,0 +1,41 @@
+# 行尾统一：仓库里存 LF，签出也给 LF。
+#
+# 为什么必须写这个：GitHub 的 windows-latest runner 上 git 的 core.autocrlf=true，
+# actions/checkout 会把文本文件签成 CRLF；Go 的 gofmt 认为 CRLF 文件「格式不对」，
+# 于是 CI 里 `gofmt -l .` 会把 20 个 .go 全列出来而判红（Linux runner 上是 LF，所以只有一边红）。
+# 用 .gitattributes 显式锁死，跨平台签出得到的就是同一份字节。
+
+# 默认：由 git 自己判定文本/二进制，文本一律 LF 签出
+* text=auto eol=lf
+
+# 源码与配置显式声明，免得将来加奇怪扩展名时又被猜错
+*.go        text eol=lf
+*.tmpl      text eol=lf
+*.js        text eol=lf
+*.cjs       text eol=lf
+*.json      text eol=lf
+*.css       text eol=lf
+*.html      text eol=lf
+*.md        text eol=lf
+*.yaml      text eol=lf
+*.yml       text eol=lf
+*.toml      text eol=lf
+*.sh        text eol=lf
+*.ps1       text eol=lf
+.gitignore  text eol=lf
+Dockerfile  text eol=lf
+
+# sh 脚本必须是 LF：带 CRLF 的 build.sh 在 Linux 上会因为 `#!/usr/bin/env bash\r` 起不来。
+# （可执行位不靠各机器的 git 配置，用 `git update-index --chmod=+x build.sh` 记在索引里。）
+
+# 二进制：绝不让 git 动字节
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.ico  binary
+*.tar  binary
+*.gz   binary
+*.exe  binary
+*.dll  binary
+frpc.exe binary

@@ -17,6 +17,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # 文本一律 LF（规则在 .gitattributes）。windows-latest 的 git 默认 core.autocrlf=true，
+      # 一旦签出成 CRLF，gofmt 会把所有 .go 都报成「未格式化」，看着像代码问题其实是签出问题。
+      # 这一步先跑，是为了把这种情况说清楚，而不是丢一屏 gofmt 名单。
+      - name: 行尾检查（防 CRLF 混进工作区）
+        shell: bash
+        run: |
+          if git grep -Il $'\r' -- . ; then
+            echo '上面这些文件里含 CR：文本文件必须按 LF 签出（见 .gitattributes）'
+            exit 1
+          fi
+          echo '行尾检查通过：工作区内没有 CRLF'
+
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
