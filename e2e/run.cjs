@@ -51,6 +51,19 @@ let profileDir = '';
 let downloadDir = '';
 let exePath = '';
 let browserBin = '';
+let coverageOn = false; // Profiler.startPreciseCoverage 是否开成功
+const covStore = {};    // 文件名 -> { src, hits:每字符命中次数 }，逐条用例累积
+
+// JS_COV_FLOORS：浏览器层的行覆盖率下限（口径与 jsunit/coverage.cjs 一致：只统计有内容的行）。
+// 本机实测：app.js 66.76%、annotations.js 93.58%、markdown.js 97.08%；下限取实测往下留 4~7 个点，
+// 目的不是数字好看，而是「有人把用例删了 / 用例被跳过 / 界面改版后点不到了」时会变红。
+// app.js 剩下的三百多行是 git 各弹窗、上传、frp 状态面板、上一个/下一个稿件这些没被点到的路径。
+// 想抬数字就往 run.cjs 里加用例；确认是有意少点了哪块，就同步改这里并写清原因。
+const JS_COV_FLOORS = {
+  'app.js': 60,
+  'annotations.js': 90,
+  'markdown.js': 95
+};
 
 const problems = []; // { c: 用例名, kind: 'console.error'|'console.warning'|'exception', text }
 const dialogLog = []; // { c, type, message, accept, promptText }
@@ -367,6 +380,16 @@ async function startBrowser() {
 async function attachPageInstrumentation() {
   await page.send('Page.enable');
   await page.send('Runtime.enable');
+  // V8 精确覆盖率：导航前就开，跑完在收尾前取。
+  // 这是 JS 侧唯一能覆盖到 app.js 的地方（jsunit 那层只碰得到不依赖 DOM 的纯逻辑）。
+  // 用 Profiler 而不是 Coverage：无头 page target 上不认 Coverage.enable。
+  try {
+    await page.send('Profiler.enable');
+    await page.send('Profiler.startPreciseCoverage', { callCount: true, detailed: true });
+    coverageOn = true;
+  } catch (e) {
+    observations.push('Profiler.startPreciseCoverage 不可用，跳过 JS 覆盖率统计：' + e.message);
+  }
   // headless 起手的页往往是「未聚焦」的，第一次程序化 setSelectionRange / addRange
   // 有可能不派发 selectionchange（真实用户用鼠标拖选时页面一定是聚焦的）。
   // 这里把页强制成聚焦态，选区用例才稳定；不支持就退回「重放选区」的兜底。
@@ -1073,6 +1096,143 @@ testCase(15, '全程零 console 错误 / 零未捕获异常', async function () 
   assertEq(bad.length, 0, '未捕获异常不为 0：' + clip(fmt(bad), 600));
 });
 
+// ---------------- JS 覆盖率（浏览器侧，V8 精确覆盖率）----------------
+
+// 把 Profiler.takePreciseCoverage 的结果按文件累积到 covStore。
+// 每跑完一条用例就取一次：Page.reload 之后旧脚本实例会被丢掉，只取最后一次会漏掉
+// 刷新之前执行过的代码（app.js 里的 editAnnotation 就是这么被算成未覆盖的）。
+async function harvestCoverage() {
+  if (!coverageOn) return 'Profiler 覆盖率未开启';
+  let prof;
+  try {
+    prof = await page.send('Profiler.takePreciseCoverage', {}, 20000);
+  } catch (e) {
+    return '取 JS 覆盖率失败：' + e.message;
+  }
+  for (const entry of (prof.result || [])) {
+    const raw = String(entry.url || entry.scriptURL || '');
+    const m = raw.match(/\/js\/([A-Za-z0-9_.-]+\.js)/);
+    if (!m) continue;
+    const name = m[1];
+    const srcPath = path.resolve(__dirname, '..', 'static', 'js', name);
+    if (!fs.existsSync(srcPath)) continue; // 服务端发的也许与仓库版本不同，找不到就不算
+    const src = fs.readFileSync(srcPath, 'utf8');
+    const len = src.length;
+    if (!covStore[name]) covStore[name] = { src: src, hits: new Int32Array(len).fill(-1) };
+    const rec = covStore[name];
+    const ranges = [];
+    for (const fn of (entry.functions || [])) for (const r of fn.ranges) ranges.push(r);
+    ranges.sort(function (a, b) { return a.startOffset - b.startOffset || b.endOffset - a.endOffset; });
+    const painted = new Int32Array(len).fill(-1);
+    for (const r of ranges) {
+      const s = Math.max(0, Math.min(len, r.startOffset));
+      const e = Math.max(0, Math.min(len, r.endOffset));
+      for (let i = s; i < e; i++) painted[i] = r.count;
+    }
+    for (let i = 0; i < len; i++) {
+      if (painted[i] > 0 || rec.hits[i] <= 0) rec.hits[i] = Math.max(rec.hits[i], painted[i]);
+    }
+  }
+  return null;
+}
+
+// 由 covStore 算出每个文件的行覆盖率（口径与 jsunit/coverage.cjs 一致：
+// 只统计有内容的行；空行没有可判定的字符，不进分母）。
+function jsCoverageRows() {
+  const rows = [];
+  for (const name of Object.keys(covStore).sort()) {
+    const rec = covStore[name];
+    const lines = rec.src.split('\n');
+    let off = 0;
+    let counted = 0;
+    let hitLines = 0;
+    const uncovered = [];
+    for (let ln = 0; ln < lines.length; ln++) {
+      const start = off;
+      const end = off + lines[ln].length;
+      off = end + 1;
+      if (lines[ln].trim() === '') continue;
+      counted++;
+      let hit = false;
+      for (let i = start; i < end; i++) {
+        if (rec.hits[i] > 0) { hit = true; break; }
+      }
+      if (hit) hitLines++; else uncovered.push(ln + 1);
+    }
+    rows.push({
+      file: name,
+      lines: Number((hitLines * 100 / counted).toFixed(2)),
+      coveredLines: hitLines,
+      countedLines: counted,
+      uncoveredLines: uncovered
+    });
+  }
+  return rows;
+}
+
+async function jsCoverageReport() {
+  if (!coverageOn) return ['Profiler 覆盖率未开启，本轮没有 JS 覆盖率数据'];
+  const harvestErr = await harvestCoverage();
+  if (harvestErr) return [harvestErr];
+  const rows = jsCoverageRows();
+  if (!rows.length) {
+    return ['覆盖率数据里没有 /js/*.js 的脚本条目'];
+  }
+
+  // 与 jsunit 层（coverage-js.json，由 build.ps1/build.sh 的 jstest 目标产出）合并：
+  // 一行只要任意一层执行到过就算覆盖，所以合并后的未覆盖行 = 两层未覆盖行的交集。
+  const unitFile = path.resolve(__dirname, '..', 'coverage-js.json');
+  let unit = {};
+  if (fs.existsSync(unitFile)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(unitFile, 'utf8'));
+      unit = parsed.files || {};
+    } catch (e) {
+      observations.push('读 coverage-js.json 失败，只报浏览器层：' + e.message);
+      unit = {};
+    }
+  } else {
+    observations.push('没找到 coverage-js.json（先跑 build.ps1 -Target jstest 就能合并 JS 两层覆盖率）');
+  }
+
+  for (const r of rows) {
+    const u = unit[r.file];
+    if (!u || !Array.isArray(u.uncoveredLines)) { r.combined = r.lines; continue; }
+    const set = new Set(u.uncoveredLines);
+    const both = r.uncoveredLines.filter(function (ln) { return set.has(ln); });
+    r.combined = Number(((r.countedLines - both.length) * 100 / r.countedLines).toFixed(2));
+    r.uncoveredByBoth = both;
+  }
+
+  console.log('');
+  console.log('JS 覆盖率（来源：本轮 e2e 真实操作，V8 精确覆盖率按行聚合；合计列并入 jsunit 层）');
+  console.log('文件                浏览器 %    合计 %   已覆盖/统计行   未覆盖行数');
+  for (const r of rows) {
+    console.log(r.file.padEnd(20) + ' ' + String(r.lines.toFixed(2)).padStart(8) + ' ' +
+      String(r.combined.toFixed(2)).padStart(8) + '   ' +
+      (r.coveredLines + '/' + r.countedLines).padStart(14) + '   ' + r.uncoveredLines.length);
+  }
+  try {
+    const out = path.resolve(__dirname, '..', 'coverage-js-browser.json');
+    fs.writeFileSync(out, JSON.stringify({ generatedBy: 'e2e/run.cjs', files: rows }, null, 2));
+    console.log('明细已写出：' + out + '（含每份文件的未覆盖行号）');
+  } catch (e) {
+    console.log('写 coverage-js-browser.json 失败：' + e.message);
+  }
+
+  const bad = [];
+  for (const name of Object.keys(JS_COV_FLOORS)) {
+    const row = rows.filter(function (r) { return r.file === name; })[0];
+    if (!row) { bad.push(name + ' 没出现在覆盖率数据里'); continue; }
+    if (row.lines < JS_COV_FLOORS[name]) {
+      bad.push(name + ' 行覆盖 ' + row.lines.toFixed(2) + '% < 下限 ' + JS_COV_FLOORS[name] + '%');
+    }
+  }
+  if (bad.length) console.log('JS 覆盖率未达标：\n  - ' + bad.join('\n  - '));
+  else console.log('JS 覆盖率下限检查通过。');
+  return bad;
+}
+
 // ---------------- 主流程 ----------------
 function pickBrowser() {
   const env = process.env.JE_E2E_BROWSER; // 想指定 / 强制某个浏览器时用这个（见 e2e/README.md）
@@ -1164,6 +1324,12 @@ async function main() {
     } else {
       console.log('[PASS] ' + c.num + '. ' + c.title);
     }
+    // 每条用例后取一次覆盖率并累积：刷新页面前执行过的代码只存在于旧脚本实例里，
+    // 等到最后一次性取会漏掉它们。
+    if (coverageOn) {
+      const covErr = await harvestCoverage();
+      if (covErr) observations.push(covErr);
+    }
   }
 
   console.log('');
@@ -1180,11 +1346,14 @@ async function main() {
   console.log('===== 汇总：' + CASES.length + ' 个用例，PASS ' + (CASES.length - failures.length) + '，FAIL ' + failures.length +
     (failures.length ? '（失败编号：' + failures.join(', ') + '）' : '') + ' =====');
 
+  // 覆盖率要在关掉浏览器前取（takePreciseCoverage 走的是 page target）
+  const jsCovBad = await jsCoverageReport();
+
   const clean = await cleanup();
   console.log('收尾：' + (clean.killed.length ? '已断开 CDP 并杀掉 ' + clean.killed.join('、') : '无子进程可杀'));
   if (clean.notes.length) console.log('收尾备注：' + clean.notes.join(' | '));
   console.log('耗时    : ' + ((Date.now() - startedAt) / 1000).toFixed(1) + ' 秒');
-  process.exitCode = failures.length ? 1 : 0;
+  process.exitCode = (failures.length || jsCovBad.length) ? 1 : 0;
 }
 
 main().catch(async function (e) {

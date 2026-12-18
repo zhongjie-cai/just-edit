@@ -98,10 +98,17 @@ if (Want 'test') {
 
 if (Want 'jstest') {
   # 前端 JS 自测：只用 Node 内置的 test runner（node:test），零 npm 依赖。
+  # NODE_V8_COVERAGE 让每个测试进程把 V8 精确覆盖率落盘，coverage.cjs 再按行聚合并卡下限。
   if (-not $DryRun -and -not (Get-Command node -ErrorAction SilentlyContinue)) {
     Write-Host '没找到 node 命令（jstest 需要 Node ≥ 20）' -ForegroundColor Red; exit 1
   }
-  Step 'node' @('--test', 'jsunit/markdown.test.cjs', 'jsunit/annotations.test.cjs')
+  $env:NODE_V8_COVERAGE = 'coverage-js-raw'
+  try {
+    Step 'node' @('--test', '--experimental-test-coverage', 'jsunit/markdown.test.cjs', 'jsunit/annotations.test.cjs')
+    if (-not $DryRun) { Step 'node' @('jsunit/coverage.cjs', 'coverage-js-raw', '--write') }
+  } finally {
+    Remove-Item Env:NODE_V8_COVERAGE -ErrorAction SilentlyContinue
+  }
 }
 
 if (Want 'e2e') {

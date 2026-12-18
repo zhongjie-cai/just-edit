@@ -12,6 +12,24 @@ node --test "jsunit/*.test.cjs"   # Node ≥ 22 支持 glob 写法
 ./build.sh jstest
 ```
 
+## 覆盖率（自动生成 + 卡下限）
+
+```powershell
+# 一步到位（build.ps1 / build.sh 的 jstest 目标就是这么做的）
+$env:NODE_V8_COVERAGE = 'coverage-js-raw'
+node --test --experimental-test-coverage jsunit/markdown.test.cjs jsunit/annotations.test.cjs
+node jsunit/coverage.cjs coverage-js-raw --write     # 聚合 + 下限检查，低于下限退出码非 0
+```
+
+`coverage.cjs` 读的是 V8 精确覆盖率原始数据，按「行」重新聚合：口径是**只统计有内容的行**，
+一行只要有任何字符落在 `count>0` 的最内层执行区间里就算覆盖。本机实测 `markdown.js` 行 / 函数都是 100%，
+`annotations.js` 行 33.94%（未覆盖的就是 `textNodes` / `absOffset` / `rangeFromSelection` / `wrapRange`
+这些 DOM 路径，由 `e2e/` 浏览器层补到 100%）。产物 `coverage-js.json` 已 gitignore，
+`e2e/run.cjs` 会读它并给出两层合并后的「合计」列。
+
+下限写在 `coverage.cjs` 顶部的 `FLOORS` 里。加用例把数字抬上去之后，记得同步把下限提上去——
+它的价值是「删用例 / 跳过用例时会变红」，不是数字好看。
+
 ## 这一层测什么
 
 只测**纯字符串进、纯字符串出**的规则：

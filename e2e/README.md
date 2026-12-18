@@ -63,6 +63,23 @@ node e2e/run.cjs
 | 14 | 渲染安全与稿件内跳转：`unsafe.md` 里的 `javascript:` / `data:` / `vbscript:` 链接与图片**不生成锚点/图片**，按字面文本显示；正常外链仍是 `target=_blank rel=noopener`、相对链接带 `data-md-link`，点它就地切稿件（`#docTitle` 变 `ch01.md`），不去请求服务上不存在的 URL |
 | 15 | 全程 console error/warning 与未捕获异常累计为 0 |
 
+## JS 覆盖率（顺带产出）
+
+跑完 15 条用例后会多出一张表：`static/js` 每个文件在**这轮真实操作**下被执行到的行占比，
+数据来自 CDP 的 `Profiler.startPreciseCoverage` / `takePreciseCoverage`（不是 Coverage 域，
+无头 page target 不认 `Coverage.enable`）。要点：
+
+- **每条用例之后取一次**并累积：`Page.reload` 之后旧脚本实例会被丢掉，只在最后取一次会漏掉刷新前跑过的代码
+  （曾经因此把 `editAnnotation` 算成未覆盖，app.js 少报十个点）。
+- 行口径与 `jsunit/coverage.cjs` 一致：只统计有内容的行，空行不进分母；未覆盖行号写进
+  `coverage-js-browser.json`（已 gitignore）。
+- 若同目录下有 `coverage-js.json`（先跑 `build.ps1 -Target jstest` 就会生成），表里会多一列「合计」，
+  算法是任一层执行到过即算覆盖（合并后 `markdown.js` 与 `annotations.js` 都是 100%）。
+- 下限写在 `run.cjs` 顶部的 `JS_COV_FLOORS`（本机实测 app.js 66.76% / annotations.js 93.58% / markdown.js 97.08%，
+  下限各留 4~7 个点）。不达标整条命令退出码非 0，CI 的 `e2e` job 会因此变红。
+- app.js 剩下没覆盖的三百多行是 git 各弹窗、上传、frp 状态面板、上一个/下一个稿件这些没点到的路径；
+  要抬数字就加用例。
+
 ## 怎么加用例
 
 在 `e2e/run.cjs` 里追加一段 `testCase(num, '标题', async function () { ... })` 就自动进队列（编号连续、按声明顺序跑）。可用的现成工具：

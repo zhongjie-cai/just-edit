@@ -254,8 +254,17 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
   转义、链接分类与危险协议白名单、行内代码不被二次解析、`renderAnnotations` 对畸形 `range` 的容忍、
   `textLength` 的 UTF-16 码元口径（标注偏移的定义本身）。这一层同样**零 npm 依赖**（不引 jsdom）：
   需要真 DOM / 真选区的行为不在这里测，交给 e2e，免得用假 DOM 自证。
+- **JS 覆盖率也是自动生成的**，两个来源、同一口径（只统计有内容的行；空行不进分母）：
+  `build.ps1 -Target jstest`（`./build.sh jstest`）除了跑用例，还会带上 `NODE_V8_COVERAGE`，
+  然后由 `jsunit/coverage.cjs` 把 V8 精确覆盖率按行聚合、打印表并**卡下限**（低于下限这一步就失败），
+  同时写出 `coverage-js.json`；`node e2e/run.cjs` 跑完后用 CDP 的 `Profiler.takePreciseCoverage`
+  给出真实操作下 `static/js` 各文件的行覆盖率，并把 `coverage-js.json` 并进「合计」列
+  （一行只要任一层执行到过就算覆盖），写出 `coverage-js-browser.json`（两个 JSON 都已 gitignore）。
+  本机实测：**markdown.js 100.00%、annotations.js 100.00%**（jsunit 33.94% ∪ 浏览器 93.58%）、
+  `app.js 66.76%`（剩下约 365 行是 git 各弹窗、上传、frp 状态面板、上一个/下一个稿件这些没点到的路径）。
+  下限写在 `jsunit/coverage.cjs` 与 `e2e/run.cjs` 里，加用例抬高了数字就顺手把下限也提上去。
 - CI：`.github/workflows/ci.yaml` 在 `ubuntu-latest` 与 `windows-latest` 各跑一遍
-  `gofmt -l` + `go vet` + `node --check static/js/*.js` + `node --test jsunit/*.test.cjs` +
+  `gofmt -l` + `go vet` + `node --check static/js/*.js` + `node --test jsunit/*.test.cjs`（带覆盖率下限检查）+
   `go test -count=1 -gcflags=all=-l`，
   把覆盖率写进 step summary 并列出所有非 100.0% 的函数，闸门要求整包 = 100.0%（两个平台都是）。
 - **浏览器端端到端测试**（`e2e/`）：`node e2e/run.cjs` 自己起一份真 `just-edit` 二进制（临时稿件目录）
@@ -290,7 +299,8 @@ just-edit/                 全部 .go 都在同一个 package main，按职责�
                            api_helpers_test.go 用真 HTTP 打真路由表；集成层：integration_test.go 跨模块场景。
                            全部用 gomocker v2 打桩，见「测试与覆盖率」
   jsunit/                    前端 JS 自测：load.cjs（用 node:vm 把浏览器脚本装进空 window）、
-                             markdown.test.cjs / annotations.test.cjs（node --test，零 npm 依赖）
+                             markdown.test.cjs / annotations.test.cjs（node --test，零 npm 依赖）、
+                             coverage.cjs（把 NODE_V8_COVERAGE 聚合成行覆盖率并卡下限）
   e2e/                       浏览器端到端：run.cjs（入口 + 15 条用例，走 CDP）、cdp.cjs（CDP 客户端与
                              端口 / 进程工具）、fixtures.cjs（夹具稿件）、README.md（怎么跑、怎么加用例）
   .github/workflows/       ci.yaml：ubuntu + windows 跑 gofmt / vet / node --check / node --test jsunit /

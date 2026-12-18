@@ -42,9 +42,13 @@ jobs:
           for f in static/js/*.js; do node --check "$f"; done
 
       # JS 自测层：Node 内置 test runner，把 static/js 的纯逻辑装进 vm 里断言（零 npm 依赖）。
-      - name: front-end JS unit tests
+      # 顺带产出 V8 精确覆盖率并按行聚合，低于 jsunit/coverage.cjs 里写的下限时这一步就红。
+      - name: front-end JS unit tests + coverage
         shell: bash
-        run: node --test jsunit/*.test.cjs
+        run: |
+          export NODE_V8_COVERAGE=coverage-js-raw
+          node --test --experimental-test-coverage jsunit/*.test.cjs
+          node jsunit/coverage.cjs coverage-js-raw --write
 
       - name: unit + API contract tests
         shell: bash
@@ -70,7 +74,9 @@ jobs:
         if: always()
         with:
           name: coverage-${{ matrix.os }}
-          path: coverage.out
+          path: |
+            coverage.out
+            coverage-js.json
           if-no-files-found: ignore
 
   # 浏览器端到端：真 just-edit 二进制 + 无头浏览器（ubuntu 上用 runner 自带的 Chrome，
@@ -98,6 +104,14 @@ jobs:
           node --version
           go version
 
+      # 先跑一遍 JS 自测层，产出 coverage-js.json —— e2e 收尾时会把它和浏览器侧数据合并成「合计」列。
+      - name: JS unit tests (供覆盖率合并)
+        shell: bash
+        run: |
+          export NODE_V8_COVERAGE=coverage-js-raw
+          node --test jsunit/*.test.cjs
+          node jsunit/coverage.cjs coverage-js-raw --write
+
       - name: browser end-to-end
         shell: bash
         run: |
@@ -105,3 +119,10 @@ jobs:
           if node e2e/run.cjs; then exit 0; fi
           echo '第一次失败，重跑一次（无头浏览器在 CI 上偶发不稳，见 e2e/README.md）'
           node e2e/run.cjs
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: js-coverage-browser-${{ matrix.os }}
+          path: coverage-js-browser.json
+          if-no-files-found: ignore

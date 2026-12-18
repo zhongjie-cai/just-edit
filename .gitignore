@@ -18,6 +18,10 @@ coverage.txt
 coverage.xml
 *.coverprofile
 profile.cov
+# JS 覆盖率产物（jsunit/coverage.cjs 与 e2e/run.cjs 生成）
+coverage-js-raw/
+coverage-js.json
+coverage-js-browser.json
 
 # Dependency directories (remove the comment below to include it)
 # vendor/
