@@ -29,13 +29,14 @@ node e2e/run.cjs
 
 ## 跑起来是什么样
 
-1. 建临时目录（`%TEMP%\je-e2e-run-XXXX`），里面放三份夹具稿件：
-   `ch01.md`（标题 + 4 段够长的中文正文，`稿件` 一词高频出现）、`concurrent.md`（并发用例专用）、`sub/another.md`（子目录列表用例）。
+1. 建临时目录（`%TEMP%\je-e2e-run-XXXX`），里面放四份夹具稿件：
+   `ch01.md`（标题 + 4 段够长的中文正文，`稿件` 一词高频出现）、`concurrent.md`（并发用例专用）、
+   `sub/another.md`（子目录列表用例）、`unsafe.md`（写满危险协议 inline，给用例 14 的渲染安全用）。
 2. `go build` 出二进制 → `spawn` 起服务：`-root <临时稿件目录> -addr 127.0.0.1:<空闲端口>`，轮询 `/healthz` 确认就绪。
 3. `spawn` 起无头浏览器：`--headless=new --remote-debugging-port=<空闲端口> --user-data-dir=<临时目录> --no-first-run --disable-gpu --window-size=1280,900`。
 4. `GET /json/list` 找 `type=page` 的 `webSocketDebuggerUrl`，用内置 `WebSocket` 连上；`Page.enable` / `Runtime.enable`，并开 `Emulation.setFocusEmulationEnabled`（无头页起手是「未聚焦」状态，第一次程序化选区偶发不派发 `selectionchange`）。
 5. `Page.navigate` + 等 `Page.loadEventFired`，再轮询等首屏就绪（`#fileSelect` 填满 + 自动加载第一份稿件）。
-6. 全程监听 `Runtime.exceptionThrown` 与 `Runtime.consoleAPICalled`（`type=error|warning`）：**出现即所在用例失败**，用例 14 再断言累计为 0。
+6. 全程监听 `Runtime.exceptionThrown` 与 `Runtime.consoleAPICalled`（`type=error|warning`）：**出现即所在用例失败**，用例 15 再断言累计为 0。
 7. 收尾：断开 WS → `Browser.close` → 需要时 `taskkill /T /F` 杀进程树 → 杀掉 just-edit 进程 → 删临时目录（带重试）。
 
 页面操作**不依赖真实鼠标键盘事件**：一律用 `Runtime.evaluate`（`awaitPromise` + `returnByValue`）在页内造 `Range` + `getSelection().addRange()`（这就是 `selectionchange` 的真实来源），等过标注条 120ms 防抖再断言。`prompt` / `confirm` / `beforeunload` 这些原生弹窗走 CDP 的 `Page.javascriptDialogOpening` + `Page.handleJavaScriptDialog`，跑输出里会列出「原生对话框交互 N 次」。
@@ -59,7 +60,8 @@ node e2e/run.cjs
 | 11 | 主题与透明度：`#theme` = dark → `<html data-theme="dark">`、`meta color-scheme`；`#menuAlpha` = 50 → `--menu-alpha` = 0.50、`#menuAlphaVal` = `50%`、`localStorage['just-edit.menuAlpha']` = '50'；重载后仍生效，且标注条背景 alpha 变成 0.50 |
 | 12 | 乐观并发：页内 `fetch` POST `/api/annotations` 推水位（模拟别处改动）→ UI 再保存 → 状态栏「标注已被别处改动，请重新加载稿件后再编辑」，服务端里**没有**那条新标注、外部那条还在 |
 | 13 | 导出：`fetch` 两个导出 URL 断 200 + `Content-Type` + `Content-Disposition`（`ch01.annotations.json` / `ch01.reviewed.md`）；再用 `Fetch.enable` 拦下按钮导航，断言跳转地址逐字符相同（下载落到临时目录，不污染用户 Downloads） |
-| 14 | 全程 console error/warning 与未捕获异常累计为 0 |
+| 14 | 渲染安全与稿件内跳转：`unsafe.md` 里的 `javascript:` / `data:` / `vbscript:` 链接与图片**不生成锚点/图片**，按字面文本显示；正常外链仍是 `target=_blank rel=noopener`、相对链接带 `data-md-link`，点它就地切稿件（`#docTitle` 变 `ch01.md`），不去请求服务上不存在的 URL |
+| 15 | 全程 console error/warning 与未捕获异常累计为 0 |
 
 ## 怎么加用例
 

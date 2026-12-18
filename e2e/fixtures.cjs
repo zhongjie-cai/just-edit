@@ -7,8 +7,9 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-// ch01.md：标题 + 4 段中文正文（每段够长，选区落在中段也不会顶到视口外）。
-// 「稿件」一词刻意高频出现，给查找替换用例用。
+// ch01.md / concurrent.md / sub/another.md：标题 + 纯文本段落，刻意不含会被渲染器拆碎的
+// inline 语法，这样「渲染后纯文本镜像」的字符偏移与段落文本节点一一对应，选区构造才稳定。
+// 例外是 unsafe.md：它专门写危险 inline，用来钉渲染器的安全边界（见用例 15）。
 const CH01 = [
   '# 第一章 从一份旧稿件说起',
   '',
@@ -38,10 +39,22 @@ const ANOTHER = [
   ''
 ].join('\n');
 
+// UNSAFE：正文里写满危险协议写法，专门给「渲染安全」用例（e2e 用例 15）用。
+// 这些写法必须按字面文本显示，不能被渲染成可点的锚点或可加载的图片。
+const UNSAFE = [
+  '# 渲染安全用例',
+  '',
+  '危险写法一：[坏链](javascript:alert(1))。危险写法二：[数据链](data:text/html;base64,PHNjcmlwdD4=)。危险写法三：[脚本链](vbscript:msgbox(1))。危险写法四：![坏图](javascript:alert(2))。',
+  '',
+  '正常写法不该受影响：[外链](https://example.com/x) 与 [同目录稿件](ch01.md)。',
+  ''
+].join('\n');
+
 const FIXTURES = {
   'ch01.md': CH01,
   'concurrent.md': CONCURRENT,
-  'sub/another.md': ANOTHER
+  'sub/another.md': ANOTHER,
+  'unsafe.md': UNSAFE
 };
 
 // 建一个临时稿件根目录并把夹具写进去。返回 { dir, files }。
@@ -89,6 +102,7 @@ module.exports = {
   CH01: CH01,
   CONCURRENT: CONCURRENT,
   ANOTHER: ANOTHER,
+  UNSAFE: UNSAFE,
   createDocsDir: createDocsDir,
   createTempRoot: createTempRoot,
   removeTempRoot: removeTempRoot

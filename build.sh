@@ -4,6 +4,7 @@
 #   ./build.sh                      # 默认全跑：check + test + local + linux + docker + save
 #   ./build.sh check linux          # 只做代码检查 + 交叉编译 Linux 二进制
 #   ./build.sh test                 # 只跑单元测试（带 -gcflags=all=-l）与覆盖率
+#   ./build.sh jstest               # 只跑前端 JS 自测（Node 内置 test runner）
 #   ./build.sh e2e                  # 只跑浏览器端到端（本机 Chrome/Chromium，无头）
 #   ./build.sh docker save -V 1.2.0 # 指定版本号构建镜像并导出 tar
 #   ./build.sh -n docker save       # 干跑：只打印将要执行的命令
@@ -20,12 +21,13 @@ usage() {
 
   目标    check   gofmt 检查 + go vet
           test    单元测试 + 语句覆盖率（go test -gcflags=all=-l，覆盖率写 coverage.out）
+          jstest  前端 JS 自测（node --test jsunit/*.test.cjs，只用 Node 内置 test runner）
           e2e     浏览器端到端（node e2e/run.cjs，需要 Node ≥ 21 + 本机 Chrome/Chromium/Edge）
           local   当前平台二进制 -> dist/just-edit-v<版本>-<goos>-<goarch>
           linux   linux/amd64 二进制（CGO_ENABLED=0）-> dist/just-edit-v<版本>-linux-amd64
           docker  构建镜像 <镜像名>:<版本>（--build-arg VERSION 注入版本号）
           save    docker save -> dist/<镜像名基名>.v<版本>.tar（镜像不存在时先构建）
-          all     check test local linux docker save（不给目标时就是它；不含 e2e，它要本机有浏览器）
+          all     check test jstest local linux docker save（不给目标时就是它；不含 e2e，它要本机有浏览器）
   -V      覆盖版本号，默认取 main.go 里的 version
   -i      镜像名，默认 just-edit；可带 registry 前缀
   -o      输出目录，默认 dist
@@ -37,7 +39,7 @@ EOF
 TARGETS='' VERSION='' IMAGE='just-edit' OUT='dist' DRY=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    check|test|e2e|local|linux|docker|save|all) TARGETS="$TARGETS $1" ;;
+    check|test|jstest|e2e|local|linux|docker|save|all) TARGETS="$TARGETS $1" ;;
     -V|--version) VERSION=${2:-}; shift ;;
     -i|--image)   IMAGE=${2:-};   shift ;;
     -o|--out)     OUT=${2:-};     shift ;;
@@ -47,8 +49,8 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-case " $TARGETS " in *' all '*) TARGETS=' check test local linux docker save' ;; esac
-[ -n "$TARGETS" ] || TARGETS=' check test local linux docker save'
+case " $TARGETS " in *' all '*) TARGETS=' check test jstest local linux docker save' ;; esac
+[ -n "$TARGETS" ] || TARGETS=' check test jstest local linux docker save'
 
 want() { case " $TARGETS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 step() {
@@ -93,6 +95,12 @@ if want test; then
   if [ "$DRY" = 0 ] && [ -f coverage.out ]; then
     printf '整包语句覆盖率: %s\n' "$(go tool cover -func=coverage.out | tail -1)"
   fi
+fi
+
+if want jstest; then
+  # 前端 JS 自测：只用 Node 内置的 test runner（node:test），零 npm 依赖。
+  command -v node >/dev/null 2>&1 || { echo '没找到 node 命令（jstest 需要 Node ≥ 20）' >&2; exit 1; }
+  step node --test jsunit/markdown.test.cjs jsunit/annotations.test.cjs
 fi
 
 if want e2e; then

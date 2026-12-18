@@ -3,6 +3,7 @@
 #   .\build.ps1                          # 默认全跑：check + test + local + linux + docker + save
 #   .\build.ps1 -Target check,linux      # 只做代码检查 + 交叉编译 Linux 二进制
 #   .\build.ps1 -Target test             # 只跑单元测试（带 -gcflags=all=-l）与覆盖率
+#   .\build.ps1 -Target jstest           # 只跑前端 JS 自测（Node 内置 test runner）
 #   .\build.ps1 -Target e2e              # 只跑浏览器端到端（本机 Chrome/Edge，无头）
 #   .\build.ps1 -Target docker,save -Version 1.2.0
 #   .\build.ps1 -Target docker,save -DryRun   # 干跑：只打印将要执行的命令
@@ -23,16 +24,17 @@ $ErrorActionPreference = 'Stop'
 
 function Usage {
   @'
-用法: .\build.ps1 [-Target check,test,local,linux,docker,save] [-Version 版本] [-Image 镜像名] [-OutDir 目录] [-DryRun]
+用法: .\build.ps1 [-Target check,test,jstest,local,linux,docker,save] [-Version 版本] [-Image 镜像名] [-OutDir 目录] [-DryRun]
 
   -Target   check   gofmt 检查 + go vet
             test    单元测试 + 语句覆盖率（go test -gcflags=all=-l，覆盖率写 coverage.out）
+            jstest  前端 JS 自测（node --test jsunit/*.test.cjs，只用 Node 内置 test runner）
             e2e     浏览器端到端（node e2e/run.cjs，需要 Node ≥ 21 + 本机 Chrome/Chromium/Edge）
             local   当前平台二进制 -> dist/just-edit-v<版本>-<goos>-<goarch>
             linux   linux/amd64 二进制（CGO_ENABLED=0）-> dist/just-edit-v<版本>-linux-amd64
             docker  构建镜像 <镜像名>:<版本>（--build-arg VERSION 注入版本号）
             save    docker save -> dist/<镜像名基名>.v<版本>.tar（镜像不存在时先构建）
-            all     check/test/local/linux/docker/save（不含 e2e：它要本机有浏览器，打包流程里不跑）
+            all     check/test/jstest/local/linux/docker/save（不含 e2e：它要本机有浏览器，打包流程里不跑）
   -Version  覆盖版本号，默认取 main.go 里的 version
   -Image    镜像名，默认 just-edit；可带 registry 前缀
   -OutDir   输出目录，默认 dist
@@ -40,12 +42,12 @@ function Usage {
 '@ | Write-Host
 }
 
-$allowed = @('check', 'test', 'e2e', 'local', 'linux', 'docker', 'save', 'all')
+$allowed = @('check', 'test', 'jstest', 'e2e', 'local', 'linux', 'docker', 'save', 'all')
 foreach ($t in $Target) {
   if ($allowed -notcontains $t) { Write-Host "未知目标: $t" -ForegroundColor Red; Usage; exit 2 }
 }
-if ($Target -contains 'all') { $Target = @('check', 'test', 'local', 'linux', 'docker', 'save') }
-if (-not $Target) { $Target = @('check', 'test', 'local', 'linux', 'docker', 'save') }
+if ($Target -contains 'all') { $Target = @('check', 'test', 'jstest', 'local', 'linux', 'docker', 'save') }
+if (-not $Target) { $Target = @('check', 'test', 'jstest', 'local', 'linux', 'docker', 'save') }
 function Want([string]$t) { return $Target -contains $t }
 
 function Step([string]$exe, [string[]]$argv) {
@@ -92,6 +94,14 @@ if (Want 'test') {
     $cov = (& go tool cover '-func=coverage.out' | Select-Object -Last 1).Trim()
     Write-Host "整包语句覆盖率: $cov" -ForegroundColor Green
   }
+}
+
+if (Want 'jstest') {
+  # 前端 JS 自测：只用 Node 内置的 test runner（node:test），零 npm 依赖。
+  if (-not $DryRun -and -not (Get-Command node -ErrorAction SilentlyContinue)) {
+    Write-Host '没找到 node 命令（jstest 需要 Node ≥ 20）' -ForegroundColor Red; exit 1
+  }
+  Step 'node' @('--test', 'jsunit/markdown.test.cjs', 'jsunit/annotations.test.cjs')
 }
 
 if (Want 'e2e') {

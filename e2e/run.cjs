@@ -3,7 +3,7 @@
 //
 // 零第三方依赖：只用 Node 内置模块 + Node >= 21 的内置 WebSocket，直接说 Chrome DevTools Protocol。
 // 流程：go build 出被测二进制 → 起 just-edit（临时稿件目录 + 空闲端口）→ 起 headless Chrome/Edge
-// → 连 page target 的 CDP → 跑 14 个用例（每条独立 PASS/FAIL）→ 收尾杀进程、删临时目录。
+// → 连 page target 的 CDP → 跑 15 个用例（每条独立 PASS/FAIL）→ 收尾杀进程、删临时目录。
 //
 // 任何一条 FAIL 就退出码非 0。等待一律「轮询条件 + 超时」，超时给明确失败信息。
 
@@ -476,8 +476,8 @@ testCase(1, '首屏：标题 / 工具栏按钮 / 文件列表填进 #fileSelect 
   );
   assertEq(doc.title, 'Just Edit · 在线稿件编辑审阅', 'document.title 不对');
   assertEq(doc.missing.length, 0, '首屏缺少这些控件：' + doc.missing.join(','));
-  const expected = ['', 'ch01.md', 'concurrent.md', 'sub/another.md'];
-  assertEq(doc.fileOptions.join('|'), expected.join('|'), '#fileSelect 的选项不是 /api/files 那三份稿件');
+  const expected = ['', 'ch01.md', 'concurrent.md', 'sub/another.md', 'unsafe.md'];
+  assertEq(doc.fileOptions.join('|'), expected.join('|'), '#fileSelect 的选项不是 /api/files 那四份稿件');
   await jsWait(
     "return document.querySelector('#docTitle').textContent.trim() === 'ch01.md';",
     10000,
@@ -1015,7 +1015,58 @@ testCase(13, '导出：#btnExportJson / #btnExportMd 的跳转地址正确，接
   }
 });
 
-testCase(14, '全程零 console 错误 / 零未捕获异常', async function () {
+testCase(14, '渲染安全与稿件内跳转：危险协议不成锚点，相对链接就地切稿件', async function () {
+  await loadDocViaUI('unsafe.md');
+  // loadDocViaUI 只负责点「加载」，不保证预览已经换成这份稿件 —— 先等到它的内容出现再取样，
+  // 否则偶发会拿上一篇稿件的预览做断言（首轮就跑红过一次）。
+  await jsWait(
+    "return document.querySelector('#docTitle').textContent.trim() === 'unsafe.md' &&" +
+    "  document.querySelector('#preview').textContent.indexOf('危险写法一') >= 0;",
+    8000,
+    'unsafe.md 已加载并渲染进预览区'
+  );
+  const snap = await js(
+    "const pv = document.querySelector('#preview');" +
+    "const bad = pv.querySelectorAll('a[href^=\"javascript:\"], a[href^=\"data:\"], a[href^=\"vbscript:\"], img[src^=\"javascript:\"], img[src^=\"data:\"]');" +
+    "const anchors = Array.from(pv.querySelectorAll('a')).map(function (a) {" +
+    "  return { href: a.getAttribute('href'), target: a.getAttribute('target'), rel: a.getAttribute('rel'), md: a.getAttribute('data-md-link') || '' };" +
+    "});" +
+    "return { danger: bad.length, text: pv.textContent, anchors: anchors };"
+  );
+  assertEq(snap.danger, 0, '预览区里出现了危险协议的锚点或图片：' + clip(fmt(snap.anchors), 400));
+  // 危险写法要按字面文本留在正文里，用户能看出稿件里写了这么个东西
+  for (const lit of [
+    '[坏链](javascript:alert(1))',
+    '[数据链](data:text/html;base64,PHNjcmlwdD4=)',
+    '[脚本链](vbscript:msgbox(1))',
+    '![坏图](javascript:alert(2))'
+  ]) {
+    assert(snap.text.includes(lit), '危险写法没有按字面文本显示：' + lit);
+  }
+  // 正常写法不受影响
+  const ext = snap.anchors.filter(function (a) { return a.href === 'https://example.com/x'; })[0];
+  if (!ext) throw new Error('正常外链没渲染出来：' + clip(fmt(snap.anchors), 400));
+  assertEq(ext.target, '_blank', '外链应当新窗口打开');
+  assertEq(ext.rel, 'noopener', '外链应当带 rel=noopener');
+  const rel = snap.anchors.filter(function (a) { return a.href === 'ch01.md'; })[0];
+  if (!rel) throw new Error('相对链接没渲染出来：' + clip(fmt(snap.anchors), 400));
+  assertEq(rel.md, '1', '相对链接该打 data-md-link，由 app.js 就地解析成稿件路径');
+
+  // 点这个相对链接应当在预览区里就地切稿件，而不是让浏览器去请求 /ch01.md（那样必然 404）
+  planDialog({ accept: true });
+  await js(
+    "const a = Array.from(document.querySelectorAll('#preview a[data-md-link]'))" +
+    ".filter(function (x) { return x.getAttribute('href') === 'ch01.md'; })[0];" +
+    "a.click(); return true;"
+  );
+  await jsWait(
+    "return document.querySelector('#docTitle').textContent.trim() === 'ch01.md';",
+    8000,
+    '点相对链接后应就地切到 ch01.md'
+  );
+});
+
+testCase(15, '全程零 console 错误 / 零未捕获异常', async function () {
   const bad = problems.filter(function (p) { return p.kind === 'exception'; });
   const logs = problems.filter(function (p) { return p.kind !== 'exception'; });
   assertEq(logs.length, 0, 'console error/warning 不为 0：' + clip(fmt(logs), 600));

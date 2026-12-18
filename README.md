@@ -141,6 +141,7 @@ Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本�
 | -------- | -------------------------------------------- | ------------------------------------------- |
 | `check`  | `gofmt -l` 有无未格式化文件 + `go vet ./...` | —                                           |
 | `test`   | 单元测试 + 语句覆盖率（自动带 `-gcflags=all=-l`） | `coverage.out`（已 gitignore）             |
+| `jstest` | 前端 JS 自测（`node --test jsunit/*.test.cjs`） | —                                            |
 | `e2e`    | 浏览器端到端（`node e2e/run.cjs`，无头 Chrome/Edge） | —（临时目录跑完自动清理）                |
 | `local`  | 按当前平台编译                               | `dist/just-edit-v<版本>-<goos>-<goarch>`    |
 | `linux`  | `CGO_ENABLED=0` 交叉编译 linux/amd64         | `dist/just-edit-v<版本>-linux-amd64`        |
@@ -151,6 +152,7 @@ Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本�
 ```powershell
 .\build.ps1                                       # check + test + local + linux + docker + save
 .\build.ps1 -Target check,test                    # 只做检查 + 单元测试与覆盖率
+.\build.ps1 -Target jstest                        # 只跑前端 JS 自测（纯 Node，不开浏览器）
 .\build.ps1 -Target e2e                           # 只跑浏览器端到端（本机要有 Chrome/Edge）
 .\build.ps1 -Target check,linux                   # 只做检查与编译
 .\build.ps1 -Target docker,save -Version 1.2.0 -Image registry.example.com/just-edit
@@ -160,6 +162,7 @@ Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本�
 ```bash
 ./build.sh                                        # 同上，全跑
 ./build.sh check test                             # 只做检查与单元测试
+./build.sh jstest                                 # 只跑前端 JS 自测（纯 Node，不开浏览器）
 ./build.sh e2e                                    # 只跑浏览器端到端（本机要有 Chrome/Chromium）
 ./build.sh check linux                            # 只做检查与交叉编译
 ./build.sh docker save -V 1.2.0 -i registry.example.com/just-edit
@@ -173,10 +176,12 @@ Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本�
 
 ## 测试与覆盖率
 
-测试分四层：Go 单元层（每个 `.go` 一份同名 `_test.go`）、API 契约层（`api_test.go` / `api_helpers_test.go`）、
-跨模块集成层（`integration_test.go`）、浏览器端到端层（`e2e/`）。
+测试分五层：Go 单元层（每个 `.go` 一份同名 `_test.go`）、API 契约层（`api_test.go` / `api_helpers_test.go`）、
+跨模块集成层（`integration_test.go`）、前端 JS 自测层（`jsunit/`）、浏览器端到端层（`e2e/`）。
 Go 三层合计 **366 个 Test**：Windows 与 Linux 两侧整包语句覆盖率都是
-**100.0%**（两侧的差异分支靠参数化处理，见本节末尾「平台分界」）。跑法（脚本已固化关键参数）：
+**100.0%**（两侧的差异分支靠参数化处理，见本节末尾「平台分界」）。
+JS 自测层 **23 个 test**（纯字符串进、纯字符串出的规则），e2e 层 **15 条用例**（真浏览器点真界面）。
+跑法（脚本已固化关键参数）：
 
 ```powershell
 .\build.ps1 -Target check,test        # Windows
@@ -244,17 +249,25 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
   核三处视图一致（响应 == 磁盘 == 再读一次）、并发写靠 `savedAt` 水位挡住、
   以及「一个模块失败不污染另一个模块的数据」——每个坏路径用例都对整个稿件根做前后快照比对，
   多出或少掉任何一个文件都算失败。git / frpc 一律打桩，测试不联网、不真起进程。
+- **前端 JS 自测层**（`jsunit/*.test.cjs`，跑法 `node --test jsunit/*.test.cjs`）：用 `node:vm` 把 `static/js`
+  里的浏览器脚本装进一个只含 `window` 的空上下文，取出 `MD` / `Ann` 直接断言纯逻辑——Markdown 的块级与行内规则、
+  转义、链接分类与危险协议白名单、行内代码不被二次解析、`renderAnnotations` 对畸形 `range` 的容忍、
+  `textLength` 的 UTF-16 码元口径（标注偏移的定义本身）。这一层同样**零 npm 依赖**（不引 jsdom）：
+  需要真 DOM / 真选区的行为不在这里测，交给 e2e，免得用假 DOM 自证。
 - CI：`.github/workflows/ci.yaml` 在 `ubuntu-latest` 与 `windows-latest` 各跑一遍
-  `gofmt -l` + `go vet` + `node --check static/js/*.js` + `go test -count=1 -gcflags=all=-l`，
+  `gofmt -l` + `go vet` + `node --check static/js/*.js` + `node --test jsunit/*.test.cjs` +
+  `go test -count=1 -gcflags=all=-l`，
   把覆盖率写进 step summary 并列出所有非 100.0% 的函数，闸门要求整包 = 100.0%（两个平台都是）。
 - **浏览器端端到端测试**（`e2e/`）：`node e2e/run.cjs` 自己起一份真 `just-edit` 二进制（临时稿件目录）
   加本机无头 Chrome / Chromium / Edge，用 Node 内置的 `WebSocket` 直接说 Chrome DevTools Protocol 点真实界面，
-  零 npm 依赖、只连 127.0.0.1。14 条用例覆盖：首屏与稿件列表填充、加载稿件、选区标注条
+  零 npm 依赖、只连 127.0.0.1。15 条用例覆盖：首屏与稿件列表填充、加载稿件、选区标注条
   （出现 / 五个按钮文案 / 位于选区下方且不相交 / 换选区贴着新选区跟随 / `pointerdown` 不塌选区 /
   背景 alpha 与 `--menu-alpha` 一致 + 模糊）、点按钮落标注并同步顶栏类型、落盘与重载后还原、
   卡片「修改」（`created_at` 不变 `updated_at` 变）、标记解决与删除、编辑模式下不出标注条 + 保存写回磁盘
   （标题栏星号同时收回）、查找替换、主题与透明度（含 `localStorage` 与重载后仍生效）、
-  并发保存被 409 挡下且侧栏显示「标注未保存」、导出跳转地址与 `Content-Disposition`、全程零 console 错误。
+  并发保存被 409 挡下且侧栏显示「标注未保存」、导出跳转地址与 `Content-Disposition`、
+  渲染安全（`javascript:` / `data:` / `vbscript:` 不成锚点也不成图片，按字面文本显示）与
+  稿件内相对链接就地切稿件、全程零 console 错误。
   跑法：`.\build.ps1 -Target e2e` / `./build.sh e2e`；需要 Node ≥ 21 与本机浏览器，
   `JE_E2E_BROWSER` 可强制指定浏览器可执行文件。已知抖动：无头页起手是未聚焦态，第一次程序化 `addRange`
   偶发不派发 `selectionchange`，脚本会重放同一段选区并把这件事记进观察记录，判定不受影响。
@@ -276,9 +289,11 @@ just-edit/                 全部 .go 都在同一个 package main，按职责�
                            git_http / frpc / frpc_guard_other / frpc_guard_linux）；契约层：api_test.go +
                            api_helpers_test.go 用真 HTTP 打真路由表；集成层：integration_test.go 跨模块场景。
                            全部用 gomocker v2 打桩，见「测试与覆盖率」
-  e2e/                     浏览器端到端：run.cjs（入口 + 14 条用例，走 CDP）、cdp.cjs（CDP 客户端与
-                           端口 / 进程工具）、fixtures.cjs（夹具稿件）、README.md（怎么跑、怎么加用例）
-  .github/workflows/       ci.yaml：ubuntu + windows 跑 gofmt / vet / node --check /
+  jsunit/                    前端 JS 自测：load.cjs（用 node:vm 把浏览器脚本装进空 window）、
+                             markdown.test.cjs / annotations.test.cjs（node --test，零 npm 依赖）
+  e2e/                       浏览器端到端：run.cjs（入口 + 15 条用例，走 CDP）、cdp.cjs（CDP 客户端与
+                             端口 / 进程工具）、fixtures.cjs（夹具稿件）、README.md（怎么跑、怎么加用例）
+  .github/workflows/       ci.yaml：ubuntu + windows 跑 gofmt / vet / node --check / node --test jsunit /
                            go test -gcflags=all=-l（卡整包覆盖率 = 100.0%），外加一个 e2e job 跑无头浏览器端到端
   go.mod                   唯一的第三方依赖只服务于测试（gomocker/v2 → gomonkey）；生产代码仍是纯标准库
   Dockerfile               多阶段构建（go:1.27 → alpine:3.25），镜像内含 git / git-lfs / frp；
@@ -381,13 +396,19 @@ Android Chrome / Edge 的选择手柄都会触发；**iOS / iPadOS Safari 长按
 - 支持：1–6 级标题、粗体 / 斜体 / 粗斜体、`~~删除线~~`、行内代码、围栏代码块（带语言标记）、
   引用、无序列表（`- * +`）、有序列表、分割线、链接（外链带 `target="_blank" rel="noopener"`，
   相对链接见下一节）、图片、段落、行尾两个空格换行。
+- 行内代码的内容**不做任何二次解析**：`` `a * b * c` ``、`` `[x](y.md)` `` 都按字面显示，
+  不会被拆成粗体或链接（围栏代码块同理，块内一律转义）。
 - 不支持：表格、任务列表、脚注、嵌套 / 多级列表。需要时请改写正文或扩展该渲染器。
 
 ## 预览里的链接与稿件跳转
 
-正文里的 `[文字](href)` 按 href 分三类处理：
+正文里的 `[文字](href)` 按 href 分四类处理：
 
-- **外链**（`http:` / `https:` / `mailto:` / `tel:` / `//host`）：新窗口打开，带 `rel="noopener"`。
+- **可疑协议**：不在下面白名单里、又带 scheme 的写法（`javascript:` / `data:` / `vbscript:` /
+  `livescript:` …，大小写都算）**不生成链接，也不生成图片**，整段按字面文本显示。
+  这一层必须在渲染器里挡：`app.js` 虽然会拦住稿件内链接的左键点击，但中键点击、Ctrl+点击和
+  「复制链接地址」都不经过它，浏览器会自己按 `href` 行动。
+- **外链**（`http:` / `https:` / `mailto:` / `tel:` / `ftp:` / `//host`）：新窗口打开，带 `rel="noopener"`。
 - **页内锚点**（`#xxx`）：走浏览器原生跳转。渲染器给的标题 id 是 `h-<行号>`（如 `#h-20`），
   所以正文里可以写 `[跳到某节](#h-20)`；按标题文字生成的锚点本工具不生成。
 - **相对路径**：以当前稿件所在目录为基准解析成 `-root` 内的路径（`./`、`../`、子目录都支持，

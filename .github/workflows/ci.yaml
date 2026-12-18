@@ -41,6 +41,11 @@ jobs:
         run: |
           for f in static/js/*.js; do node --check "$f"; done
 
+      # JS 自测层：Node 内置 test runner，把 static/js 的纯逻辑装进 vm 里断言（零 npm 依赖）。
+      - name: front-end JS unit tests
+        shell: bash
+        run: node --test jsunit/*.test.cjs
+
       - name: unit + API contract tests
         shell: bash
         run: go test -count=1 -gcflags=all=-l -coverprofile=coverage.out ./...
