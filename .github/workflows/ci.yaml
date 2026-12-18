@@ -88,6 +88,23 @@ jobs:
         shell: bash
         run: node scripts/check-badges.cjs --go coverage.out
 
+      # 转成 LCOV 交给 Coveralls（coveralls.io/github/zhongjie-cai/just-edit）。
+      # Go 自己不出 LCOV，用仓库内的零依赖转换器，免得在 CI 里 go install 别的项目。
+      # 两个 runner 各交一份带 flag 的并行作业，最后由 coveralls-end 收尾合并。
+      - name: Go coverage to LCOV
+        shell: bash
+        run: node scripts/cover2lcov.cjs --go coverage.out --out coverage-go.lcov
+
+      - name: Coveralls (Go)
+        if: always()
+        uses: coverallsapp/github-action@v2
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          file: coverage-go.lcov
+          format: lcov
+          flag-name: go-${{ matrix.os }}
+          parallel: true
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -148,9 +165,39 @@ jobs:
         shell: bash
         run: node scripts/check-badges.cjs --js coverage-js-browser.json
 
+      # JS 侧同一份合并数据转 LCOV 交 Coveralls（flag 区分平台，最后由 coveralls-end 合并）。
+      - name: JS coverage to LCOV
+        if: always()
+        shell: bash
+        run: node scripts/cover2lcov.cjs --js coverage-js-browser.json --out coverage-js.lcov
+
+      - name: Coveralls (JS)
+        if: always()
+        uses: coverallsapp/github-action@v2
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          file: coverage-js.lcov
+          format: lcov
+          flag-name: js-${{ matrix.os }}
+          parallel: true
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: js-coverage-browser-${{ matrix.os }}
           path: coverage-js-browser.json
           if-no-files-found: ignore
+
+  # 所有并行覆盖率作业交完之后的收尾：Coveralls 收到这一步才把这次 build 显示出来。
+  coveralls-end:
+    name: coveralls finish
+    needs: [test, e2e]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Coveralls finished
+        uses: coverallsapp/github-action@v2
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          parallel-finished: true

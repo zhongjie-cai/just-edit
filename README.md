@@ -1,6 +1,7 @@
 # just-edit
 
 [![CI](https://github.com/zhongjie-cai/just-edit/actions/workflows/ci.yaml/badge.svg)](https://github.com/zhongjie-cai/just-edit/actions/workflows/ci.yaml)
+[![Coverage Status](https://coveralls.io/repos/github/zhongjie-cai/just-edit/badge.svg?branch=main)](https://coveralls.io/github/zhongjie-cai/just-edit?branch=main)
 ![Go 覆盖率](https://img.shields.io/badge/Go%20coverage-100.0%25-brightgreen)
 ![JS 覆盖率](https://img.shields.io/badge/JS%20coverage-73.5%25-yellowgreen)
 
@@ -267,13 +268,18 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
   本机实测：**markdown.js 100.00%、annotations.js 100.00%**（jsunit 33.94% ∪ 浏览器 93.58%）、
   `app.js 66.76%`（剩下约 365 行是 git 各弹窗、上传、frp 状态面板、上一个/下一个稿件这些没点到的路径）。
   下限写在 `jsunit/coverage.cjs` 与 `e2e/run.cjs` 里，加用例抬高了数字就顺手把下限也提上去。
-- **README 顶部的覆盖率徽章**：`Go coverage` = 整包语句覆盖率，`JS coverage` = `static/js` 三个文件按行加权的
-  「合计」（jsunit 层与浏览器层取并集）。这两个数字是手写进 shields.io 的静态 URL 的
-  （不接 Codecov / Coveralls 之类的外部服务，免得为一个图标引入账号、token 和上传步骤），
-  手写就会过期——所以 CI 里各有一步核对：`node scripts/check-badges.cjs --go coverage.out`（test job）、
-  `node scripts/check-badges.cjs --js coverage-js-browser.json`（e2e job）。
-  数字或颜色与实测不符就判红，并把可以照抄的新徽章行打印出来（阈值：≥95 brightgreen、≥85 green、
-  ≥70 yellowgreen、≥50 yellow，其余 orange）。
+- **README 顶部的徽章**一共四枚：`CI` 是 GitHub Actions 原生状态；`Coverage Status` 是 **Coveralls 的实时徽章**
+  （https://coveralls.io/github/zhongjie-cai/just-edit ）；`Go coverage` 与 `JS coverage` 是本地实测的精确数字，
+  前者 = 整包语句覆盖率，后者 = `static/js` 三个文件按行加权的「合计」（jsunit 层与浏览器层取并集）。
+  Coveralls 的数据由 CI 上传：`scripts/cover2lcov.cjs` 把 `coverage.out`（Go profile）和
+  `coverage-js-browser.json`（JS 合并结果）转成标准 LCOV——Go 与 Node 都不出 LCOV，而现成的
+  `gocov2lcov` 之类别的工具要在 CI 里 `go install`，不如自己写一个只用内置模块的（口径与
+  `go tool cover -html` 一致：按块落行，块外的行不插桩）。两份 LCOV 各带 flag（`go-ubuntu` / `go-windows` /
+  `js-ubuntu` / `js-windows`）以并行作业提交给 `coverallsapp/github-action@v2`，最后由 `coveralls-end` job
+  发 `parallel-finished` 收尾，Coveralls 才把这次 build 显示出来。
+  两枚手写数字的徽章会被 CI 核对：`node scripts/check-badges.cjs --go coverage.out`（test job）与
+  `node scripts/check-badges.cjs --js coverage-js-browser.json`（e2e job），数字或颜色与实测不符就判红，
+  并把可以照抄的新徽章行打印出来（阈值：≥95 brightgreen、≥85 green、≥70 yellowgreen、≥50 yellow，其余 orange）。
 - CI：`.github/workflows/ci.yaml` 在 `ubuntu-latest` 与 `windows-latest` 各跑一遍
   `gofmt -l` + `go vet` + `node --check static/js/*.js` + `node --test jsunit/*.test.cjs`（带覆盖率下限检查）+
   `go test -count=1 -gcflags=all=-l`，
@@ -309,7 +315,8 @@ just-edit/                 全部 .go 都在同一个 package main，按职责�
                            git_http / frpc / frpc_guard_other / frpc_guard_linux）；契约层：api_test.go +
                            api_helpers_test.go 用真 HTTP 打真路由表；集成层：integration_test.go 跨模块场景。
                            全部用 gomocker v2 打桩，见「测试与覆盖率」
-  scripts/                   仓库自己的小工具：check-badges.cjs（核对 README 覆盖率徽章与实测覆盖率）
+  scripts/                   仓库自己的小工具（只用 Node 内置模块）：check-badges.cjs 核对覆盖率徽章、
+                             cover2lcov.cjs 把 Go profile 与 JS 合并结果转成 LCOV 交给 Coveralls
   jsunit/                    前端 JS 自测：load.cjs（用 node:vm 把浏览器脚本装进空 window）、
                              markdown.test.cjs / annotations.test.cjs（node --test，零 npm 依赖）、
                              coverage.cjs（把 NODE_V8_COVERAGE 聚合成行覆盖率并卡下限）
