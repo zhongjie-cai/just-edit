@@ -1,5 +1,9 @@
 # just-edit
 
+[![CI](https://github.com/zhongjie-cai/just-edit/actions/workflows/ci.yaml/badge.svg)](https://github.com/zhongjie-cai/just-edit/actions/workflows/ci.yaml)
+![Go 覆盖率](https://img.shields.io/badge/Go%20coverage-100.0%25-brightgreen)
+![JS 覆盖率](https://img.shields.io/badge/JS%20coverage-73.5%25-yellowgreen)
+
 面向长篇书稿的 Web 在线编辑与审阅工具。单二进制 Go HTTP 服务（仅用标准库，零第三方依赖），
 前端静态资源通过 `//go:embed static` 打进二进制，**运行时不需要携带 `static/`**。
 提供文件读写、审阅标注、上传、导出与 Git 版本管理的 REST 接口，
@@ -263,6 +267,13 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
   本机实测：**markdown.js 100.00%、annotations.js 100.00%**（jsunit 33.94% ∪ 浏览器 93.58%）、
   `app.js 66.76%`（剩下约 365 行是 git 各弹窗、上传、frp 状态面板、上一个/下一个稿件这些没点到的路径）。
   下限写在 `jsunit/coverage.cjs` 与 `e2e/run.cjs` 里，加用例抬高了数字就顺手把下限也提上去。
+- **README 顶部的覆盖率徽章**：`Go coverage` = 整包语句覆盖率，`JS coverage` = `static/js` 三个文件按行加权的
+  「合计」（jsunit 层与浏览器层取并集）。这两个数字是手写进 shields.io 的静态 URL 的
+  （不接 Codecov / Coveralls 之类的外部服务，免得为一个图标引入账号、token 和上传步骤），
+  手写就会过期——所以 CI 里各有一步核对：`node scripts/check-badges.cjs --go coverage.out`（test job）、
+  `node scripts/check-badges.cjs --js coverage-js-browser.json`（e2e job）。
+  数字或颜色与实测不符就判红，并把可以照抄的新徽章行打印出来（阈值：≥95 brightgreen、≥85 green、
+  ≥70 yellowgreen、≥50 yellow，其余 orange）。
 - CI：`.github/workflows/ci.yaml` 在 `ubuntu-latest` 与 `windows-latest` 各跑一遍
   `gofmt -l` + `go vet` + `node --check static/js/*.js` + `node --test jsunit/*.test.cjs`（带覆盖率下限检查）+
   `go test -count=1 -gcflags=all=-l`，
@@ -298,6 +309,7 @@ just-edit/                 全部 .go 都在同一个 package main，按职责�
                            git_http / frpc / frpc_guard_other / frpc_guard_linux）；契约层：api_test.go +
                            api_helpers_test.go 用真 HTTP 打真路由表；集成层：integration_test.go 跨模块场景。
                            全部用 gomocker v2 打桩，见「测试与覆盖率」
+  scripts/                   仓库自己的小工具：check-badges.cjs（核对 README 覆盖率徽章与实测覆盖率）
   jsunit/                    前端 JS 自测：load.cjs（用 node:vm 把浏览器脚本装进空 window）、
                              markdown.test.cjs / annotations.test.cjs（node --test，零 npm 依赖）、
                              coverage.cjs（把 NODE_V8_COVERAGE 聚合成行覆盖率并卡下限）

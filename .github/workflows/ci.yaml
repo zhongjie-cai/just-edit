@@ -83,6 +83,11 @@ jobs:
           echo "整包语句覆盖率 $total%，要求 = 100.0"
           awk -v t="$total" 'BEGIN { exit (t + 0 >= 100.0) ? 0 : 1 }'
 
+      # README 顶部手写的 Go 覆盖率徽章必须等于本轮实测；不一致会打印可照抄的新徽章行。
+      - name: README badge vs Go coverage
+        shell: bash
+        run: node scripts/check-badges.cjs --go coverage.out
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -137,6 +142,11 @@ jobs:
           if node e2e/run.cjs; then exit 0; fi
           echo '第一次失败，重跑一次（无头浏览器在 CI 上偶发不稳，见 e2e/README.md）'
           node e2e/run.cjs
+
+      # README 顶部的 JS 覆盖率徽章 = static/js 按行加权的合计（jsunit ∪ 浏览器）。
+      - name: README badge vs JS coverage
+        shell: bash
+        run: node scripts/check-badges.cjs --js coverage-js-browser.json
 
       - uses: actions/upload-artifact@v4
         if: always()
