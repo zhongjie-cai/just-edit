@@ -98,5 +98,13 @@ node e2e/run.cjs
 ## 已知注意点
 
 - 某些受限沙箱里不能用 pipe 捕获子进程输出，所以服务与浏览器的 `stdio` 是 `ignore`，`go build` 用 `inherit`；服务的健康检查走 `/healthz` 轮询。
+- 收尾必须把子进程真的杀掉，否则 **Node 不会退出**：子进程（以及没关干净的 WebSocket）在事件循环上是活跃句柄，
+  Linux CI 上出现过「15 条用例全 PASS、日志打完了、runner 还干等 15 分钟」。三处修法：
+  ① 起子进程时 `detached: true`（Linux/macOS），让它自成进程组，`process.kill(-pid)` 才能连 Chrome 的
+  zygote / crashpad 一起收；② `spawn` 之后 `child.unref()`，子进程不吊着事件循环；
+  ③ 最后挂一个 `unref` 的看门狗，1.5 秒后还有句柄没放手就 `process.exit`（打一行说明，
+  `JE_E2E_DEBUG_HANDLES=1` 时再打句柄清单；CI 里默认开着）。CI 的 `e2e` job 另有 `timeout-minutes: 12` 兜底。
+  以前的写法是 `process.kill(-pid, 'SIGKILL')` 但没有 `detached`，子进程不是组长 → `ESRCH`，日志里那句
+  「杀进程失败 kill ESRCH」就是它。
 - 用例之间有先后（3→4→5→6→7→8 共用同一条标注，9→10 共用编辑区），单独跑某一条不支持。
 - 「首屏就绪」和「选区 → 标注条」都用轮询 + 重放兜底；偶发的「标注条在第 2 次选区派发后才出现」会被记进观察记录，不影响判定。

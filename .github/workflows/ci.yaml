@@ -9,6 +9,7 @@ on:
 jobs:
   test:
     name: check + test (${{ matrix.os }})
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -97,6 +98,9 @@ jobs:
   e2e:
     name: browser e2e (${{ matrix.os }})
     needs: test
+    # 用例本身只要 6 秒左右；超时给 12 分钟，是为了「卡住」时能明确报错并留下日志，
+    # 而不是把 job 的默认 6 小时额度耗光（Linux runner 上曾经收尾日志都打完了进程还不退）。
+    timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
@@ -126,6 +130,8 @@ jobs:
 
       - name: browser end-to-end
         shell: bash
+        env:
+          JE_E2E_DEBUG_HANDLES: '1'   # 万一还是不退，日志里会列出是谁占着事件循环
         run: |
           set +e
           if node e2e/run.cjs; then exit 0; fi

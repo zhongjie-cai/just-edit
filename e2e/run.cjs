@@ -332,8 +332,13 @@ async function startServer() {
   serverProc = cp.spawn(exePath, ['-root', docsDir, '-addr', '127.0.0.1:' + appPort], {
     cwd: tmpRoot,
     stdio: 'ignore',
-    windowsHide: true
+    windowsHide: true,
+    // Linux/macOS：让子进程自成进程组，收尾时 `kill -pid` 才能连它自己拉起的孩子一起收；
+    // 不加这个，cdp.killTree 里的 process.kill(-pid) 会 ESRCH（Linux CI 上就是这么漏杀的）。
+    detached: process.platform !== 'win32'
   });
+  // 子进程句柄不该成为「Node 不肯退出」的理由：结果打印完就必须能退出。
+  if (typeof serverProc.unref === 'function') serverProc.unref();
   serverProc.on('exit', function (code, signal) {
     observations.push('just-edit 进程提前退出：code=' + code + ' signal=' + signal);
   });
@@ -353,7 +358,14 @@ async function startBrowser() {
   // Linux 容器 / CI runner 上用户命名空间常常不可用，也不总有 /dev/shm：
   // 不加这两个参数浏览器起不来（Windows 上没必要放宽沙箱）。
   if (process.platform !== 'win32') args.push('--no-sandbox', '--disable-dev-shm-usage');
-  browserProc = cp.spawn(browserBin, args, { stdio: 'ignore', windowsHide: true });
+  browserProc = cp.spawn(browserBin, args, {
+    stdio: 'ignore',
+    windowsHide: true,
+    // 同上：无头 Chrome 在 Linux 上还挂着 zygote / crashpad 之类的孩子，
+    // 自成进程组才能一次收干净；顺带 unref，免得子进程句柄吊着 Node 不退出。
+    detached: process.platform !== 'win32'
+  });
+  if (typeof browserProc.unref === 'function') browserProc.unref();
   const list = await cdp.waitForHttp('http://127.0.0.1:' + cdpPort + '/json/list', 30000, 'DevTools /json/list');
   const targets = JSON.parse(list.text);
   let target = targets.filter(function (t) { return t.type === 'page' && t.webSocketDebuggerUrl; })[0];
@@ -1353,7 +1365,31 @@ async function main() {
   console.log('收尾：' + (clean.killed.length ? '已断开 CDP 并杀掉 ' + clean.killed.join('、') : '无子进程可杀'));
   if (clean.notes.length) console.log('收尾备注：' + clean.notes.join(' | '));
   console.log('耗时    : ' + ((Date.now() - startedAt) / 1000).toFixed(1) + ' 秒');
-  process.exitCode = (failures.length || jsCovBad.length) ? 1 : 0;
+  const code = (failures.length || jsCovBad.length) ? 1 : 0;
+  process.exitCode = code;
+  scheduleHardExit(code);
+}
+
+// 收尾之后仍可能有句柄不放手（无头 Chrome 的 WebSocket 半关、Linux 上没退干净的子进程）。
+// 那种情况下 Node 会一直等在事件循环上：结果全打完了，runner 却干等到超时（Linux CI 上真的卡了 15 分钟）。
+// 所以挂一个 unref 的看门狗：正常情况下它不吊着事件循环；真有句柄没放手时，1.5 秒后强制退出。
+// 想看是谁没放手，设 JE_E2E_DEBUG_HANDLES=1，触发时会打一句活跃句柄清单。
+function scheduleHardExit(code) {
+  const t = setTimeout(function () {
+    console.log('看门狗：1.5 秒后仍有句柄没放手，强制退出（退出码 ' + code + '）');
+    if (process.env.JE_E2E_DEBUG_HANDLES === '1') {
+      try {
+        const names = process._getActiveHandles().map(function (h) {
+          return (h && h.constructor && h.constructor.name) || '匿名句柄';
+        });
+        console.log('  活跃句柄 ' + names.length + ' 个：' + (names.join(' , ') || '（空）'));
+      } catch (e) { /* 内部 API 拿不到就算了 */ }
+    } else {
+      console.log('  （设 JE_E2E_DEBUG_HANDLES=1 可以再打出句柄清单）');
+    }
+    process.exit(code);
+  }, 1500);
+  if (typeof t.unref === 'function') t.unref();
 }
 
 main().catch(async function (e) {
@@ -1365,4 +1401,5 @@ main().catch(async function (e) {
     console.error('收尾也失败了：' + ((e2 && e2.message) || e2));
   }
   process.exitCode = 1;
+  scheduleHardExit(1);
 });

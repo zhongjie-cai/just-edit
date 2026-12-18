@@ -285,7 +285,17 @@ function killTree(pid, label) {
       const r = spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' });
       if (r && r.status !== 0) notes.push((label || pid) + ': taskkill 退出码 ' + r.status);
     } else {
-      process.kill(-pid, 'SIGKILL');
+      // 先按进程组杀（run.cjs 用 detached 起子进程，自成一组，能把 zygote / crashpad 一起收掉）；
+      // 不是组长时 -pid 会 ESRCH，退一步按单个 pid 杀。两条都失败才算没杀掉。
+      try {
+        process.kill(-pid, 'SIGKILL');
+      } catch (e1) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch (e2) {
+          notes.push((label || pid) + ': 杀进程失败 ' + e2.message + '（组杀: ' + e1.message + '）');
+        }
+      }
     }
   } catch (e) {
     notes.push((label || pid) + ': 杀进程失败 ' + e.message);
