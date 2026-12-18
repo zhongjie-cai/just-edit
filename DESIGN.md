@@ -188,8 +188,6 @@ git 2.35.2 起会比对**仓库属主的 uid** 与当前进程 uid，不一致�
 
 ## 克隆：为什么不是 `git clone .`
 
-## 克隆：为什么不是 `git clone .`
-
 需求是「把远程仓库装进当前工作目录」，而这个目录就是 `-root`（稿件根）。直觉写法 `git clone <url> .` 在这里几乎必挂：
 `-root` 基本不可能为空（启动时就会建 `<root>/.just-edit/` 存标注，用户也早有稿件），git 直接拒绝
 `destination path '.' already exists and is not an empty directory`；就算成功，`.git` 也在根目录里 ✓ —— 但它一次都不肯帮忙。
@@ -198,8 +196,9 @@ git 2.35.2 起会比对**仓库属主的 uid** 与当前进程 uid，不一致�
 
 1. `git init`（`.git` 直接落在 `-root` 下，正是要求的「克隆后的根目录就是当前工作目录」）；
 2. `git remote add <remote> <url>`（`remote` 默认 `origin`，名字走 `safeRemoteName` 白名单）；
-3. `git fetch --prune <remote>` —— 这一步走 `runGitAuth(true, …)`，所以网页里配好的那份内存凭据
-   会被一次性 credential helper 喂给 git，与 pull / push 完全同一条路径；
+3. `git fetch --prune --progress <remote>` —— 这一步 `useAuth=true`，所以网页里配好的那份内存凭据
+   会被一次性 credential helper 喂给 git，与 pull / push 完全同一条路径；`--progress` 是被显式要求的，
+   见下一节；
 4. `git branch -r` 选分支（指定 > 远端默认指针 `origin/HEAD -> …` > 唯一分支；多分支又没默认值就要求用户指定），
    再 `git checkout -b <分支> --track <remote>/<分支>`。
 
@@ -219,6 +218,37 @@ git 2.35.2 起会比对**仓库属主的 uid** 与当前进程 uid，不一致�
   本程序的凭据路径本来就只支持 HTTPS（见「Git 登录与凭据」）。
 - 成功后把 `isGitRepo` 置 true（与启动探测同一个变量），菜单里「克隆」收起，`fetch / pull / push` 才真的可用；
   前端随后重取稿件列表 —— 克隆带进来的稿件是新生效的内容。
+
+## 克隆进度与超时
+
+大仓库、慢网络、被防火墙半死的远端，都会让「点开始克隆之后什么都看不到」变成最难用的一种失败：
+用户既不知道有没有成功，也不知道要不要再等。所以克隆有一条**可见的**进度与**确定的**上限。
+
+- **进度从 git 的输出来，不猜**。`fetch` 显式加 `--progress`：git 只在「stderr 是终端」时默认打百分比，
+  我们收的是管道，不加就没有任何进度文本（实测同一个本地远端：不加 `--progress` 时百分比行数 0，
+  加上 22 行）。进度行按 `\r` 与 `\n` 双分隔切段，只把**最后落下的那段**当当前进度 ——
+  否则界面会堆满同一步的覆写历史。
+- **stdout 也喂给进度**（只转行、不进「完整 stderr 文本」那份缓冲）：「Initialized empty Git repository…」
+  「Switched to a new branch…」这类每一步的说明，不同 git 版本 / 平台会写到不同的流上
+  （本机 Windows git 2.33 的 `git init` 就把它写在 **stdout**）。两路都收，界面才与平台无关。
+- **状态放内存，前端轮询**（`GET /api/git/clone-status`，800ms 一次）而不是 SSE / WebSocket：
+  这个服务对外只有一问一答的 JSON，加流式通道要处理 flush、断线重连、登录头怎么带，
+  还容易被中间的反代缓冲成「看不到进度」。克隆进度一秒才变一次，轮询够用且实现面小得多。
+  快照字段：`active / done / attempt / phase / percent / line / log[] / elapsedMs / sinceLineMs / timeoutMs / error`。
+  里面**没有**仓库地址（地址里可能带用户粘贴过的凭据痕迹），也没有 git 命令行细节。
+- `attempt` 是一次克隆的序号：前端在发起前先读一次，之后只渲染 `attempt` 比它大的现场。
+  这样「上一轮克隆留下的输出」不会在新请求被服务端**校验阶段**（400 / 409）挡掉时冒充本轮进度。
+  收尾时前端还会再读一次状态：一两秒就失败的克隆，轮询周期内来不及看到，但「停在哪一步 + git 原话」必须看到。
+- **对话框关掉也继续**：POST 还在挂着的时候轮询照常，进度会镜像到状态栏，等它结束刷新稿件列表。
+  同一进程同时只允许一个克隆（进度只有一份；并发会显示出一锅粥的数字）→ 第二条 POST 直接 409。
+- **上限**：`JUST_EDIT_GIT_CLONE_TIMEOUT`，默认 10 分钟；写 `10m` / `90s` / `1h30m` 或裸秒数 `600` 都认，
+  这份预算是**整次克隆**一份（`begin` 时就定死截止点，各步只拿剩余时间；预算耗尽后下一步连进程都不起）——
+  否则「最长 10 分钟」会变成最坏 5 × 10 分钟，跟用户理解的不是一回事。
+  `0` 或负数 = 不限。实现是 `exec.CommandContext`，到点杀进程，错误里带 `context.DeadlineExceeded`，
+  上层据此回 **504** 并在文案里写清「超过多久未结束、怎么调」。
+  超时后的回滚与「普通失败」同一策略：`checkout` 之前删掉刚建的 `.git`，`checkout` 阶段保留（东西已经抓下来了）。
+- 抓取失败时进度状态里也留着 git 的原话（`Could not resolve host` / `The remote end hung up unexpectedly`），
+  所以就算响应还没到，用户看到的也是 git 说了什么，而不是一个转圈的按钮。
 
 ## frp 隧道：启动时发生了什么
 

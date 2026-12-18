@@ -81,15 +81,15 @@ let netOn = false;
 let serverStopping = false; // 用例 16 主动重启服务时，别把「进程退出」记成提前退出
 
 // JS_COV_FLOORS：浏览器层的行覆盖率下限（口径与 jsunit/coverage.cjs 一致：只统计有内容的行）。
-// 本机实测（登录整链 + 凭据轮换 + 导出下载名两条退路 + Git 克隆菜单与失败回滚，18 条）：
-//   app.js 76.87%、annotations.js 93.58%、markdown.js 97.08%。
-// 下限按「实测往下留 4~7 个点」取：app.js 64 → 70（克隆项的条件露出、克隆对话框、
-// 地址校验与失败撤销这些路径以前完全点不到，这轮抬了约 7 个点；下限跟着抬才有「用例被删就变红」的效力）；
+// 本机实测（登录整链 + 凭据轮换 + 导出下载名两条退路 + Git 克隆菜单/失败回滚/克隆进度轮询，18 条）：
+//   app.js 78.06%、annotations.js 93.58%、markdown.js 97.08%。
+// 下限按「实测往下留 4~7 个点」取：app.js 64 → 70 → 72（上一轮加克隆对话框与撤销、这一轮加
+// 进度区渲染 / 状态轮询 / attempt 校准这些以前点不到的路径；下限跟着抬才有「用例被删就变红」的效力）；
 // annotations.js / markdown.js 维持 90 / 95（这两份的浏览器层没变化，抬太高会让 Linux CI / Edge 的抖动变红）。
 // app.js 剩下约三百行是 提交/分支/上传/frp 状态面板/上一个下一个稿件 这些没被点到的路径。
 // 想抬数字就往 run.cjs 里加用例；确认是有意少点了哪块，就同步改这里并写清原因。
 const JS_COV_FLOORS = {
-  'app.js': 70,
+  'app.js': 72,
   'annotations.js': 90,
   'markdown.js': 95
 };
@@ -1898,6 +1898,11 @@ testCase(17, 'Git 克隆：只在「已配账户 + 当前目录不是仓库」�
   const reqs5 = netRequests(cloneURL);
   assert(reqs5.length >= 1 && reqs5[reqs5.length - 1].status === 400, 'file:// 那次请求应回 400：' + fmt(reqs5));
 
+  // 5b) 服务端在校验阶段就拒掉的请求，不该在界面上显示任何「进度」——
+  //     否则用户看到的是上一轮克隆留下的现场，比没有更糟。
+  assertEq(await js('var b = document.querySelector("#gcProg"); return !!b && b.hidden;'), true,
+    '被 400 挡下的请求不该显示克隆进度区');
+
   // 6) 真走一遍 git：不可达的 https 地址 → 抓取失败 → 撤销刚建的 .git
   await js('document.querySelector("#gcUrl").value = "https://je-does-not-exist.invalid/books.git";');
   const during = await js('var b = document.querySelector(".modal-ok"); b.click(); return { text: b.textContent, disabled: b.disabled };');
@@ -1910,6 +1915,31 @@ testCase(17, 'Git 克隆：只在「已配账户 + 当前目录不是仓库」�
   const reqs6 = netRequests(cloneURL);
   const lastReq = reqs6[reqs6.length - 1];
   assertEq(lastReq && lastReq.status, 502, '不可达远端应回 502（category network）：' + fmt(reqs6));
+
+  // 6b) 进度区：失败后仍要看得见「停在哪一步 / git 最后说了什么 / 用了多久」，
+  //     而且必须真的轮询过状态接口（不轮询就没有这套信息）。
+  const prog = await js('var b = document.querySelector("#gcProg");' +
+    'return { hidden: !b || b.hidden,' +
+    ' head: document.querySelector("#gcHead").textContent,' +
+    ' phase: document.querySelector("#gcPhase").textContent,' +
+    ' pct: document.querySelector("#gcPct").textContent,' +
+    ' line: document.querySelector("#gcLine").textContent,' +
+    ' log: document.querySelector("#gcLog").textContent,' +
+    ' bar: document.querySelector("#gcBar").className };');
+  assertEq(prog.hidden, false, '失败后进度区应当留着（显示它停在哪一步）');
+  assert(prog.phase.indexOf('抓取远端') >= 0, '进度区该说明停在哪一步：' + fmt(prog.phase));
+  assert(prog.pct.indexOf('未给百分比') >= 0, 'git 没给百分比时要老实说明，不能画一条假进度：' + fmt(prog.pct));
+  assert(prog.line.indexOf('resolve host') >= 0 || prog.line.indexOf('unable to access') >= 0,
+    '最后一行应是 git 的原话：' + fmt(prog.line));
+  assert(prog.log.indexOf('Initialized empty Git repository') >= 0,
+    '进度区的输出尾巴里应能看到前面几步的原话（真 git 的 init 就写了这句）：' + fmt(prog.log));
+  assert(/本轮克隆：抓取远端/.test(prog.head) && prog.head.indexOf('已用') >= 0,
+    '标题行应带「本轮克隆：<步骤> ｜ 已用 N 秒」：' + fmt(prog.head));
+  assert(prog.bar === 'gc-bar-fill gc-run', '没有百分比时进度条要走「在动/不知道」那套样式，实际 ' + fmt(prog.bar));
+  const statusURL = appUrl() + 'api/git/clone-status';
+  assert(netRequests(statusURL).length >= 3, '应当轮询过 /api/git/clone-status（打开 + 基准 + 收尾）：' + fmt(netRequests(statusURL).map(function (r) { return r.status; })));
+  assertEq(await js('var st = await (await fetch("/api/git/clone-status")).json(); return st.active + "|" + st.done + "|" + st.phase;'),
+    'false|true|抓取远端', '状态接口应留下「已结束 + 停在抓取远端」');
 
   // 7) Node 侧核对现场：.git 必须被撤销，整个稿件根目录应与用例开始前一字不差
   const after = fs.readdirSync(docsDir);
@@ -1930,9 +1960,9 @@ testCase(17, 'Git 克隆：只在「已配账户 + 当前目录不是仓库」�
   await js('var x = document.querySelector(".modal-x"); if (x) x.click(); return 1;');
   await stopRequestHeaderProbe();
 
-  observations.push('克隆用例实况：无账户不露出 → 登录 Git 后露出；空地址不发请求；file:// → 400「仓库地址不合法」；' +
-    '不可达 https → 502「抓取远端失败…已撤销」，稿件根目录里没有 .git 残留、夹具一份不少；清除凭据后菜单项收起。' +
-    '（失败提示原文：' + clip(fmt(mNet), 200) + '）');
+  observations.push('克隆用例实况：无账户不露出 → 登录 Git 后露出；空地址不发请求；file:// → 400（且进度区不显示任何进度）；' +
+    '不可达 https → 502「抓取远端失败…已撤销」，进度区留着显示「本轮克隆：抓取远端 ｜ 已用 N 秒」+ git 原话，状态接口被轮询过；' +
+    '稿件根目录里没有 .git 残留、夹具一份不少；清除凭据后菜单项收起。（失败提示原文：' + clip(fmt(mNet), 200) + '）');
 });
 
 testCase(18, '全程零 console 错误 / 零未捕获异常', async function () {

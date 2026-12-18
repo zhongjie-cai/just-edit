@@ -9,7 +9,6 @@ package main
 // 运行：go test -gcflags=all=-l -coverprofile=coverage_git.out github.com/zhongjie-cai/just-edit
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -98,8 +97,8 @@ func TestRunGitAuth_NoAuth_BuildsCmdAndPropagatesRunError(t *testing.T) {
 		Returns(errors.New("exit status 1")).
 		SideEffects(gomocker.ParamSideEffect[*exec.Cmd](0, 1, func(c *exec.Cmd) {
 			captured = c
-			if b, ok := c.Stderr.(*bytes.Buffer); ok {
-				b.WriteString("fatal: boom") // 模拟 git 写到 stderr 的内容
+			if w, ok := c.Stderr.(*progressWriter); ok {
+				_, _ = w.Write([]byte("fatal: boom")) // 模拟 git 写到 stderr 的内容
 			}
 		})).
 		Once()

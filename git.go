@@ -15,7 +15,9 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -24,6 +26,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -54,6 +57,10 @@ const (
 	helperEnvPass = "JUST_EDIT_GIT_PASS"
 	helperEnvHost = "JUST_EDIT_GIT_HOST"
 )
+
+// envGitCloneTimeout 限制一次克隆的总时长（见 cloneTimeout）：远端不可达或大仓库时，
+// 界面要拿到一个结论，而不是永远转圈。
+const envGitCloneTimeout = "JUST_EDIT_GIT_CLONE_TIMEOUT"
 
 var (
 	helperOnce sync.Once
@@ -313,10 +320,18 @@ func runGitAuth(useAuth bool, args ...string) (string, string, error) {
 	return out, eerr, err
 }
 
-// runGitCmd 真正拼参数并执行：safe.directory 白名单在最前，带凭据时再插一次性助手。
-// useAuth=true 时挂上一次性凭据助手，把内存里的登录信息喂给 git。
-// 所有 git 调用都设 GIT_TERMINAL_PROMPT=0，避免 git 卡在服务器终端的账号/密码提示上。
+// runGitCmd 执行一条普通 git 命令（无超时、不报进度）。真正的实现在 gitExec。
 func runGitCmd(useAuth bool, extraSafeDir string, args ...string) (string, string, error) {
+	return gitExec(context.Background(), useAuth, extraSafeDir, nil, "", args...)
+}
+
+// gitExec 是所有 git 调用的落点：拼参数、设工作目录与环境、执行、返回 stdout / stderr / 错误。
+// safe.directory 白名单在最前，useAuth=true 时再插一次性凭据助手，把内存里的登录信息喂给 git。
+// 所有 git 调用都设 GIT_TERMINAL_PROMPT=0，避免 git 卡在服务器终端的账号/密码提示上。
+//
+// prog != nil 时（只有克隆流程用）stderr 一边累积一边送进进度状态，phase 用来标「现在在第几步」；
+// ctx 带截止时间时，超时会被杀进程，返回的 err 里带 context.DeadlineExceeded。
+func gitExec(ctx context.Context, useAuth bool, extraSafeDir string, prog *cloneProgress, phase string, args ...string) (string, string, error) {
 	full := append(safeDirArgs(extraSafeDir), args...)
 	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	if useAuth {
@@ -338,14 +353,257 @@ func runGitCmd(useAuth bool, extraSafeDir string, args ...string) (string, strin
 			}
 		}
 	}
-	cmd := exec.Command("git", full...)
+	cmd := exec.CommandContext(ctx, "git", full...)
 	cmd.Dir = rootDir
 	cmd.Env = env
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	var stdout bytes.Buffer
+	sw := &progressWriter{prog: prog, phase: phase}
+	cmd.Stderr = sw
+	// 克隆流程里 stdout 也喂给进度状态（只转进度、不进 stderr 那份文本）：
+	// 「Initialized empty Git repository…」「Switched to a new branch…」这类每一步的说明
+	// 在不同 git 版本 / 平台上会走 stdout 或 stderr，两路都收，界面才不管什么平台都能看到叙事。
+	if prog != nil {
+		cmd.Stdout = io.MultiWriter(&stdout, &progressWriter{prog: prog, phase: phase, quiet: true})
+	} else {
+		cmd.Stdout = &stdout
+	}
 	err := cmd.Run()
-	return stdout.String(), stderr.String(), err
+	return stdout.String(), sw.buf.String(), err
+}
+
+// ---------------- 克隆进度：状态存内存，前端轮询 ----------------
+//
+// 为什么轮询而不是 SSE / WebSocket：这个仓库对外只有「一问一答的 JSON 接口」，
+// 加一条流式通道就得处理 flush、断线重连、CORS、登录头怎么带 —— 而克隆进度每秒一变，
+// 前端 800ms 问一次就够用，实现面小得多，也不会因为中间隔了一层反代缓冲而看不到进度。
+
+// cloneProgress 是一次克隆的现场（同一进程同时只允许一个克隆，见 handleGitClone 的 409 守卫）。
+type cloneProgress struct {
+	mu      sync.Mutex
+	active  bool
+	done    bool
+	phase   string   // 准备 / init / 配置远端 / 抓取远端 / 读取分支 / 检出
+	line    string   // git 最新那条进度行（已按 \r 折过）
+	log     []string // 最近若干条有意义的输出，给界面当尾巴看
+	percent int      // -1 = git 没给百分比
+	started time.Time
+	updated time.Time
+	errMsg  string
+	timeout int64 // 本次生效的超时（毫秒；0 = 不限）
+	// deadline 是**整次克隆**的截止点（零值 = 不限）。预算是整体一份，不是每步各给一份：
+	// 「最长跑 10 分钟」得是用户理解的那个意思，而不是最坏 5 × 10 分钟。
+	deadline time.Time
+	attempt  int // 第几次克隆（每次 begin 递增）：前端用它判断「这份现场是不是我刚发起的那次」
+}
+
+// newCloneProgress 给测试与初始化用：零值里 percent 得是 -1，不能假装「0%」。
+func newCloneProgress() *cloneProgress {
+	return &cloneProgress{percent: -1}
+}
+
+var cloneProg = newCloneProgress()
+
+// begin 占位开始一次克隆；已有克隆在跑就返回 false。
+func (p *cloneProgress) begin(timeoutMs int64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.active {
+		return false
+	}
+	now := now()
+	p.attempt++
+	p.active, p.done = true, false
+	p.phase, p.line, p.errMsg = "准备", "", ""
+	p.log, p.percent, p.timeout = nil, -1, timeoutMs
+	p.started, p.updated = now, now
+	p.deadline = time.Time{}
+	if timeoutMs > 0 {
+		p.deadline = now.Add(time.Duration(timeoutMs) * time.Millisecond)
+	}
+	return true
+}
+
+// budgetLeft 返回「这次克隆还剩多少时间」以及「有没有上限」。各步共用这份预算。
+func (p *cloneProgress) budgetLeft() (time.Duration, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.deadline.IsZero() {
+		return 0, false
+	}
+	return p.deadline.Sub(now()), true
+}
+
+// step 记录「现在在第几步 / 最新一行进度」。line 为空表示这一步刚开始。
+func (p *cloneProgress) step(phase, line string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.active {
+		return
+	}
+	if phase != "" {
+		p.phase = phase
+	}
+	if line != "" {
+		p.line = line
+		p.log = append(p.log, line)
+		if len(p.log) > 12 { // 界面只显示尾巴，留 12 条足够看清是在收对象还是在解析 delta
+			p.log = p.log[len(p.log)-12:]
+		}
+		if pct := progressPercent(line); pct >= 0 {
+			p.percent = pct
+		}
+	}
+	p.updated = now()
+}
+
+// finish 结束一次克隆；errMsg 非空表示失败（原样带 git 的说明）。
+func (p *cloneProgress) finish(errMsg string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.active, p.done, p.errMsg = false, true, errMsg
+	p.updated = now()
+}
+
+// snapshot 是给 /api/git/clone-status 的响应：只描述现场，不含地址里的凭据信息。
+func (p *cloneProgress) snapshot() map[string]any {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	elapsed := int64(0)
+	idle := int64(0)
+	if !p.started.IsZero() {
+		elapsed = now().Sub(p.started).Milliseconds()
+		idle = now().Sub(p.updated).Milliseconds()
+	}
+	return map[string]any{
+		"active":      p.active,
+		"done":        p.done,
+		"attempt":     p.attempt,
+		"phase":       p.phase,
+		"line":        p.line,
+		"log":         append([]string{}, p.log...),
+		"percent":     p.percent,
+		"elapsedMs":   elapsed,
+		"sinceLineMs": idle,
+		"timeoutMs":   p.timeout,
+		"error":       p.errMsg,
+	}
+}
+
+// progressPercent 从 git 的进度行里取百分比（"Receiving objects: 42% (12/30)"），没有就 -1。
+func progressPercent(line string) int {
+	i := strings.Index(line, "%")
+	if i <= 0 {
+		return -1
+	}
+	j := i
+	for j > 0 && line[j-1] >= '0' && line[j-1] <= '9' {
+		j--
+	}
+	if j == i {
+		return -1
+	}
+	if j > 0 {
+		switch line[j-1] {
+		case '-', '+', '.': // "-5%" / "1.5%" 这种不是 git 的整数百分比，别硬画进度条
+			return -1
+		}
+	}
+	n, err := strconv.Atoi(line[j:i])
+	if err != nil || n < 0 || n > 100 {
+		return -1
+	}
+	return n
+}
+
+// progressWriter 把 git 的输出同时喂给「完整文本」（响应与错误分类要用）
+// 和「进度状态」（界面要用）。git 的进度行靠 \r 覆写，所以按 \r 与 \n 双分隔切段，
+// 只把最后一段当成当前进度，别把整段覆写历史塞进界面。
+//
+// quiet=true 用于 stdout：只往进度状态里转一行一行，不留完整文本 ——
+// 响应里的 stdout / stderr 两份文本必须继续各归各，不然错误分类会看到混在一起的东西。
+type progressWriter struct {
+	buf   bytes.Buffer
+	prog  *cloneProgress
+	phase string
+	quiet bool
+}
+
+func (w *progressWriter) Write(b []byte) (int, error) {
+	if !w.quiet {
+		w.buf.Write(b)
+	}
+	if w.prog == nil {
+		return len(b), nil
+	}
+	text := string(b)
+	for _, seg := range strings.FieldsFunc(text+"\n", func(r rune) bool { return r == '\r' || r == '\n' }) {
+		seg = strings.TrimSpace(seg)
+		if seg != "" {
+			w.prog.step(w.phase, seg)
+		}
+	}
+	return len(b), nil
+}
+
+// cloneTimeout 决定一次克隆最多允许跑多久（网络卡死时至少有个结论，而不是永远吊着）。
+// JUST_EDIT_GIT_CLONE_TIMEOUT 支持 "10m" / "90s" / "1h30m" 这类写法，也支持裸秒数 "600"；
+// 0 或负数 = 不限制。默认 10 分钟。
+func cloneTimeout() time.Duration {
+	const dflt = 10 * time.Minute
+	raw := strings.TrimSpace(os.Getenv(envGitCloneTimeout))
+	if raw == "" {
+		return dflt
+	}
+	if d, err := time.ParseDuration(raw); err == nil {
+		return d
+	}
+	if secs, err := strconv.Atoi(raw); err == nil {
+		return time.Duration(secs) * time.Second
+	}
+	log.Printf("警告：%s=%q 认不出是时长（可用 10m / 90s / 600 这样的秒数），按默认 %s 处理", envGitCloneTimeout, raw, dflt)
+	return dflt
+}
+
+// cloneTimeoutError 统一的超时文案：说清「整次克隆」的上限、怎么调，并把
+// context.DeadlineExceeded 包进去，让上层用 errors.Is 认得出来。
+func cloneTimeoutError(to time.Duration) error {
+	return fmt.Errorf("整个克隆超过 %s 仍未结束（可以调大 %s，或改用更小的仓库/分支）：%w",
+		to, envGitCloneTimeout, context.DeadlineExceeded)
+}
+
+// cloneStepRun 执行克隆流程里的一步 git：带超时、带进度、带「可疑所有权」补一条白名单的重试。
+// 单独成函数也便于测试里打桩。超时不是让调用方去猜：把 context.DeadlineExceeded 包进错误，
+// 上层用 errors.Is 就能区分「网络卡死到点了」与「git 自己报错」。
+func cloneStepRun(phase string, useAuth bool, args ...string) (string, string, error) {
+	to := cloneTimeout()
+	ctx := context.Background()
+	var cancel context.CancelFunc
+	left, limited := cloneProg.budgetLeft()
+	if limited {
+		if left <= 0 {
+			// 整份预算已经花完：连进程都不必再起，直接按超时收场。
+			cloneProg.step(phase, "")
+			return "", "", cloneTimeoutError(to)
+		}
+		ctx, cancel = context.WithTimeout(ctx, left)
+		defer cancel()
+	}
+	cloneProg.step(phase, "")
+	out, eerr, err := gitExec(ctx, useAuth, "", cloneProg, phase, args...)
+	if err == nil {
+		return out, eerr, err
+	}
+	if extra := dubiousOwnershipPath(eerr); extra != "" && extra != rootDir {
+		cloneProg.step(phase, "补一条 safe.directory（"+extra+"）后重试")
+		out, eerr, err = gitExec(ctx, useAuth, extra, cloneProg, phase, args...)
+		if err == nil {
+			return out, eerr, err
+		}
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return out, eerr, cloneTimeoutError(to)
+	}
+	return out, eerr, err
 }
 
 // safeRemoteName 校验 git 远端名（origin / upstream 之类），拒绝任何可能被当成参数的路径或选项。
@@ -982,29 +1240,41 @@ func cloneIntoRoot(url, remote, branch string) cloneOutcome {
 		res.rolled = true
 		return fail(gitStatusForFailure(eerr, out), msg+note, capGitOut(eerr))
 	}
-
-	out, eerr, err := runGit("init")
-	res.output += stepText(out, eerr)
-	if err != nil {
-		return fail(gitStatusForFailure(eerr, out), "git init 失败：", capGitOut(eerr))
+	// 超时（网络卡死的典型形态）单独一条路：状态 504，文案里带上限时长与怎么调，
+	// 而不是含糊的「失败」—— 用户最需要知道的是「它到底还在不在跑、要不要再等」。
+	failStep := func(what, out, eerr string, err error) cloneOutcome {
+		if errors.Is(err, context.DeadlineExceeded) {
+			note := undoGitInit()
+			res.rolled = true
+			return fail(http.StatusGatewayTimeout, what+"超时："+err.Error()+note, capGitOut(eerr))
+		}
+		return rolledFail(what+"失败：", out, eerr)
 	}
 
-	out, eerr, err = runGit("remote", "add", remote, url)
+	out, eerr, err := cloneStepRun("init", false, "init")
 	res.output += stepText(out, eerr)
 	if err != nil {
-		return rolledFail("配置远端失败：", out, eerr)
+		return fail(gitStatusForFailure(eerr, out), "git init 失败："+err.Error(), capGitOut(eerr))
 	}
 
-	out, eerr, err = runGitAuth(true, "fetch", "--prune", remote)
+	out, eerr, err = cloneStepRun("配置远端", false, "remote", "add", remote, url)
 	res.output += stepText(out, eerr)
 	if err != nil {
-		return rolledFail("抓取远端失败：", out, eerr)
+		return failStep("配置远端", out, eerr, err)
 	}
 
-	listed, lerr, err := runGit("branch", "-r")
+	// --progress：git 只有在「不写进度就没人看」的终端上才默认输出百分比，
+	// 我们收的是管道，必须显式要，否则前端什么都看不到。
+	out, eerr, err = cloneStepRun("抓取远端", true, "fetch", "--prune", "--progress", remote)
+	res.output += stepText(out, eerr)
+	if err != nil {
+		return failStep("抓取远端", out, eerr, err)
+	}
+
+	listed, lerr, err := cloneStepRun("读取分支", false, "branch", "-r")
 	res.output += stepText(listed, lerr)
 	if err != nil {
-		return rolledFail("读取远端分支失败：", listed, lerr)
+		return failStep("读取远端分支", listed, lerr, err)
 	}
 
 	name, note := chooseCloneBranch(listed, remote, branch)
@@ -1015,9 +1285,14 @@ func cloneIntoRoot(url, remote, branch string) cloneOutcome {
 	}
 	res.branch = name
 
-	out, eerr, err = runGit("checkout", "-b", name, "--track", remote+"/"+name)
+	out, eerr, err = cloneStepRun("检出", false, "checkout", "-b", name, "--track", remote+"/"+name)
 	res.output += stepText(out, eerr)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			// 与「检出被同名文件挡住」同一策略：留着 .git，用户还能在 Git 菜单里继续处理。
+			return fail(http.StatusGatewayTimeout,
+				"检出 "+name+" 超时："+err.Error()+"（.git 保留，可在 Git 菜单里继续处理）", capGitOut(eerr))
+		}
 		// 不撤销：仓库已经 init + fetch 好了，留着 .git 用户才能在 Git 菜单里继续 fetch / 切换。
 		return fail(gitStatusForFailure(eerr, out), "检出 "+name+" 失败（目录里可能已有同名文件；.git 保留，可在 Git 菜单里继续处理）：", capGitOut(eerr))
 	}
@@ -1074,7 +1349,17 @@ func handleGitClone(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "当前目录下已经有一个 .git（可能上次操作中断，或在外部 git init 过），本接口不会覆盖它")
 		return
 	}
+	// 一次只允许一个克隆：进度状态是共享的，两个并发克隆会让界面显示出一锅粥的数字。
+	if !cloneProg.begin(cloneTimeout().Milliseconds()) {
+		writeErr(w, http.StatusConflict, "已经有一个克隆在跑（看 /api/git/clone-status），等它结束再试")
+		return
+	}
 	res := cloneIntoRoot(url, remote, branch)
+	if res.ok() {
+		cloneProg.finish("")
+	} else {
+		cloneProg.finish(strings.TrimSpace(res.msg + " " + res.failure))
+	}
 	if !res.ok() {
 		if res.failure == "" {
 			writeErr(w, res.status, res.msg)
@@ -1087,4 +1372,14 @@ func handleGitClone(w http.ResponseWriter, r *http.Request) {
 		"ok": true, "branch": res.branch, "remote": remote, "isRepo": true,
 		"output": capGitOut(res.output),
 	})
+}
+
+// GET /api/git/clone-status  克隆进度，供对话框轮询。
+// 只读、无参数；不含仓库地址（地址里可能有用户粘贴的凭据痕迹），只报阶段 / 百分比 / 最近输出。
+func handleGitCloneStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "GET only")
+		return
+	}
+	writeJSON(w, http.StatusOK, cloneProg.snapshot())
 }

@@ -42,6 +42,7 @@
 | POST | /api/git/push                     | `{"remote","branch","setUpstream":bool}`                       | `git push [--set-upstream] <remote> [branch]`                       |
 | POST | /api/git/ls-remote                | `{"remote"}`                                                   | 测试登录：返回远端分支列表，用于验证凭据可用                        |
 | POST | /api/git/clone                    | `{"url","branch"?,"remote"?}`                                  | 把远程仓库克隆进**稿件根目录本身**（`.git` 直接在根目录下）；`remote` 默认 `origin`，`branch` 留空 = 远端默认分支 |
+| GET  | /api/git/clone-status             | —                                                              | 克隆进度快照：`{active,done,attempt,phase,percent,line,log[],elapsedMs,sinceLineMs,timeoutMs,error}`；非仓库也照样 200 |
 | GET  | /api/frp/status                   | —                                                              | frp 隧道状态：进程 / 连线 / 代理 / 最近日志（不含 token）           |
 
 ### 错误与状态码约定
@@ -51,7 +52,7 @@
 - **登录**：启用后缺 / 错凭据 → `401 {"error":"login required"}`。`WWW-Authenticate: Basic` 挑战只给**导航请求**
   （地址栏直接打开 `/api/…`），页内 `fetch` 只拿状态码 —— 带挑战的 401 会让 Chrome 去弹原生认证框，
   弹不出来时 fetch 永不返回。判定发生在所有 handler 之前，所以 401 时不会有半套状态、也不会执行任何 git / 磁盘写。
-- **守卫顺序统一**：方法 → 是否 Git 仓库 → 参数。26 条接口全部有方法守卫，误用方法在任何状态下都是 `405`，
+- **守卫顺序统一**：方法 → 是否 Git 仓库 → 参数。27 条接口全部有方法守卫，误用方法在任何状态下都是 `405`，
   文案只有 `GET only` / `POST only` / `GET/POST only` 三种。
 - **克隆（`POST /api/git/clone`）的是仓库守卫反过来**：方法 → **已经是 Git 仓库 → 409** → 参数校验 →
   目录里已存在 `.git` 也 409（绝不覆盖别人的仓库）。地址只接受显式 `http(s)://`；`file://`、`ext::…`、`ssh://`、
@@ -60,6 +61,12 @@
   （现场回到克隆前），`checkout` 被 git 拒绝时（目录里有同名文件 → `would be overwritten` → `409 / conflict`）
   **保留** `.git`，让用户在 Git 菜单里继续处理。成功响应是 `{ok,branch,remote,isRepo,output}`；
   失败仍是 `{error,category}`，其中 `error` 前面拼了中文的步骤说明。
+- **克隆进度与超时**：`GET /api/git/clone-status` 只读，返回内存里那一份克隆现场（`phase` 是中文步骤名，
+  `percent` 为 `-1` 表示 git 这次没给百分比，`log` 是最近的输出尾巴、最多 12 条，`attempt` 是第几次克隆）；
+  里面不含仓库地址、也不含 git 命令行细节。同一时刻只允许一个克隆：第二条 `POST /api/git/clone` → `409`。
+  超过 `JUST_EDIT_GIT_CLONE_TIMEOUT`（默认 10 分钟，`0` = 不限）未结束 → `504`，`error` 里写明上限与怎么调；
+  这份预算按**整次克隆**计（五步共用剩余时间），不是每步各一份；
+  超时后的 `.git` 处置与同类失败一致（`checkout` 之前撤销、`checkout` 阶段保留）。
 - **路径**：缺 `path` → `400 "missing ?path="`；越出 `-root` → `400 "path escapes root"`；
   指到 `.just-edit/`（含目录本身，以及 `./`、`../`、反斜杠、大小写各种写法）→ `400 "reserved path"`。
 - **大小**：`/api/file` 正文 > 64 MiB、`/api/upload` 整个请求体 > 32 MiB → `413`，且不写盘、不截断。

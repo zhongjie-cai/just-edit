@@ -57,7 +57,7 @@ import (
 
 // ---------------- 契约 1：路由表完整性 + CORS + 预检 ----------------
 
-// apiPathsWant：main.go 里注册的 26 个 API 路径（不含 "/" 静态兜底）。
+// apiPathsWant：main.go 里注册的 27 个 API 路径（不含 "/" 静态兜底）。
 // 这份清单会和 main.go 源码双向核对（见 TestAPI_RouteTable_EveryRegisteredPath…），
 // 线上少注册 / 多注册 / 清单漏一条都会失败。
 var apiPathsWant = []string{
@@ -86,6 +86,7 @@ var apiPathsWant = []string{
 	"/api/git/push",
 	"/api/git/ls-remote",
 	"/api/git/clone",
+	"/api/git/clone-status",
 	"/api/frp/status",
 }
 
@@ -96,7 +97,7 @@ const apiBogusPath = "/api/definitely-not-registered"
 const apiFallbackPattern = "/api/"
 
 // 锁契约 1：
-// a) main.go 注册的路由集合 == 清单里的 26 个 API 路径 + "/"（静态兜底）+ "/api/"（API 兜底，双向核对）；
+// a) main.go 注册的路由集合 == 清单里的 27 个 API 路径 + "/"（静态兜底）+ "/api/"（API 兜底，双向核对）；
 // b) 每条 API 路径都被路由到"自己"（mux 自省 pattern 等于路径本身，而不是兜底 pattern），
 // 并且响应是 application/json —— 静态兜底只会给 text/plain 的 "404 page not found"；
 // c) 未注册的路径落到 "/api/" 兜底 → 404 + JSON {"error":"unknown api endpoint"}（不再是静态兜底的 text/plain）；
@@ -105,8 +106,8 @@ const apiFallbackPattern = "/api/"
 //
 // d) 每个响应都带 CORS 三件套（apiEnv.send 里对每个请求统一断言）。
 func TestAPI_RouteTable_EveryRegisteredPathIsRoutedAndCarriesCORS(t *testing.T) {
-	if len(apiPathsWant) != 26 {
-		t.Fatalf("清单里的 API 路径数 = %d, want 26", len(apiPathsWant))
+	if len(apiPathsWant) != 27 {
+		t.Fatalf("清单里的 API 路径数 = %d, want 27", len(apiPathsWant))
 	}
 	registered := routePatternsFromSource(t)
 	count := map[string]int{}
@@ -165,6 +166,7 @@ func TestAPI_RouteTable_EveryRegisteredPathIsRoutedAndCarriesCORS(t *testing.T) 
 		{"/api/git/push", http.StatusMethodNotAllowed},
 		{"/api/git/ls-remote", http.StatusMethodNotAllowed},
 		{"/api/git/clone", http.StatusMethodNotAllowed}, // POST-only；GET 先撞方法守卫（不是「不是仓库」的 409）
+		{"/api/git/clone-status", http.StatusOK},        // GET-only 的克隆进度：非仓库也照样 200（{"active":false,…}）
 		{"/api/frp/status", http.StatusOK},
 	}
 	if len(probes) != len(apiPathsWant) {
@@ -306,6 +308,9 @@ func TestAPI_MethodMatrix_ReadEndpointsRejectWriteMethods(t *testing.T) {
 		{http.MethodDelete, "/api/git/status", "GET only"},
 		{http.MethodPost, "/api/git/cred-status", "GET only"},
 		{http.MethodDelete, "/api/git/cred-status", "GET only"},
+		{http.MethodPost, "/api/git/clone-status", "GET only"},
+		{http.MethodPut, "/api/git/clone-status", "GET only"},
+		{http.MethodDelete, "/api/git/clone-status", "GET only"},
 		{http.MethodPut, "/api/frp/status", "GET only"}, // 批次 3：文案与全站一致
 		{http.MethodDelete, "/api/frp/status", "GET only"},
 		{http.MethodGet, "/api/upload", "POST only"},

@@ -345,6 +345,32 @@ button { cursor: pointer; }
 }
 .modal-row button:hover { border-color: var(--accent); color: var(--accent); }
 .modal-row button:disabled { color: var(--muted); cursor: default; }
+
+/* 克隆进度：对话框里那块会动的区域（阶段 + 百分比 + 最新一行 + 最近几条输出） */
+.gc-prog {
+  font-size: 12px; color: var(--ink-soft);
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px;
+  padding: 8px 10px; margin-bottom: 12px;
+}
+.gc-prog[hidden] { display: none; }
+.gc-head { color: var(--muted); margin-bottom: 6px; }
+.gc-prog-head { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+.gc-prog-head span:last-child { color: var(--accent); font-variant-numeric: tabular-nums; }
+.gc-bar { height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; }
+.gc-bar-fill { display: block; height: 100%; width: 0; background: var(--accent); transition: width .4s ease; }
+/* git 没给百分比（还没开始收对象、或在解析 delta）时，给一条来回跑的小条：
+   「在动」和「卡住」得看得出区别，否则用户只能猜。 */
+.gc-bar-fill.gc-run { width: 6%; animation: gc-run 1.2s ease-in-out infinite alternate; }
+@keyframes gc-run { from { transform: translateX(0); } to { transform: translateX(1500%); } }
+.gc-line { margin-top: 6px; word-break: break-word; }
+pre.gc-log {
+  white-space: pre-wrap; word-break: break-word; max-height: 7em; overflow: auto;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 11px; line-height: 1.5; color: var(--ink-soft);
+  background: var(--panel); border: 1px solid var(--line); border-radius: 4px;
+  padding: 6px 8px; margin: 6px 0 0;
+}
+pre.gc-log[hidden] { display: none; }
 pre.git-out {
   white-space: pre-wrap; word-break: break-word;
   font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;

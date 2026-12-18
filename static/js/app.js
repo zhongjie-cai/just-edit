@@ -1055,8 +1055,78 @@
     });
   }
 
+  // 克隆进度：POST 还挂着的时候，每 800ms 问一次 /api/git/clone-status，把后端的现场
+  // （第几步、百分比、最新一行、最近几条输出、已经等了多久）显示在对话框里；
+  // 对话框被关掉时也镜像到状态栏 —— 网络卡死时用户要的不是转圈，而是
+  // 「到哪一步了 / 多久没新东西了 / 最晚等多久」。
+  var clonePoll = null;  // setInterval 句柄
+  var cloneAttempt0 = 0; // 发起前看到的 attempt 计数：用它认出「这份现场是不是我刚点的那次」
+
+  function stopClonePoll() {
+    if (clonePoll) { clearInterval(clonePoll); clonePoll = null; }
+  }
+
+  function fmtDur(ms) {
+    var s = Math.max(0, Math.round((ms || 0) / 1000));
+    if (s < 60) return s + ' 秒';
+    var m = Math.floor(s / 60);
+    if (m < 60) return m + ' 分 ' + (s % 60) + ' 秒';
+    return Math.floor(m / 60) + ' 小时 ' + (m % 60) + ' 分';
+  }
+
+  function renderCloneProgress(st) {
+    if (!st || !(st.attempt > cloneAttempt0)) return; // 上一轮留下的现场，别当本轮显示
+    var pct = (typeof st.percent === 'number' && st.percent >= 0) ? st.percent : -1;
+    var line = st.line || '（git 还没输出进度）';
+    if (st.sinceLineMs > 8000) line += '（已经 ' + fmtDur(st.sinceLineMs) + ' 没有新输出）';
+    var head = (st.active ? '克隆中：' : '本轮克隆：') + (st.phase || '…') +
+      (pct >= 0 ? ' ' + pct + '%' : '') + ' ｜ 已用 ' + fmtDur(st.elapsedMs) +
+      (st.timeoutMs ? ' ｜ 上限 ' + fmtDur(st.timeoutMs) : ' ｜ 不限时');
+    setStatus(head);
+    var box = document.getElementById('gcProg');
+    if (!box) return; // 对话框已关：只留状态栏那份
+    box.hidden = false;
+    var set = function (id, text) { var n = document.getElementById(id); if (n) n.textContent = text; };
+    set('gcHead', head);
+    set('gcPhase', '当前步骤：' + (st.phase || '…'));
+    set('gcPct', pct >= 0 ? pct + '%' : '（git 未给百分比）');
+    set('gcLine', line);
+    var bar = document.getElementById('gcBar');
+    if (bar) {
+      bar.style.width = (pct >= 0 ? pct : 6) + '%';
+      bar.className = pct >= 0 ? 'gc-bar-fill' : 'gc-bar-fill gc-run';
+    }
+    var log = document.getElementById('gcLog');
+    if (log) {
+      var txt = (st.log || []).slice(-8).join('\n');
+      log.textContent = txt;
+      log.hidden = !txt;
+      log.scrollTop = log.scrollHeight;
+    }
+  }
+
+  function pollCloneStatus() {
+    return api('/api/git/clone-status').then(function (r) { return r.json(); })
+      .then(renderCloneProgress)
+      .catch(function () { /* 轮询本身失败不打扰用户：POST 那条才是结论 */ });
+  }
+
+  function resetCloneProgress(root) {
+    var box = root.querySelector('#gcProg');
+    if (!box) return;
+    box.hidden = true;
+    ['gcHead', 'gcPhase', 'gcPct', 'gcLine'].forEach(function (id) {
+      var n = root.querySelector('#' + id);
+      if (n) n.textContent = '';
+    });
+    var log = root.querySelector('#gcLog');
+    if (log) { log.textContent = ''; log.hidden = true; }
+    var bar = root.querySelector('#gcBar');
+    if (bar) { bar.style.width = '0'; bar.className = 'gc-bar-fill'; }
+  }
+
   // 克隆：把远程仓库装进「当前稿件根目录本身」—— .git 直接落在根目录，不会多套一层与仓库同名的子目录。
-  // 后端走 init + remote add + fetch + checkout（不是 `git clone url .`，因为根目录里通常已有稿件，
+  // 后端走 init + remote add + fetch --progress + checkout（不是 `git clone url .`，因为根目录里通常已有稿件，
   // git 会拒绝「目标目录非空」）；已有同名文件时 git 会拒绝检出并列出清单（409），这里原样显示。
   function openClone() {
     var html =
@@ -1064,6 +1134,13 @@
       '<label>分支（留空 = 用远端默认分支；远端分支多又没默认指针时必填）<input type="text" id="gcBranch" placeholder="如 main" autocomplete="off"></label>' +
       '<div class="modal-note">仓库会装进<b>当前稿件根目录</b>（<code>.git</code> 直接建在该目录下），已有的稿件不会被覆盖。' +
       '远端账户用当前已登录的 Git 凭据：<span id="gcWho"></span>。</div>' +
+      '<div id="gcProg" class="gc-prog" hidden>' +
+      '<div class="gc-head" id="gcHead"></div>' +
+      '<div class="gc-prog-head"><span id="gcPhase"></span><span id="gcPct"></span></div>' +
+      '<div class="gc-bar"><i id="gcBar" class="gc-bar-fill"></i></div>' +
+      '<div class="gc-line" id="gcLine"></div>' +
+      '<pre class="gc-log" id="gcLog" hidden></pre>' +
+      '</div>' +
       '<div id="gcMsg" class="modal-msg"></div>';
     openModal('克隆远程仓库到当前目录', html, function (root, close) {
       var url = mval(root, '#gcUrl').trim();
@@ -1072,17 +1149,29 @@
       var ok = root.querySelector('.modal-ok');
       if (ok) { ok.disabled = true; ok.textContent = '克隆中…（仓库大会比较久）'; }
       msg(root, '#gcMsg', '');
-      api('/api/git/clone', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+      resetCloneProgress(root);
+      // 收尾时再读一次状态：一两秒就失败的情况轮询周期内来不及看到，
+      // 但「停在哪一步、git 最后说了什么」正是用户最想知道的。
+      var settle = function () { stopClonePoll(); return pollCloneStatus(); };
+      api('/api/git/clone-status').then(function (r) { return r.json(); }).then(function (st0) {
+        cloneAttempt0 = (st0 && typeof st0.attempt === 'number') ? st0.attempt : 0;
+        clonePoll = setInterval(pollCloneStatus, 800);
+        return api('/api/git/clone', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+        });
       }).then(function (r) { return r.json(); }).then(function (d) {
-        close();
-        setStatus('已克隆到当前目录（分支 ' + (d.branch || '?') + '，remote=' + (d.remote || 'origin') + '）');
-        refreshGitCloneItem(); // 已经是仓库 → 这一项收起，fetch / pull / push 那几项才真能用
-        loadFileList();        // 仓库里的稿件是新出现的，稿件列表要重取
-        if (d.output) showGitResult('git clone 输出', d.output);
+        return settle().then(function () {
+          close();
+          setStatus('已克隆到当前目录（分支 ' + (d.branch || '?') + '，remote=' + (d.remote || 'origin') + '）');
+          refreshGitCloneItem(); // 已经是仓库 → 这一项收起，fetch / pull / push 那几项才真能用
+          loadFileList();        // 仓库里的稿件是新出现的，稿件列表要重取
+          if (d.output) showGitResult('git clone 输出', d.output);
+        });
       }).catch(function (e) {
-        msg(root, '#gcMsg', '克隆失败：' + e.message);
-        if (ok) { ok.disabled = false; ok.textContent = '开始克隆'; }
+        settle().then(function () {
+          msg(root, '#gcMsg', '克隆失败：' + e.message);
+          if (ok) { ok.disabled = false; ok.textContent = '开始克隆'; }
+        });
       });
     }, '开始克隆');
     var who = document.getElementById('gcWho');
@@ -1091,6 +1180,7 @@
         ? (gitCred.username + (gitCred.host ? ' @ ' + gitCred.host : ''))
         : '（还没有登录，公开仓库能克隆，私有仓库会失败）';
     }
+    pollCloneStatus(); // 打开时先取一次：上一轮失败留下的现场能看到，也顺手校准 attempt 基准
   }
 
   function openFetch() {

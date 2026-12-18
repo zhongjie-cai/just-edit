@@ -3,7 +3,7 @@
 [![CI](https://github.com/zhongjie-cai/just-edit/actions/workflows/ci.yaml/badge.svg)](https://github.com/zhongjie-cai/just-edit/actions/workflows/ci.yaml)
 [![Coverage Status](https://coveralls.io/repos/github/zhongjie-cai/just-edit/badge.svg?branch=main)](https://coveralls.io/github/zhongjie-cai/just-edit?branch=main)
 ![Go 覆盖率](https://img.shields.io/badge/Go%20coverage-100.0%25-brightgreen)
-![JS 覆盖率](https://img.shields.io/badge/JS%20coverage-81.0%25-yellowgreen)
+![JS 覆盖率](https://img.shields.io/badge/JS%20coverage-81.8%25-yellowgreen)
 
 面向长篇书稿的 Web 在线编辑与审阅工具。单二进制 Go HTTP 服务（仅用标准库，零第三方依赖），
 前端静态资源通过 `//go:embed static` 打进二进制，**运行时不需要携带 `static/`**。
@@ -54,7 +54,9 @@
   机制与限制见 [DESIGN.md](DESIGN.md) 的「Git 登录与凭据」。
 - 克隆到当前目录：已配好 Git 账户、而当前稿件目录**还不是**仓库时，Git 菜单里会多出「克隆 (clone)…」，
   填一个 `http(s)` 仓库地址就把该仓库装进**稿件根目录本身**（`.git` 直接建在根目录下，不会多套一层同名子目录），
-  用的就是刚才那份账户；目录里已有的稿件不会被覆盖（同名冲突时 git 会拒绝检出并列出清单）。见「Git 使用」。
+  用的就是刚才那份账户；目录里已有的稿件不会被覆盖（同名冲突时 git 会拒绝检出并列出清单）。
+  克隆过程中对话框会显示进度：第几步、百分比、git 的最新原话、最近几条输出，以及「已用多久 / 上限多久」；
+  关掉对话框也会把这份进度镜像到状态栏。见「Git 使用」。
 - frp 隧道（可选）：`-frpc-config` / `JUST_EDIT_FRPC_CONFIG` 指定 frpc 配置文件后，启动时自动拉起
   `frpc -c <配置>`，并在后台验证有没有连上 frps；顶栏常驻状态徽标，`GET /api/frp/status`
   持续给出连线状态与最近日志；just-edit 退出时会把 frpc 一起收掉（Linux 上连 `kill -9` 也收，
@@ -111,6 +113,7 @@ login required (HTTP Basic, user=编辑, 用户名来自 flag, 口令来自 env 
 
 另有三个可选环境变量用于预置 Git 凭据（只驻留内存、不落盘）：
 `JUST_EDIT_GIT_USER` / `JUST_EDIT_GIT_PASS` / `JUST_EDIT_GIT_HOST`，详见 [DESIGN.md](DESIGN.md) 的「Git 登录与凭据」。
+  克隆还有个上限时长 `JUST_EDIT_GIT_CLONE_TIMEOUT`（默认 10 分钟；`10m` / `90s` / 裸秒数 `600` 都认，`0` = 不限），见「Git 使用」。
 还有一个 `JUST_EDIT_FRPC_BIN`：`frpc` 不在 PATH 里时用它显式指定可执行文件路径，见「frp 隧道（可选）」。
 
 ## 容器部署
@@ -260,6 +263,11 @@ JUST_EDIT_LOGIN_USER=编辑 JUST_EDIT_LOGIN_PASS='p@ss 词' ./just-edit -root /s
   远端有多个分支又没有默认指针时会要求填分支名。已有稿件不会被悄悄覆盖：真有同名文件时 git 拒绝检出
   （409，响应里带那份文件清单），此时 `.git` 保留，可以继续 fetch / 切换处理。
   接口细节见 [API.md](API.md) 的 `/api/git/clone`，为什么不用 `git clone .` 见 [DESIGN.md](DESIGN.md)。
+- **克隆看得到进度、也有上限**：对话框里显示当前步骤（配置远端 / 抓取远端 / 读取分支 / 检出）、
+  git 给的百分比与最新一行、最近几条输出，还有「已用 N 分 N 秒 ｜ 上限 10 分 0 秒」；超过 8 秒没有新东西时
+  会补一句「已经 N 秒没有新输出」，这样「网络卡死」与「还在收对象」看得出区别。整个克隆最长跑
+  `JUST_EDIT_GIT_CLONE_TIMEOUT`（默认 10 分钟；`10m` / `90s` / 裸秒数 `600` 都认，`0` = 不限），
+  到点回 `504` 并说明怎么调大 —— 不会永远转圈。同一时间只允许一个克隆（第二个请求直接 409）。
 - 建议把 `.just-edit/` 加入 `.gitignore`，避免标注文件混入稿件提交。
 
 ## frp 隧道（可选）
