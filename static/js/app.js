@@ -294,7 +294,10 @@
   }
 
   function attemptLogin() {
-    var user = (els.loginUser && els.loginUser.value) || '';
+    // 用户名按和服务端一样的口径清掉两侧空格（服务端读环境变量时也 TrimSpace），
+    // 否则「复制粘贴多带一个空格」只会得到一句令人困惑的「用户名或口令不对」。
+    // 口令不动：空格可能就是口令的一部分。
+    var user = ((els.loginUser && els.loginUser.value) || '').trim();
     var pass = (els.loginPass && els.loginPass.value) || '';
     if (!user || !pass) { loginFeedback('用户名和口令都要填', false); return Promise.resolve(false); }
     var header = basicHeader(user, pass);
@@ -765,11 +768,18 @@
   // 导出走 fetch + blob 下载，不再用 window.location.href 导航：
   // 服务器要求登录时，导航带不上 Authorization 头（浏览器只会用弹原生框的方式要凭据），
   // 走 fetch 就能复用 api() 里那份凭据，文件名也从 Content-Disposition 里取。
+  // 从 Content-Disposition 取下载名。服务端两个名字都发：filename*=UTF-8''… 是真名（RFC 5987），
+  // filename="…" 只是给不认 filename* 的老浏览器的 ASCII 兜底（中文会被换成下划线）。
   function filenameFromDisposition(v) {
     if (!v) return '';
-    var m = v.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i);
-    if (!m) return '';
-    try { return decodeURIComponent(m[1]); } catch (e) { return m[1]; }
+    var m = v.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
+    if (m) {
+      try { return decodeURIComponent(m[1]); } catch (e) { /* 编码坏了就落到兜底名 */ }
+    }
+    m = v.match(/filename\s*=\s*"([^"]*)"/); // 引号里允许分号，别再在分号处截一刀
+    if (m) return m[1];
+    m = v.match(/filename\s*=\s*([^;]+)/);
+    return m ? m[1].trim() : '';
   }
 
   function saveBlob(name, blob) {

@@ -256,8 +256,11 @@ func TestWithAuth_exemptAndRejections(t *testing.T) {
 			if rec.Code != http.StatusUnauthorized {
 				t.Fatalf("code = %d, want 401", rec.Code)
 			}
-			if got := rec.Header().Get("WWW-Authenticate"); !strings.HasPrefix(got, `Basic realm="just-edit"`) {
-				t.Errorf("缺少 Basic 挑战头: %q", got)
+			// 这些是「页内 fetch」形状的请求（没有 Sec-Fetch-Mode: navigate，Accept 也不索要 text/html）：
+			// 刻意不发 WWW-Authenticate 挑战，否则 Chrome 会去弹它自己的认证框，
+			// fetch 的 Promise 不 settle，前端那句「用户名或口令不对」就写不出来。
+			if got := rec.Header().Get("WWW-Authenticate"); got != "" {
+				t.Errorf("页内请求形状的 401 不该带 Basic 挑战头，实际 %q", got)
 			}
 			var body map[string]any
 			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
@@ -265,6 +268,59 @@ func TestWithAuth_exemptAndRejections(t *testing.T) {
 			}
 			if body["error"] != "login required" || len(body) != 1 {
 				t.Errorf("错误体形状不对: %v", body)
+			}
+		})
+	}
+}
+
+// 测：Basic 挑战只给「导航」请求（人在地址栏直接打开 /api/…），页内 fetch / XHR / API 客户端只拿 401 + JSON。
+// 这条不是讲究，是登录框能不能工作的关键：带 WWW-Authenticate 的 401 会让 Chrome 去弹它自己的认证对话框，
+// 而对话框弹不出来时（无头、或页面不允许）fetch 的 Promise 永远不 settle ——
+// 结果就是「用户名或口令不对」写不出来、api() 里 401 → 退回登录遮罩的兜底也进不去。
+func TestRequireLogin_challengeOnlyForNavigations(t *testing.T) {
+	withLogin(t, true, "editor", "s3cret")
+	h := withAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}))
+	cases := []struct {
+		name          string
+		fetchMode     string
+		accept        string
+		wantChallenge bool
+	}{
+		{"地址栏直接打开", "navigate", "text/html,application/xhtml+xml", true},
+		{"只有 Accept 要 html 的老浏览器", "", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", true},
+		{"Accept 里 TEXT/HTML 大写混着写", "", "Text/HTML;q=0.9,*/*", true},
+		{"Sec-Fetch-Mode 大小写混着写", "Navigate", "*/*", true},
+		{"页内 fetch（cors + */*）", "cors", "*/*", false},
+		{"页内 fetch 不带 Accept", "cors", "", false},
+		{"页内 no-cors 请求", "no-cors", "*/*", false},
+		{"命令行 curl 默认 Accept", "", "*/*", false},
+		{"什么头都不带", "", "", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/api/files", nil)
+			if c.fetchMode != "" {
+				r.Header.Set("Sec-Fetch-Mode", c.fetchMode)
+			}
+			if c.accept != "" {
+				r.Header.Set("Accept", c.accept)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, r)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("code = %d, want 401", rec.Code)
+			}
+			got := rec.Header().Get("WWW-Authenticate")
+			if c.wantChallenge && !strings.HasPrefix(got, `Basic realm="just-edit"`) {
+				t.Errorf("%s：导航请求应当带 Basic 挑战，实际 %q", c.name, got)
+			}
+			if !c.wantChallenge && got != "" {
+				t.Errorf("%s：非导航请求不该带挑战（会让页内 fetch 挂死），实际 %q", c.name, got)
+			}
+			if body := rec.Body.String(); !strings.Contains(body, "login required") {
+				t.Errorf("401 响应体应当仍是 login required 那一句，实际 %s", body)
 			}
 		})
 	}
@@ -369,12 +425,28 @@ func TestAuth_Contract_EveryAPIEndpointRequiresLogin(t *testing.T) {
 		if msg == "" {
 			t.Errorf("%s 的 401 响应体形状不对: %s", p, resp.text())
 		}
-		if got := resp.header.Get("WWW-Authenticate"); !strings.HasPrefix(got, `Basic realm="just-edit"`) {
-			t.Errorf("%s 缺少 Basic 挑战头: %q", p, got)
+		// 客户端是 API 请求形状（不带 Sec-Fetch-Mode / Accept），所以这里刻意**不该**有挑战头：
+		// 带上之后 Chrome 会去弹原生认证框，页内 fetch 就永远不返回（详见 TestRequireLogin_challengeOnlyForNavigations）。
+		if got := resp.header.Get("WWW-Authenticate"); got != "" {
+			t.Errorf("%s：API 请求形状的 401 不该带 Basic 挑战，实际 %q", p, got)
 		}
 		if got := authedSend(t, env, http.MethodGet, target, ""); got.status == http.StatusUnauthorized {
 			t.Errorf("%s 带上正确凭据后仍然 401: %s", p, got.text())
 		}
+	}
+
+	// 同一条链上，「地址栏直接打开」这种导航形状仍然拿到挑战：便利保留，但只限导航。
+	// 直接打在 srv.Config.Handler 上，走的就是 main.go 那条 withCORS(withAuth(mux))。
+	nav := httptest.NewRequest(http.MethodGet, "/api/files", nil)
+	nav.Header.Set("Sec-Fetch-Mode", "navigate")
+	nav.Header.Set("Accept", "text/html,application/xhtml+xml")
+	navRec := httptest.NewRecorder()
+	env.srv.Config.Handler.ServeHTTP(navRec, nav)
+	if navRec.Code != http.StatusUnauthorized {
+		t.Fatalf("导航请求 code = %d, want 401", navRec.Code)
+	}
+	if got := navRec.Header().Get("WWW-Authenticate"); !strings.HasPrefix(got, `Basic realm="just-edit"`) {
+		t.Errorf("导航请求应当带 Basic 挑战，实际 %q", got)
 	}
 }
 

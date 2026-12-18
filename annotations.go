@@ -461,7 +461,7 @@ func handleExportJSON(w http.ResponseWriter, r *http.Request) {
 	}
 	name := strings.TrimSuffix(filepath.Base(rel), filepath.Ext(rel))
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", name+".annotations.json"))
+	w.Header().Set("Content-Disposition", contentDisposition(name+".annotations.json"))
 	_ = json.NewEncoder(w).Encode(annotationsFile{File: rel, Annotations: list})
 }
 
@@ -495,7 +495,7 @@ func handleExportMD(w http.ResponseWriter, r *http.Request) {
 
 	name := strings.TrimSuffix(filepath.Base(rel), filepath.Ext(rel))
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", name+".reviewed.md"))
+	w.Header().Set("Content-Disposition", contentDisposition(name+".reviewed.md"))
 
 	body := string(src)
 	fmt.Fprintf(w, "<!-- just-edit export | file: %s | time: %s -->\n\n", rel, now().Format(time.RFC3339))

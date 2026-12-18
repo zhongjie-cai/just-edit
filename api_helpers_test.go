@@ -323,7 +323,7 @@ func (r *apiResp) needCORS(t *testing.T) {
 	want := map[string]string{
 		"Access-Control-Allow-Origin":  "*",
 		"Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-		"Access-Control-Allow-Headers": "Content-Type",
+		"Access-Control-Allow-Headers": "Content-Type, Authorization",
 	}
 	for k, v := range want {
 		if got := r.header.Get(k); got != v {
@@ -537,4 +537,10 @@ func routePatternsFromSource(t *testing.T) []string {
 		t.Fatal("main.go 里没找到任何 mux.HandleFunc/Handle 注册，路由表抓取正则失效了")
 	}
 	return out
+}
+
+// wantDisposition 拼出导出接口应当发的下载头：ASCII 稿件名时兜底名与 filename* 内容一致，
+// 但两条都必须在（filename*=UTF-8”… 才是真名，见 util.go 的 contentDisposition）。
+func wantDisposition(name string) string {
+	return `attachment; filename="` + name + `"; filename*=UTF-8''` + name
 }

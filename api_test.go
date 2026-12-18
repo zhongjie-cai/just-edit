@@ -43,6 +43,7 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -1022,8 +1023,8 @@ func TestAPI_ExportJSON_HeadersAndBodyShapeMatchListAndDisk(t *testing.T) {
 	if ct := resp.header.Get("Content-Type"); ct != "application/json; charset=utf-8" {
 		t.Errorf("Content-Type = %q, want application/json; charset=utf-8", ct)
 	}
-	if cd := resp.header.Get("Content-Disposition"); cd != `attachment; filename="notes.annotations.json"` {
-		t.Errorf("Content-Disposition = %q, want attachment; filename=\"notes.annotations.json\"（只取 basename 去后缀）", cd)
+	if cd := resp.header.Get("Content-Disposition"); cd != wantDisposition("notes.annotations.json") {
+		t.Errorf("Content-Disposition = %q, want %s（只取 basename 去后缀；ASCII 兜底名与 filename* 都要在）", cd, wantDisposition("notes.annotations.json"))
 	}
 	obj := resp.needJSON(t)
 	needKeys(t, obj, "file", "annotations")
@@ -1058,7 +1059,7 @@ func TestAPI_ExportMD_HeaderCommentBodyAndAnnotationIndex(t *testing.T) {
 	if ct := resp.header.Get("Content-Type"); ct != "text/markdown; charset=utf-8" {
 		t.Errorf("Content-Type = %q, want text/markdown; charset=utf-8", ct)
 	}
-	if cd := resp.header.Get("Content-Disposition"); cd != `attachment; filename="notes.reviewed.md"` {
+	if cd := resp.header.Get("Content-Disposition"); cd != wantDisposition("notes.reviewed.md") {
 		t.Errorf("Content-Disposition = %q", cd)
 	}
 	body := resp.text()
@@ -2111,7 +2112,7 @@ func TestAPI_Scenario_WriteThenAnnotateUpdateDeleteThenExport(t *testing.T) {
 
 	// 7) GET /api/export/json：下载名只取 basename，内容与列表一致
 	exportJSON := env.get("/api/export/json?"+apiQ(map[string]string{"path": rel})).needStatus(t, http.StatusOK)
-	if cd := exportJSON.header.Get("Content-Disposition"); cd != `attachment; filename="ch1.annotations.json"` {
+	if cd := exportJSON.header.Get("Content-Disposition"); cd != wantDisposition("ch1.annotations.json") {
 		t.Errorf("Content-Disposition = %q, want 剥掉目录成分后的 ch1.annotations.json", cd)
 	}
 	exportedJSON := exportJSON.needJSON(t)
@@ -2123,7 +2124,7 @@ func TestAPI_Scenario_WriteThenAnnotateUpdateDeleteThenExport(t *testing.T) {
 
 	// 8) GET /api/export/md：导出头注释 + 原稿全文 + 批注索引，且被删的那条不再出现
 	exportMD := env.get("/api/export/md?"+apiQ(map[string]string{"path": rel})).needStatus(t, http.StatusOK)
-	if cd := exportMD.header.Get("Content-Disposition"); cd != `attachment; filename="ch1.reviewed.md"` {
+	if cd := exportMD.header.Get("Content-Disposition"); cd != wantDisposition("ch1.reviewed.md") {
 		t.Errorf("Content-Disposition = %q", cd)
 	}
 	md := exportMD.text()
@@ -2515,7 +2516,7 @@ func TestAPI_Boundary_BrokenAnnotationStoreOnDiskLeadsTo500(t *testing.T) {
 	if !strings.Contains(repairedMD.text(), "## Review Annotations (1)") || !strings.Contains(repairedMD.text(), "正文一段。") {
 		t.Errorf("修好之后 export/md 的导出内容不对: %q", truncate(repairedMD.text(), 300))
 	}
-	if cd := repairedMD.header.Get("Content-Disposition"); cd != `attachment; filename="x.reviewed.md"` {
+	if cd := repairedMD.header.Get("Content-Disposition"); cd != wantDisposition("x.reviewed.md") {
 		t.Errorf("修好之后 export/md 的下载名 = %q", cd)
 	}
 
@@ -2538,4 +2539,72 @@ func TestAPI_Boundary_BrokenAnnotationStoreOnDiskLeadsTo500(t *testing.T) {
 	}
 	// GET 仍然 500：坏文件在用户（或外部编辑器）修好之前不会恢复。
 	env.get("/api/annotations?"+apiQ(map[string]string{"path": rel})).needStatus(t, http.StatusInternalServerError)
+}
+
+// ---------------- 导出下载名：中文、分号、空格 ----------------
+
+var (
+	dispositionExtRe   = regexp.MustCompile(`filename\*=UTF-8''([^;]+)`)
+	dispositionASCIIRe = regexp.MustCompile(`filename="([^"]*)"`)
+)
+
+// 测：稿件名里有中文 / 分号 / 空格时，下载名既不截断也不乱码。
+// 断的是「客户端能否还原出真名」这个结果，而不是服务端字符串长什么样：
+// 从 filename*=UTF-8”… 取出并百分号解码，必须逐字符等于真名；
+// 整个头里不许出现裸的非 ASCII 字节（HTTP 头没有编码协商，裸 UTF-8 会被浏览器按 latin1 解成乱码）；
+// ASCII 兜底名里不许残留分号 / 引号 / 反斜杠（否则老浏览器照样在分号处截一刀）。
+func TestAPI_Export_DispositionKeepsUnicodeAndSemicolonNames(t *testing.T) {
+	env := newAPIEnv(t)
+	cases := []struct {
+		path string
+		want string
+		why  string
+	}{
+		{"we;ird.md", "we;ird.annotations.json", "名字里带分号"},
+		{"第一章.md", "第一章.annotations.json", "中文名字"},
+		{"带 空格 和;号.md", "带 空格 和;号.annotations.json", "空格加分号混着"},
+	}
+	for _, c := range cases {
+		env.writeManuscript(c.path, "# 标题\n\n正文一段。\n")
+		resp := env.get("/api/export/json?"+apiQ(map[string]string{"path": c.path})).needStatus(t, http.StatusOK)
+		cd := resp.header.Get("Content-Disposition")
+		if cd == "" {
+			t.Fatalf("%s：没有 Content-Disposition", c.why)
+		}
+		for i := 0; i < len(cd); i++ {
+			if cd[i] > 0x7f {
+				t.Fatalf("%s：下载头里有裸的非 ASCII 字节 0x%02X，浏览器会按 latin1 解成乱码: %q", c.why, cd[i], cd)
+			}
+		}
+		m := dispositionExtRe.FindStringSubmatch(cd)
+		if m == nil {
+			t.Fatalf("%s：缺少 filename*=UTF-8''…: %q", c.why, cd)
+		}
+		got, err := url.PathUnescape(m[1])
+		if err != nil {
+			t.Fatalf("%s：filename* 百分号解码失败 %v（%q）", c.why, err, m[1])
+		}
+		if got != c.want {
+			t.Errorf("%s：还原出的下载名 = %q, want %q", c.why, got, c.want)
+		}
+		b := dispositionASCIIRe.FindStringSubmatch(cd)
+		if b == nil {
+			t.Fatalf("%s：缺少给老浏览器的 filename=\"…\": %q", c.why, cd)
+		}
+		if strings.ContainsAny(b[1], `;"\`) {
+			t.Errorf("%s：ASCII 兜底名里残留了危险字符 %q（完整头 %q）", c.why, b[1], cd)
+		}
+	}
+
+	// export/md 走同一套下载头生成。
+	env.writeManuscript("第一章.md", "# 标题\n\n正文一段。\n")
+	cd := env.get("/api/export/md?"+apiQ(map[string]string{"path": "第一章.md"})).
+		needStatus(t, http.StatusOK).header.Get("Content-Disposition")
+	m := dispositionExtRe.FindStringSubmatch(cd)
+	if m == nil {
+		t.Fatalf("export/md 缺少 filename*: %q", cd)
+	}
+	if got, err := url.PathUnescape(m[1]); err != nil || got != "第一章.reviewed.md" {
+		t.Errorf("export/md 还原出的下载名 = %q (err %v)", got, err)
+	}
 }

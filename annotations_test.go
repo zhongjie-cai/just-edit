@@ -1762,7 +1762,7 @@ func TestHandleExportJSON_successDownloadsAttachment(t *testing.T) {
 	if got := rec.Header().Get("Content-Type"); got != "application/json; charset=utf-8" {
 		t.Fatalf("Content-Type = %q", got)
 	}
-	if got := rec.Header().Get("Content-Disposition"); got != `attachment; filename="ch01.annotations.json"` {
+	if got := rec.Header().Get("Content-Disposition"); got != wantDisposition("ch01.annotations.json") {
 		t.Fatalf("Content-Disposition = %q", got)
 	}
 	var af annotationsFile
@@ -1915,7 +1915,7 @@ func TestHandleExportMD_successRendersAnnotations(t *testing.T) {
 	if got := rec.Header().Get("Content-Type"); got != "text/markdown; charset=utf-8" {
 		t.Fatalf("Content-Type = %q", got)
 	}
-	if got := rec.Header().Get("Content-Disposition"); got != `attachment; filename="ch01.reviewed.md"` {
+	if got := rec.Header().Get("Content-Disposition"); got != wantDisposition("ch01.reviewed.md") {
 		t.Fatalf("Content-Disposition = %q", got)
 	}
 	body := rec.Body.String()

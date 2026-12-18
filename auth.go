@@ -86,11 +86,26 @@ func credentialsMatch(user, pass string) bool {
 	return sameUser && samePass
 }
 
-// requireLogin 回 401 并带上 Basic 挑战。带 WWW-Authenticate 是有意的：
-// 有人直接在地址栏打开 /api/… 时浏览器会弹原生登录框，这条便利不用特意堵死 ——
-// 凭据对了才拿得到数据，跟前端走的是同一套判定。
+// wantsLoginChallenge 判断这次请求是不是「浏览器导航」（人在地址栏直接打开 /api/…）。
+// 两个信号：Sec-Fetch-Mode: navigate（现代浏览器都带），或 Accept 里明确要 text/html（老浏览器）。
+// curl / Go http.Client 是 */* 或不带 Accept，页内 fetch 也是 */*，都不会被误判成导航。
+func wantsLoginChallenge(r *http.Request) bool {
+	if strings.EqualFold(r.Header.Get("Sec-Fetch-Mode"), "navigate") {
+		return true
+	}
+	return strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html")
+}
+
+// requireLogin 回 401 + {"error":"login required"}。
+// WWW-Authenticate 这个 Basic 挑战**只对导航请求发**：直接在地址栏打开 /api/… 时浏览器会弹原生登录框，
+// 这条便利留着；但页内 fetch / XHR 收到带挑战的 401 时，Chrome 会去弹它自己的认证对话框 ——
+// 实测那个对话框弹不出来时（无头、或页面策略不允许）fetch 的 Promise 永远不 settle，
+// 于是前端「用户名或口令不对」的提示和 api() 里 401 → 退回登录框的兜底全都走不到。
+// 所以对页内请求只回状态码和 JSON，让前端自己的登录框去处理。
 func requireLogin(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("WWW-Authenticate", `Basic realm="just-edit", charset="UTF-8"`)
+	if wantsLoginChallenge(r) {
+		w.Header().Set("WWW-Authenticate", `Basic realm="just-edit", charset="UTF-8"`)
+	}
 	writeErr(w, http.StatusUnauthorized, "login required")
 }
 

@@ -186,7 +186,7 @@ Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本�
 
 测试分五层：Go 单元层（每个 `.go` 一份同名 `_test.go`）、API 契约层（`api_test.go` / `api_helpers_test.go`）、
 跨模块集成层（`integration_test.go`）、前端 JS 自测层（`jsunit/`）、浏览器端到端层（`e2e/`）。
-Go 三层合计 **381 个 Test**：Windows 与 Linux 两侧整包语句覆盖率都是
+Go 三层合计 **386 个 Test**：Windows 与 Linux 两侧整包语句覆盖率都是
 **100.0%**（两侧的差异分支靠参数化处理，见本节末尾「平台分界」）。
 JS 自测层 **23 个 test**（纯字符串进、纯字符串出的规则），e2e 层 **15 条用例**（真浏览器点真界面）。
 跑法（脚本已固化关键参数）：
@@ -361,14 +361,18 @@ JUST_EDIT_LOGIN_USER=编辑 JUST_EDIT_LOGIN_PASS='p@ss 词' ./just-edit -root /s
 ```
 
 - 两个都非空才启用；只设其中一个会打一行警告并按「未启用」运行 —— 半套配置等于谁也进不来，
-  明确提醒比静默锁死好。用户名两侧空格会被清掉，口令不清（空格可能就是口令的一部分）；
+  明确提醒比静默锁死好。用户名两侧空格会被清掉、口令不清（空格可能就是口令的一部分），
+  登录框里的用户名也按同样口径先 trim 再送，免得「复制粘贴多带一个空格」只换来一句令人困惑的「用户名或口令不对」；
   用户名与口令按 **UTF-8** 比较，中文可用。
 - 启用后走 **HTTP Basic**（`Authorization: Basic …`），保护范围是**所有 `/api/*`**。只有三处豁免：
   `/healthz`（存活探针，不含稿件数据）、`/api/auth-status`（前端要先问「这台服务器要不要登录」），
   以及静态前端本身（登录框就是前端的一部分，静态资源里没有稿件内容）。
   也就是：不登录看得到界面壳子，但一篇稿件的正文都拿不到。
-- 缺凭据或凭据不对 → `401` + `WWW-Authenticate: Basic realm="just-edit"` + `{"error":"login required"}`。
-  比较用 `crypto/subtle` 定长时间，不给「靠时间差枚举用户名」留口子；用户名与口令都不写日志、不落盘，
+- 缺凭据或凭据不对 → `401 {"error":"login required"}`。`WWW-Authenticate: Basic` 挑战**只对导航请求发**
+  （`Sec-Fetch-Mode: navigate`，或 `Accept` 里要 `text/html`）：这样在地址栏直接打开 `/api/…` 时浏览器照样弹原生登录框，
+  而页内 `fetch` 只拿到状态码 —— 带挑战的 401 会让 Chrome 去弹它自己的认证框，弹不出来时（无头、或页面不允许）
+  `fetch` 的 Promise 永远不 settle，前端那句「用户名或口令不对」和「登录已失效」的兜底就全都写不出来。
+  凭据比较用 `crypto/subtle` 定长时间，不给「靠时间差枚举用户名」留口子；用户名与口令都不写日志、不落盘，
   只在进程内存里活一份。
 - 前端流程：页面加载后先 `GET /api/auth-status`，`required=true` 就把登录遮罩挂上，
   并且**在这之前不做任何初始化**（不绑事件、不加载稿件列表），所以不登录界面就是死的。
@@ -376,7 +380,9 @@ JUST_EDIT_LOGIN_USER=编辑 JUST_EDIT_LOGIN_PASS='p@ss 词' ./just-edit -root /s
   任何接口回 401 都会把遮罩挂回并清空凭据。**刷新页面需要重新登录**是有意取舍：
   共用电脑的场景下，把口令留在浏览器里比多输一次更糟。
 - 导出（JSON / MD）走 `fetch` + blob 下载，不再用页面导航 —— 导航带不上 `Authorization` 头。
-- 直接在地址栏打开 `/api/…` 时，因为有 `WWW-Authenticate`，浏览器会弹原生 Basic 登录框，输对了同样能取数据。
+  下载名按 RFC 5987 同时发两条：`filename*=UTF-8''…` 是真名，`filename="…"` 只是给老浏览器的 ASCII 兜底
+  （非 ASCII / 空格 / 分号 / 引号换成下划线）。所以 `第一章;稿件.md` 这种名字既不会乱码也不会在分号处被截断。
+- 跨源联调也带得上凭据：CORS 的 `Access-Control-Allow-Headers` 是 `Content-Type, Authorization`。
 - Basic 是**可逆的 base64，不是加密**：它挡误闯，不挡窃听。公网部署请前置 HTTPS 反代，
   或者用本项目的 frp 隧道（见「frp 隧道（可选）」）把端口收在本地。
   会话 / cookie / token / 多用户 / 失败次数限制这些**刻意没做**，需要的话得另开一轮设计。
@@ -384,7 +390,7 @@ JUST_EDIT_LOGIN_USER=编辑 JUST_EDIT_LOGIN_PASS='p@ss 词' ./just-edit -root /s
 ## 安全与限制
 
 - 默认**没有账号体系**（可选手动开启登录，见「登录」：只有单组用户名口令 + HTTP Basic，没有会话与多用户）。
-  CORS 是 `Access-Control-Allow-Origin: *`（只放通 GET/POST/OPTIONS 与 `Content-Type`），
+  CORS 是 `Access-Control-Allow-Origin: *`（只放通 GET/POST/OPTIONS 与 `Content-Type, Authorization`），
   便于局域网内前端联调；远端暴露请务必前置 Nginx/Caddy 做 HTTPS + 鉴权，请勿裸奔到公网。
 - 路径穿越已防护：`resolve()` 把相对路径限制在 `-root` 之内，上传接口再用 `filepath.Base` 剥离任何目录成分；
   前端解析预览里的相对链接时只承认服务器列出的稿件路径，`../` 越不出根目录。

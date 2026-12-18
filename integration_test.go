@@ -452,8 +452,10 @@ func TestIntegration_LoginGateWrapsTheWholeWorkflow(t *testing.T) {
 	env.get("/api/file?"+apiQ(map[string]string{"path": "a.md"})).needError(t, http.StatusUnauthorized, "login required")
 	env.postJSON("/api/annotations/add?path=a.md", integAnn("x1", "comment", 2, 4, "正文", "别处看不到")).
 		needError(t, http.StatusUnauthorized, "login required")
-	if got := env.get("/api/files").header.Get("WWW-Authenticate"); !strings.HasPrefix(got, `Basic realm="just-edit"`) {
-		t.Fatalf("401 应带 Basic 挑战头，实际 %q", got)
+	// 页内 fetch 形状的 401 不带 WWW-Authenticate 挑战（带了 Chrome 会弹原生框、fetch 挂死，
+	// 前端就写不出「用户名或口令不对」）；挑战只留给地址栏导航，细节见 auth_test.go。
+	if got := env.get("/api/files").header.Get("WWW-Authenticate"); got != "" {
+		t.Fatalf("API 请求形状的 401 不该带 Basic 挑战，实际 %q", got)
 	}
 	shell := env.get("/").needStatus(t, http.StatusOK)
 	if !strings.Contains(shell.text(), `id="loginMask"`) {

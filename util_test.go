@@ -292,3 +292,68 @@ func TestContainsStr(t *testing.T) {
 		t.Fatal("空切片应返回 false")
 	}
 }
+
+// ---------------- 下载文件名（contentDisposition） ----------------
+
+func TestFilenameASCII(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+		why  string
+	}{
+		{"ch01.annotations.json", "ch01.annotations.json", "纯 ASCII 安全字符原样保留（点号在 attr-char 里）"},
+		{"we;ird.annotations.json", "we_ird.annotations.json", "分号换成下划线，否则老浏览器照样在分号处截断"},
+		{`a"b\c.md`, "a_b_c.md", "引号与反斜杠都要换掉，别破坏 quoted-string"},
+		{"带 空格.md", "____.md", "非 ASCII 按 rune 换（一个中文一个下划线），空格也换"},
+		{"第一章.md", "___.md", "全中文：三个下划线，扩展名保住"},
+		{"", "download", "空名要给个可用兜底，不能让 filename=\"\" 出现"},
+	}
+	for _, c := range cases {
+		if got := filenameASCII(c.in); got != c.want {
+			t.Errorf("filenameASCII(%q) = %q, want %q（%s）", c.in, got, c.want, c.why)
+		}
+	}
+}
+
+func TestFilenameRFC5987(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+		why  string
+	}{
+		{"ch01.reviewed.md", "ch01.reviewed.md", "attr-char 之内不用编码"},
+		{"a b.md", "a%20b.md", "空格百分号编码"},
+		{"we;ird.md", "we%3Bird.md", "分号必须编码（它在头里是参数分隔符）"},
+		{"中.md", "%E4%B8%AD.md", "UTF-8 逐字节编码"},
+		{"", "", "空串就是空串"},
+	}
+	for _, c := range cases {
+		if got := filenameRFC5987(c.in); got != c.want {
+			t.Errorf("filenameRFC5987(%q) = %q, want %q（%s）", c.in, got, c.want, c.why)
+		}
+	}
+	// 兜底名自身必须是 attr-char：也就是它等于自己的 RFC 5987 编码，两条才不会互相矛盾。
+	for _, name := range []string{"we;ird.md", "第一章.md", `a"b.md`, "x y.md"} {
+		if a := filenameASCII(name); filenameRFC5987(a) != a {
+			t.Errorf("兜底名 %q 里还有需要编码的字符", a)
+		}
+	}
+}
+
+func TestContentDisposition(t *testing.T) {
+	// 纯 ASCII：两条都在，内容一致（wantDisposition 就是契约测试里那份期望）。
+	if got, want := contentDisposition("ch01.reviewed.md"), wantDisposition("ch01.reviewed.md"); got != want {
+		t.Errorf("contentDisposition = %q, want %q", got, want)
+	}
+	// 中文 + 分号：真名在 filename*= 里，兜底名换掉所有敏感字符。
+	got := contentDisposition("第一章;reviewed.md")
+	want := `attachment; filename="____reviewed.md"; filename*=UTF-8''%E7%AC%AC%E4%B8%80%E7%AB%A0%3Breviewed.md`
+	if got != want {
+		t.Errorf("contentDisposition = %q, want %q", got, want)
+	}
+	for i := 0; i < len(got); i++ {
+		if got[i] > 0x7f {
+			t.Fatalf("下载头里不允许裸非 ASCII 字节 0x%02X: %q", got[i], got)
+		}
+	}
+}

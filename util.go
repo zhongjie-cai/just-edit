@@ -81,3 +81,48 @@ func containsStr(list []string, s string) bool {
 	}
 	return false
 }
+
+// ---------------- 下载文件名（导出的 Content-Disposition） ----------------
+
+// rfc5987AttrChar 是 RFC 5987 里可以直接出现、不用百分号编码的 ASCII 字符；
+// 字母数字也在其中，所以「.json / .md」这类后缀在兜底名里也保得住。
+const rfc5987AttrChar = "!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+// filenameASCII 生成给「不认 filename* 的老浏览器」看的兜底名：
+// 非 ASCII、空格，以及 HTTP quoted-string 里敏感的字符（引号 / 分号 / 反斜杠等）一律换成下划线。
+func filenameASCII(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		if r < 0x80 && strings.IndexByte(rfc5987AttrChar, byte(r)) >= 0 {
+			b.WriteRune(r)
+			continue
+		}
+		b.WriteRune('_')
+	}
+	if b.Len() == 0 {
+		return "download"
+	}
+	return b.String()
+}
+
+// filenameRFC5987 按 RFC 5987 的 charset 规则做百分号编码：attr-char 之外的每个字节都编成 %XX。
+func filenameRFC5987(name string) string {
+	var b strings.Builder
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if strings.IndexByte(rfc5987AttrChar, c) >= 0 {
+			b.WriteByte(c)
+			continue
+		}
+		fmt.Fprintf(&b, "%%%02X", c)
+	}
+	return b.String()
+}
+
+// contentDisposition 生成导出接口的下载头，两个名字都给：filename= 是 ASCII 兜底，
+// filename*=UTF-8”… 才是真名。以前只发 quoted-string 的 filename=，于是：
+// 中文稿件名被浏览器按 latin1 解成乱码；名字里带分号时还会在分号处被截断（`a;b.md` → `a`）。
+func contentDisposition(name string) string {
+	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`,
+		filenameASCII(name), filenameRFC5987(name))
+}

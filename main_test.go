@@ -104,7 +104,7 @@ func TestWithCORS_preflightShortCircuitsWithNoContent(t *testing.T) {
 	if got := rec.Header().Get("Access-Control-Allow-Methods"); got != "GET, POST, OPTIONS" {
 		t.Fatalf("Allow-Methods = %q", got)
 	}
-	if got := rec.Header().Get("Access-Control-Allow-Headers"); got != "Content-Type" {
+	if got := rec.Header().Get("Access-Control-Allow-Headers"); got != "Content-Type, Authorization" {
 		t.Fatalf("Allow-Headers = %q", got)
 	}
 }
@@ -194,7 +194,7 @@ func TestNewMux_unknownAPIResponseStillCarriesCORSHeaders(t *testing.T) {
 	for k, want := range map[string]string{
 		"Access-Control-Allow-Origin":  "*",
 		"Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-		"Access-Control-Allow-Headers": "Content-Type",
+		"Access-Control-Allow-Headers": "Content-Type, Authorization",
 	} {
 		if got := rec.Header().Get(k); got != want {
 			t.Errorf("兜底 404 的响应头 %s = %q, want %q", k, got, want)
