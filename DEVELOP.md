@@ -1,7 +1,8 @@
 # 开发说明
 
 面向改代码的人：怎么跑测试、覆盖率怎么算怎么卡、`build.ps1` / `build.sh` 的目标、仓库里每个文件是什么。
-运行与配置、接口与状态码见 [README.md](README.md)；界面与机制的取舍见 [DESIGN.md](DESIGN.md)。
+运行与配置见 [README.md](README.md)，接口与状态码见 [API.md](API.md)，界面与机制的取舍见 [DESIGN.md](DESIGN.md)。
+两个测试层各自还有更细的约定写在子目录里：[`e2e/README.md`](e2e/README.md)、[`jsunit/README.md`](jsunit/README.md)。
 
 ## 构建脚本（build.ps1 / build.sh）
 
@@ -117,7 +118,7 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
   并在收尾用没被打桩的 `(*os.Process).Wait` 收尸，避免 Linux 上留僵尸。
 
 - 分三层：每个 `.go` 一份同名 `_test.go` 是**单元层**（逐 handler / 逐函数打分支），
-  `api_test.go` + `api_helpers_test.go` 是**API 契约层**——用 `httptest.NewServer(withCORS(withAuth(newMux(...))))`
+  `api_test.go` + `api_helpers_test.go` 是**API 契约层**（锁的就是 [API.md](API.md) 那套对外形状）——用 `httptest.NewServer(withCORS(withAuth(newMux(...))))`
   （与 `main.go` 同一条中间件链）起真服务打真路由表，锁「方法 × 状态码 × JSON 字段集合 × 错误语义」，
   并核对路由表与 `main.go` 源码不漂移
   （25 条接口 + `/` 兜底 + `/api/` 未知接口兜底，多一条或少一条都失败）；
@@ -129,7 +130,7 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
   用户名 trim 而口令不 trim、UTF-8 凭据）、`Authorization` 各种畸形写法、定长时间比较、豁免路径与 401 形状；
   契约层用同一份 `apiPathsWant` 清单逐条断言「不带凭据 → 401 + `WWW-Authenticate`」「带对凭据 → 不再是 401」，
   所以以后新增接口忘了纳入保护会被直接抓红。
-- **前端 JS 自测层**（`jsunit/*.test.cjs`，跑法 `node --test jsunit/*.test.cjs`）：用 `node:vm` 把 `static/js`
+- **前端 JS 自测层**（`jsunit/*.test.cjs`，跑法 `node --test jsunit/*.test.cjs`；夹具怎么造、window 空上下文怎么搭见 `jsunit/README.md`）：用 `node:vm` 把 `static/js`
   里的浏览器脚本装进一个只含 `window` 的空上下文，取出 `MD` / `Ann` 直接断言纯逻辑——Markdown 的块级与行内规则、
   转义、链接分类与危险协议白名单、行内代码不被二次解析、`renderAnnotations` 对畸形 `range` 的容忍、
   `textLength` 的 UTF-16 码元口径（标注偏移的定义本身）。这一层同样**零 npm 依赖**（不引 jsdom）：
@@ -162,7 +163,7 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
   `gofmt -l` + `go vet` + `node --check static/js/*.js` + `node --test jsunit/*.test.cjs`（带覆盖率下限检查）+
   `go test -count=1 -gcflags=all=-l`，
   把覆盖率写进 step summary 并列出所有非 100.0% 的函数，闸门要求整包 = 100.0%（两个平台都是）。
-- **浏览器端端到端测试**（`e2e/`）：`node e2e/run.cjs` 自己起一份真 `just-edit` 二进制（临时稿件目录）
+- **浏览器端端到端测试**（`e2e/`，CDP 握手、夹具、怎么加用例与已知抖动都写在 `e2e/README.md`）：`node e2e/run.cjs` 自己起一份真 `just-edit` 二进制（临时稿件目录）
   加本机无头 Chrome / Chromium / Edge，用 Node 内置的 `WebSocket` 直接说 Chrome DevTools Protocol 点真实界面，
   零 npm 依赖、只连 127.0.0.1。**整套用例默认就开着登录跑**：服务带 `JUST_EDIT_LOGIN_USER` / `JUST_EDIT_LOGIN_PASS`
   （中文用户名 + 带空格的口令）起来，启动阶段先在真实表单里登录一次，所以每条用例都走带凭据的路径。
@@ -190,6 +191,7 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
 ```
 just-edit/                 全部 .go 都在同一个 package main，按职责分文件、不引子包
   README.md                使用与运维：跑起来、配置、登录、安全边界、接口与状态码、CI 与覆盖率徽章
+  API.md                   接口参考：每条 REST 接口的入参 / 响应形状 / 下载头 / 状态码与错误语义
   DESIGN.md                设计与取舍：标注交互与定位、Markdown 渲染与链接分类、主题配色、Git 凭据流转、frp 实现
   DEVELOP.md               这份：测试五层、覆盖率怎么生成怎么卡线、徽章守护、构建脚本目标、目录结构
   main.go                  启动：参数/环境变量、go:embed 静态资源、路由表、CORS / 登录中间件、退出时的信号处理
@@ -210,7 +212,7 @@ just-edit/                 全部 .go 都在同一个 package main，按职责�
                              cover2lcov.cjs 把 Go profile 与 JS 合并结果转成 LCOV 交给 Coveralls
   jsunit/                    前端 JS 自测：load.cjs（用 node:vm 把浏览器脚本装进空 window）、
                              markdown.test.cjs / annotations.test.cjs（node --test，零 npm 依赖）、
-                             coverage.cjs（把 NODE_V8_COVERAGE 聚合成行覆盖率并卡下限）
+                             coverage.cjs（把 NODE_V8_COVERAGE 聚合成行覆盖率并卡下限）、README.md（怎么跑、怎么写新测试）
   e2e/                       浏览器端到端：run.cjs（入口 + 17 条用例，走 CDP）、cdp.cjs（CDP 客户端与
                              端口 / 进程工具）、fixtures.cjs（夹具稿件）、README.md（怎么跑、怎么加用例）
   .github/workflows/       ci.yaml：ubuntu + windows 跑 gofmt / vet / node --check / node --test jsunit /

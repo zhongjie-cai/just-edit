@@ -1,5 +1,7 @@
 # jsunit —— 前端 JS 自测层（纯 Node，零 npm 依赖）
 
+这一层在总文档里的位置：它怎么进 CI、覆盖率怎么算怎么卡见 [../DEVELOP.md](../DEVELOP.md)；被测的是 [../static/js](../static/js) 里的纯逻辑，界面行为由于只能真浏览器里测，交给 [../e2e/README.md](../e2e/README.md)。
+
 跑法：
 
 ```powershell

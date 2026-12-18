@@ -3,6 +3,8 @@
 用 Node 直接说 Chrome DevTools Protocol 驱动本机 Chrome / Edge 的无头实例，测真实前端交互。
 **不装任何 npm 包**：只用 Node 内置模块（`node:child_process` / `node:http` / `node:fs` / `node:os` / `node:path` / `node:net`）+ Node ≥ 21 的内置 `WebSocket`。
 
+这一层在总文档里的位置：它怎么进 CI、覆盖率怎么算怎么卡见 [../DEVELOP.md](../DEVELOP.md)；被测的行为约定在 [../README.md](../README.md)（运行与登录）与 [../API.md](../API.md)（接口与状态码）。
+
 ## 怎么跑
 
 在仓库根目录：

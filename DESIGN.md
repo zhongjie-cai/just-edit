@@ -187,7 +187,7 @@ frpc 是本进程的子进程。Linux 下有两层保证，覆盖「正常退出
    （`kill -9`、OOM killer、崩溃都算）内核就立刻给 frpc 发 SIGTERM。实现细节见 `frpc_guard_linux.go`。
 3. 服务自身启动失败（例如端口被占）时也会先收 frpc 再退出，不会留下「服务没起来、隧道却在跑」。
 
-`/api/frp/status` 的 `guard` 字段说明当前兜底强度：`pdeathsig`（Linux，含第 2 条）/ `signals-only`（其它平台）。
+`/api/frp/status` 的完整字段与取值见 [API.md](API.md)；其中 `guard` 字段说明当前兜底强度：`pdeathsig`（Linux，含第 2 条）/ `signals-only`（其它平台）。
 Windows / macOS 不做额外兜底，只有第 1、3 条生效：直接强杀主进程（`taskkill /F`、`Stop-Process -Force`）
 仍可能留下 frpc，需要手工清理 `taskkill /IM frpc.exe /F`；本版本之前遗留的孤儿 frpc 也不会自动清理，
 Linux 下用 `pkill frpc`。

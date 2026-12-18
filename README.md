@@ -12,9 +12,12 @@
 
 ## 文档怎么分
 
-- **README（这份）**：功能一览、怎么跑起来与配置、容器部署、登录、安全边界、接口与状态码、CI 与覆盖率徽章。
+- **README（这份）**：功能一览、怎么跑起来与配置、容器部署、登录、安全边界、CI 与覆盖率徽章。
+- **[API.md](API.md)**：接口参考——每条 REST 接口的入参、响应形状、下载头，以及统一的状态码与错误语义。
 - **[DESIGN.md](DESIGN.md)**：界面与机制的设计取舍（标注怎么点、偏移定位、Markdown 子集与链接分类、主题配色、Git 凭据流转、frp 实现细节）。
 - **[DEVELOP.md](DEVELOP.md)**：开发向内容（测试五层、覆盖率怎么生成与卡线、徽章守护、构建脚本目标、目录结构）。
+- 各测试层自己的约定在子目录里：[`e2e/README.md`](e2e/README.md)（无头浏览器端到端怎么跑、怎么加用例）、
+  [`jsunit/README.md`](jsunit/README.md)（Node 里怎么测前端 JS、覆盖率下限怎么卡）。
 
 ## 功能
 
@@ -218,84 +221,6 @@ JUST_EDIT_LOGIN_USER=编辑 JUST_EDIT_LOGIN_PASS='p@ss 词' ./just-edit -root /s
   （`stcp` / `https` 带鉴权 比直接开 `tcp` 端口安全）。
 - 界面是桌面优先，CSS 未做移动端 / 平板适配；主题只换配色，不改布局（窄屏下工具栏会自动换行）。
 
-## 接口一览
-
-`/healthz` 返回 `{"status":"ok","version":"…"}`（版本号取自 `main.go` 里的包级 `version`，构建脚本会用
-`-ldflags "-X main.version=…"` 覆盖它，见 [DEVELOP.md](DEVELOP.md) 的「构建脚本」）。所有接口的错误响应统一是 `{"error":"…"}`
-（`application/json; charset=utf-8`），细节见下面的「错误与状态码约定」。
-启用登录后（见「登录」），下表里除 `/healthz` 与 `/api/auth-status` 之外每一条都要带
-`Authorization: Basic …`，不带或带错一律 `401`，其它状态码语义不变。
-
-| 方法 | 路径                              | 请求                                                           | 说明                                                                |
-| ---- | --------------------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------- |
-| GET  | /healthz                          | —                                                              | 健康检查 / 版本号（免登录）                                         |
-| GET  | /api/auth-status                  | —                                                              | `{"required":true\|false}`：前端据此决定弹不弹登录框（免登录、只回一个字段） |
-| GET  | /api/files                        | —                                                              | 列出稿件；遍历出错时响应额外带 `warning`                            |
-| GET  | /api/file?path=                   | —                                                              | 读取稿件正文（`text/markdown`）；指向 `.just-edit/` → 400           |
-| POST | /api/file?path=                   | 原始 Markdown 文本（≤ 64 MiB，超出 413）                       | 保存正文：先写 `.tmp` 再 `rename`，返回 `saved_bytes`               |
-| GET  | /api/annotations?path=            | —                                                              | 读取全部标注，响应带 `savedAt` 水位                                 |
-| POST | /api/annotations?path=            | `{"annotations":[…],"ifSavedAt":"…"}`                          | 整表覆盖：必须带 `annotations`，逐条校验，水位对不上 → 409          |
-| POST | /api/annotations/add?path=        | 单条 Annotation JSON                                           | 新增单条；校验 `type`/`status`/`range` 与稿件存在，缺 `id` 服务端生成 |
-| POST | /api/annotations/update?path=&id= | `{"type","author","note","status","range"}`（可只给一个）      | 只改第一条命中，刷新 `updated_at`，返回改后整条                     |
-| POST | /api/annotations/delete?path=&id= | —                                                              | 删除单条                                                            |
-| GET  | /api/export/json?path=            | —                                                              | 下载 `<名>.annotations.json`                                        |
-| GET  | /api/export/md?path=              | —                                                              | 下载 `<名>.reviewed.md`（正文 + 批注索引）                          |
-| POST | /api/upload                       | `multipart/form-data`：`file` + `dir` + `rename` + `overwrite` | 上传 `.md/.markdown/.txt/.json`；同名已存在且未覆盖 → 409           |
-| GET  | /api/git/status                   | —                                                              | 非仓库返回 `{"isRepo":false}`；否则 `branch` / `changes` / `recent` |
-| GET  | /api/git/branches                 | —                                                              | 分支列表（非仓库返回 400）                                          |
-| POST | /api/git/branch                   | `{"name","from","checkout"}`                                   | 新建分支（`from` 可空 = 当前 HEAD，`checkout` 可选立即切换）        |
-| POST | /api/git/checkout                 | `{"name"}`                                                     | 切换分支（前端切换后会自动刷新文件列表）                            |
-| POST | /api/git/commit                   | `{"message","files":[...],"all":bool}`                         | 提交；`all=true` 或 `files` 为空时用 `git add -A`                   |
-| GET  | /api/git/cred-status              | —                                                              | 是否已加载凭据；只回显 `username` / `host` / `source`，绝不回显密码 |
-| POST | /api/git/cred                     | `{"username","password","host"}`                               | 手动登录：凭据只存内存；`host` 留空 = 对所有 host 生效              |
-| POST | /api/git/cred-clear               | —                                                              | 清除内存中的凭据                                                    |
-| GET  | /api/git/remotes                  | —                                                              | 远端列表（URL 内嵌的账号 / 令牌已脱敏为 `***@`）                    |
-| POST | /api/git/fetch                    | `{"remote","prune":bool}`                                      | `git fetch [--prune] <remote>`                                      |
-| POST | /api/git/pull                     | `{"remote","branch","rebase":bool}`                            | `git pull [--rebase] <remote> [branch]`；成功后前端会重新加载稿件   |
-| POST | /api/git/push                     | `{"remote","branch","setUpstream":bool}`                       | `git push [--set-upstream] <remote> [branch]`                       |
-| POST | /api/git/ls-remote                | `{"remote"}`                                                   | 测试登录：返回远端分支列表，用于验证凭据可用                        |
-| GET  | /api/frp/status                   | —                                                              | frp 隧道状态：进程 / 连线 / 代理 / 最近日志（不含 token）           |
-
-### 错误与状态码约定
-
-- **统一形状**：错误一律 `{"error":"…"}`；git 失败还多带一个 `category`。未注册的 `/api/...` 不再掉进
-  静态兜底，而是 `404 {"error":"unknown api endpoint"}`（`application/json`，照样带 CORS 三件套）。
-- **登录**：启用后缺 / 错凭据 → `401 {"error":"login required"}`，并带 `WWW-Authenticate: Basic realm="just-edit"`。
-  判定发生在所有 handler 之前，所以 401 时不会有半套状态、也不会执行任何 git / 磁盘写。
-- **守卫顺序统一**：方法 → 是否 Git 仓库 → 参数。25 条接口全部有方法守卫，误用方法在任何状态下都是 `405`，
-  文案只有 `GET only` / `POST only` / `GET/POST only` 三种。
-- **路径**：缺 `path` → `400 "missing ?path="`；越出 `-root` → `400 "path escapes root"`；
-  指到 `.just-edit/`（含目录本身，以及 `./`、`../`、反斜杠、大小写各种写法）→ `400 "reserved path"`。
-- **大小**：`/api/file` 正文 > 64 MiB、`/api/upload` 整个请求体 > 32 MiB → `413`，且不写盘、不截断。
-- **标注**：`type` ∈ `comment|highlight|insert|delete|replace`、`status` ∈ `open|resolved`、
-  `range` 必须 `start >= 0 && end > start`，否则 `400`（整表覆盖时文案带条目下标 `annotations[i]: …`）。
-  偏移是前端 JS 的 UTF-16 码元下标，服务端只做形状校验、**不**按字节比对正文。显式 `id` 重复 → `409 "duplicate id"`，
-  留空则生成 `ann_<unixnano>`。标注文件读不动（手改坏 JSON 等）一律 `500 "annotations file unreadable: …"`，
-  写操作绝不覆写、两个导出接口也绝不降级成「没有标注」（三处文案逐字相同），把文件修好即恢复。
-  `update` / `delete` 对从来没有标注文件的稿件返回 `404` 且不凭空创建；`delete` 只删第一条同 id
-  （响应 `{ok,removed,count,savedAt}`），`update` 返回 `{ok,annotation,savedAt}`。
-  `savedAt` 是标注文件 mtime 的 **RFC3339Nano** 水位：写请求可带 `ifSavedAt`，对不上 →
-  `409 "annotations changed concurrently, reload first"`（前端已接上：409 只提示重新加载、不覆盖本地编辑，
-同时在侧栏标题挂出「标注未保存」，免得看着卡片还在就以为存上了；重新加载稿件后该提示自动收起）。
-- **git 失败分类**：响应额外带 `category`，正文仍是脱敏 + 截断后的 git 输出。
-
-| category | HTTP | 触发文案（大小写不敏感，节选） |
-| -------- | ---- | ------------------------------ |
-| `auth` | 401 | authentication failed / invalid credentials / could not read Username / Permission denied (publickey) / terminal prompts disabled |
-| `network` | 502 | could not resolve host / failed to connect / connection refused / timed out / unable to access / the remote end hung up unexpectedly / RPC failed |
-| `ref-missing` | 404 | does not exist / not a valid object name / unknown revision / did not match any file(s)… |
-| `conflict` | 409 | already exists / non-fast-forward / rejected / cannot lock ref / would be overwritten / CONFLICT (content) / automatic merge failed |
-| `usage` | 400 | nothing to commit / usage: / not a git repository / does not appear to be a git repository / no such remote |
-| `unknown` | 500 | 其余一律保留 500 |
-
-  认不出就落 `500 / unknown`，宁可多报也不误判；这张表就是对外契约的一部分（`git_test.go` 里有表驱动用例钉住，
-  改它要同步 `api_test.go` 的契约用例与本节）。另外：凭据三接口与「是不是仓库」无关（非仓库也能设 / 看 / 清），
-  `/api/git/status` 在非仓库下仍是 200 `{"isRepo":false}`。
-- **frpc**：`/api/frp/status` 的 `phase` 恒在 `off|bad-config|no-frpc|starting|connecting|connected|exited` 内
-  （连 `startFrpc` 都没跑过的挂载也是 `off`），`proxies` / `readyProxies` / `recentLog` 永远是数组不会缺席；
-  配了管理接口时 `admin` 恒定 8 个键 `url` `reachable` `httpStatus` `status` `reconnecting` `connections` `error` `note`，
-  不可达时补零值，前端不必按存在性分支。一次进程生命周期里只拉一份 frpc（重复的启动请求会被忽略，见「frp 隧道」）。
-
 ## Git 使用
 
 - 启动时自动探测 `-root` 是否位于 git 工作树内（`git rev-parse --is-inside-work-tree`），
@@ -307,55 +232,7 @@ JUST_EDIT_LOGIN_USER=编辑 JUST_EDIT_LOGIN_PASS='p@ss 词' ./just-edit -root /s
 
 服务只在内网监听、要靠 frp 发布出去时，可以让它顺手把 frp 客户端带起来：
 `-frpc-config /path/to/frpc.toml`，或环境变量 `JUST_EDIT_FRPC_CONFIG=/path/to/frpc.toml`。留空 = 不启用。
-启动过程与「退出不留孤儿隧道」的实现细节见 [DESIGN.md](DESIGN.md)。
-
-### 状态接口与顶栏徽标
-
-`GET /api/frp/status`（无参数）返回：
-
-```json
-{
-  "ok": true,
-  "frpc": {
-    "enabled": true,
-    "phase": "connected",
-    "note": "已连上 frps",
-    "guard": "pdeathsig",
-    "configPath": "/etc/frp/frpc.toml",
-    "binPath": "/usr/bin/frpc",
-    "running": true,
-    "pid": 42,
-    "connected": true,
-    "runID": "20261214T080000Z-1234",
-    "proxies": ["hermes-webui"],
-    "readyProxies": ["hermes-webui"],
-    "lastError": "… connect to server error: dial tcp 1.2.3.4:7000 …",
-    "startedAt": "2026-12-14T08:00:00Z",
-    "uptimeSeconds": 123,
-    "recentLog": [
-      "2026-12-14 16:00:00.000 [I] [client/service.go:312] try to connect to server..."
-    ]
-  },
-  "admin": {
-    "url": "http://127.0.0.1:7500/api/status",
-    "reachable": true,
-    "status": "",
-    "connections": []
-  }
-}
-```
-
-`phase` 取值：`off`（未配置）/ `bad-config` / `no-frpc` / `starting` / `connecting` / `connected` / `exited`。
-`guard` 是退出兜底方式：`pdeathsig` = 已给 frpc 设了 `PR_SET_PDEATHSIG`（Linux，主进程被 `kill -9` 也会被收，见上一节），
-`signals-only` = 只靠信号收（Windows / macOS）。
-前端每 6 秒轮询一次（标签页在后台时不轮询）；顶栏徽标显示 `frp 已连通 · N 条代理` / `frp 未连通` /
-`frp 已退出` / `frp 未安装` / `frp 配置无效`，点它可以看完整详情与最近 25 行 frpc 日志。
-
-连线判定的依据是 frpc 自己的日志行（`login to server success`、`proxy added: [...]`、
-`[...] start proxy success`、`connect to server error`），按 frpc 0.7x 的输出格式实现。
-若 frpc 配置里带 `webServer.addr` / `webServer.port`（旧版叫 `adminAddr` / `adminPort`），状态里会多出
-`admin`：本服务会去调 frpc 自身的 `GET /api/status`。frpc 0.7x 的该接口只返回 `{}`，所以 `status` 为空、
-连线仍以日志判断为准；较老的 frpc 才会给出 per-proxy 的 `lastErr` / 流量。
+启动过程与「退出不留孤儿隧道」的实现细节见 [DESIGN.md](DESIGN.md)；`/api/frp/status` 的字段与取值见 [API.md](API.md)。
 
 ### 注意
 
