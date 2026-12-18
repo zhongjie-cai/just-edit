@@ -41,16 +41,25 @@
 | POST | /api/git/pull                     | `{"remote","branch","rebase":bool}`                            | `git pull [--rebase] <remote> [branch]`；成功后前端会重新加载稿件   |
 | POST | /api/git/push                     | `{"remote","branch","setUpstream":bool}`                       | `git push [--set-upstream] <remote> [branch]`                       |
 | POST | /api/git/ls-remote                | `{"remote"}`                                                   | 测试登录：返回远端分支列表，用于验证凭据可用                        |
+| POST | /api/git/clone                    | `{"url","branch"?,"remote"?}`                                  | 把远程仓库克隆进**稿件根目录本身**（`.git` 直接在根目录下）；`remote` 默认 `origin`，`branch` 留空 = 远端默认分支 |
 | GET  | /api/frp/status                   | —                                                              | frp 隧道状态：进程 / 连线 / 代理 / 最近日志（不含 token）           |
 
 ### 错误与状态码约定
 
 - **统一形状**：错误一律 `{"error":"…"}`；git 失败还多带一个 `category`。未注册的 `/api/...` 不再掉进
   静态兜底，而是 `404 {"error":"unknown api endpoint"}`（`application/json`，照样带 CORS 三件套）。
-- **登录**：启用后缺 / 错凭据 → `401 {"error":"login required"}`，并带 `WWW-Authenticate: Basic realm="just-edit"`。
-  判定发生在所有 handler 之前，所以 401 时不会有半套状态、也不会执行任何 git / 磁盘写。
-- **守卫顺序统一**：方法 → 是否 Git 仓库 → 参数。25 条接口全部有方法守卫，误用方法在任何状态下都是 `405`，
+- **登录**：启用后缺 / 错凭据 → `401 {"error":"login required"}`。`WWW-Authenticate: Basic` 挑战只给**导航请求**
+  （地址栏直接打开 `/api/…`），页内 `fetch` 只拿状态码 —— 带挑战的 401 会让 Chrome 去弹原生认证框，
+  弹不出来时 fetch 永不返回。判定发生在所有 handler 之前，所以 401 时不会有半套状态、也不会执行任何 git / 磁盘写。
+- **守卫顺序统一**：方法 → 是否 Git 仓库 → 参数。26 条接口全部有方法守卫，误用方法在任何状态下都是 `405`，
   文案只有 `GET only` / `POST only` / `GET/POST only` 三种。
+- **克隆（`POST /api/git/clone`）的是仓库守卫反过来**：方法 → **已经是 Git 仓库 → 409** → 参数校验 →
+  目录里已存在 `.git` 也 409（绝不覆盖别人的仓库）。地址只接受显式 `http(s)://`；`file://`、`ext::…`、`ssh://`、
+  `git://`、scp 式 `git@host:path`、地址里带账号口令、含空白 / 引号 / `$` / 反斜杠 / `..`、以 `-` 开头的一律
+  `400 "仓库地址不合法…"`。四步（`init` → `remote add` → `fetch` → `checkout`）里前三步失败会删掉刚建的 `.git`
+  （现场回到克隆前），`checkout` 被 git 拒绝时（目录里有同名文件 → `would be overwritten` → `409 / conflict`）
+  **保留** `.git`，让用户在 Git 菜单里继续处理。成功响应是 `{ok,branch,remote,isRepo,output}`；
+  失败仍是 `{error,category}`，其中 `error` 前面拼了中文的步骤说明。
 - **路径**：缺 `path` → `400 "missing ?path="`；越出 `-root` → `400 "path escapes root"`；
   指到 `.just-edit/`（含目录本身，以及 `./`、`../`、反斜杠、大小写各种写法）→ `400 "reserved path"`。
 - **大小**：`/api/file` 正文 > 64 MiB、`/api/upload` 整个请求体 > 32 MiB → `413`，且不写盘、不截断。

@@ -74,6 +74,8 @@
           <button data-act="git-commit">提交变更…</button>
           <hr />
           <button data-act="git-auth">Git 登录（凭据）…</button>
+          <!-- 仅在「已配好 Git 账户」且「当前稿件目录不是仓库」时由 app.js 打开（服务端同样有守卫） -->
+          <button data-act="git-clone" id="gitClone" hidden title="把远程仓库克隆进当前稿件根目录本身（.git 直接建在根目录下）">克隆 (clone)…</button>
           <button data-act="git-fetch">抓取 (fetch)…</button>
           <button data-act="git-pull">拉取 (pull)…</button>
           <button data-act="git-push">推送 (push)…</button>

@@ -159,6 +159,38 @@ Android Chrome / Edge 的选择手柄都会触发；**iOS / iPadOS Safari 长按
   前端在稿件有未保存改动时会先弹确认。
 - 凭据未加载时不会注入助手，机器上原有的 GCM / ssh-agent 认证路径不受影响。
 
+## 克隆：为什么不是 `git clone .`
+
+需求是「把远程仓库装进当前工作目录」，而这个目录就是 `-root`（稿件根）。直觉写法 `git clone <url> .` 在这里几乎必挂：
+`-root` 基本不可能为空（启动时就会建 `<root>/.just-edit/` 存标注，用户也早有稿件），git 直接拒绝
+`destination path '.' already exists and is not an empty directory`；就算成功，`.git` 也在根目录里 ✓ —— 但它一次都不肯帮忙。
+
+所以走等价的四步，效果一样且更安全：
+
+1. `git init`（`.git` 直接落在 `-root` 下，正是要求的「克隆后的根目录就是当前工作目录」）；
+2. `git remote add <remote> <url>`（`remote` 默认 `origin`，名字走 `safeRemoteName` 白名单）；
+3. `git fetch --prune <remote>` —— 这一步走 `runGitAuth(true, …)`，所以网页里配好的那份内存凭据
+   会被一次性 credential helper 喂给 git，与 pull / push 完全同一条路径；
+4. `git branch -r` 选分支（指定 > 远端默认指针 `origin/HEAD -> …` > 唯一分支；多分支又没默认值就要求用户指定），
+   再 `git checkout -b <分支> --track <remote>/<分支>`。
+
+关键取舍：
+
+- **已有稿件优先于「克隆成功」**。第 4 步如果与目录里已有文件同名冲突，git 会拒绝检出并列出清单
+  （`would be overwritten` → 归类 409 / conflict）。我们不做 `--force`、不做 `reset --hard`：
+  悄悄把用户的稿子盖掉是不可接受的失败方式。
+- **回滚分两种现场**。前三步失败时工作目录里还没被写入任何仓库文件，于是删掉刚建的 `.git`，
+  现场回到克隆前（响应里写明「已撤销」）；`checkout` 失败时仓库已经 init + fetch 好了，
+  删 `.git` 只会让现场更难查，所以保留，让用户在 Git 菜单里继续 fetch / 切换。
+- **绝不覆盖已有仓库**：进入 handler 时先 `os.Stat(<root>/.git)`，存在就 409（哪怕启动时 `git rev-parse`
+  探测说不是仓库 —— 例如空壳 `.git`）。`undoGitInit` 只在「本次自己 init」的路径上调用。
+- **地址校验是安全边界**，不只是体验：`ext::sh -c …` 是 git 的扩展传输，等于让服务端执行任意命令；
+  `file://` 会把机器上任意本地仓库拷进可下载的稿件目录；地址里带 `user:token@` 会把口令写进日志与 `.git/config`。
+  因此只承认显式 `http(s)://`，并在 authority 段拒绝 `@`；scp 式 `git@host:path` 与 `ssh://` 直接被拒 ——
+  本程序的凭据路径本来就只支持 HTTPS（见「Git 登录与凭据」）。
+- 成功后把 `isGitRepo` 置 true（与启动探测同一个变量），菜单里「克隆」收起，`fetch / pull / push` 才真的可用；
+  前端随后重取稿件列表 —— 克隆带进来的稿件是新生效的内容。
+
 ## frp 隧道：启动时发生了什么
 
 1. 解析配置：**命令行参数 > 环境变量 > 空**。启动日志第一行带来源，如

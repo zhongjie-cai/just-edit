@@ -3,7 +3,7 @@
 [![CI](https://github.com/zhongjie-cai/just-edit/actions/workflows/ci.yaml/badge.svg)](https://github.com/zhongjie-cai/just-edit/actions/workflows/ci.yaml)
 [![Coverage Status](https://coveralls.io/repos/github/zhongjie-cai/just-edit/badge.svg?branch=main)](https://coveralls.io/github/zhongjie-cai/just-edit?branch=main)
 ![Go 覆盖率](https://img.shields.io/badge/Go%20coverage-100.0%25-brightgreen)
-![JS 覆盖率](https://img.shields.io/badge/JS%20coverage-75.6%25-yellowgreen)
+![JS 覆盖率](https://img.shields.io/badge/JS%20coverage-81.0%25-yellowgreen)
 
 面向长篇书稿的 Web 在线编辑与审阅工具。单二进制 Go HTTP 服务（仅用标准库，零第三方依赖），
 前端静态资源通过 `//go:embed static` 打进二进制，**运行时不需要携带 `static/`**。
@@ -51,7 +51,10 @@
 - Git 登录与远端操作：「Git ▾ → Git 登录（凭据）…」手动填 用户名 + 密码 / Personal Access Token
   （可限定 host），随后即可在网页上 抓取 / 拉取 / 推送（`fetch` / `pull [--rebase]` / `push [-u]`），
   并用「测试登录」（`git ls-remote`）验证凭据是否可用。凭据只在服务器内存里、绝不落盘，
-  机制与限制见下文「Git 登录与凭据」。
+  机制与限制见 [DESIGN.md](DESIGN.md) 的「Git 登录与凭据」。
+- 克隆到当前目录：已配好 Git 账户、而当前稿件目录**还不是**仓库时，Git 菜单里会多出「克隆 (clone)…」，
+  填一个 `http(s)` 仓库地址就把该仓库装进**稿件根目录本身**（`.git` 直接建在根目录下，不会多套一层同名子目录），
+  用的就是刚才那份账户；目录里已有的稿件不会被覆盖（同名冲突时 git 会拒绝检出并列出清单）。见「Git 使用」。
 - frp 隧道（可选）：`-frpc-config` / `JUST_EDIT_FRPC_CONFIG` 指定 frpc 配置文件后，启动时自动拉起
   `frpc -c <配置>`，并在后台验证有没有连上 frps；顶栏常驻状态徽标，`GET /api/frp/status`
   持续给出连线状态与最近日志；just-edit 退出时会把 frpc 一起收掉（Linux 上连 `kill -9` 也收，
@@ -226,6 +229,13 @@ JUST_EDIT_LOGIN_USER=编辑 JUST_EDIT_LOGIN_PASS='p@ss 词' ./just-edit -root /s
 - 启动时自动探测 `-root` 是否位于 git 工作树内（`git rev-parse --is-inside-work-tree`），
   日志会打印 `gitRepo: true/false`；`-root` 是仓库的**子目录**同样算 true。
 - 若是仓库，顶栏 Git 菜单可用；若否，相关操作会提示“当前稿件目录不是 Git 仓库”。
+- **克隆 (clone)**：菜单项只在「已配好 Git 账户」且「当前稿件目录不是仓库」时出现（服务端有同样的守卫）。
+  对话框里填远程地址（**只接受 `http(s)://` 的完整地址**：`file://`、`git://`、`ssh://`、scp 式
+  `git@host:path`、以及地址里带账号或口令的都会被拒绝）与可选分支，随后用已配置的账户抓取并检出。
+  仓库落在**稿件根目录本身**：`<root>/.git`，不会变成 `<root>/仓库名/…`；分支留空时用远端默认分支，
+  远端有多个分支又没有默认指针时会要求填分支名。已有稿件不会被悄悄覆盖：真有同名文件时 git 拒绝检出
+  （409，响应里带那份文件清单），此时 `.git` 保留，可以继续 fetch / 切换处理。
+  接口细节见 [API.md](API.md) 的 `/api/git/clone`，为什么不用 `git clone .` 见 [DESIGN.md](DESIGN.md)。
 - 建议把 `.just-edit/` 加入 `.gitignore`，避免标注文件混入稿件提交。
 
 ## frp 隧道（可选）

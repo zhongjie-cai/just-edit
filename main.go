@@ -28,7 +28,7 @@ const (
 
 var (
 	rootDir   string
-	version   = "1.1.0"
+	version   = "1.2.0"
 	isGitRepo bool
 )
 
@@ -164,6 +164,7 @@ func newMux(static fs.FS) *http.ServeMux {
 	mux.HandleFunc("/api/git/pull", handleGitPull)
 	mux.HandleFunc("/api/git/push", handleGitPush)
 	mux.HandleFunc("/api/git/ls-remote", handleGitLsRemote)
+	mux.HandleFunc("/api/git/clone", handleGitClone)
 	mux.HandleFunc("/api/frp/status", handleFrpcStatus)
 	// /api/ 子树的兜底：没注册过的 API 路径一律 JSON 404，
 	// 不让它们掉到下面的 "/" FileServer 上拿到 text/plain 的 "404 page not found"。

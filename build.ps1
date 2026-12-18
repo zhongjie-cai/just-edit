@@ -10,7 +10,7 @@
 #
 # 版本号只有一个真值：main.go 里的 var version。脚本把它读出来，同一份值同时喂给
 # go build -ldflags "-X main.version=…"、docker build --build-arg VERSION、镜像 tag 和归档文件名，
-# 所以不会出现「镜像 tag 写 1.2.0、二进制里印的还是 1.1.0」。-Version 可临时覆盖。
+# 所以不会出现「镜像 tag 写 1.4.0、二进制里印的还是 1.3.0」。-Version 可临时覆盖。
 [CmdletBinding()]
 param(
   [Parameter(Position = 0)][string[]]$Target = @(),

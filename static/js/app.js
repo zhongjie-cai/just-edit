@@ -18,6 +18,7 @@
   // Git 凭据状态：用户名 / host 等可公开信息。密码与令牌从不进浏览器存储，
   // 只在弹窗输入框里短暂存在，保存后交由服务器持有（服务器也只放内存）。
   var gitCred = { configured: false, username: '', host: '', source: '' };
+  var gitIsRepo = false; // 当前稿件根目录是不是 git 仓库（决定「克隆 (clone)…」露不露）
 
   // booted：界面真正开始初始化（绑定事件、加载稿件列表）的标志。
   // 需要登录的服务器上，这一步要等登录成功之后才做。
@@ -67,6 +68,7 @@
     els.loginUser = $('loginUser');
     els.loginPass = $('loginPass');
     els.loginMsg = $('loginMsg');
+    els.gitClone = $('gitClone');
   }
 
   function setStatus(msg) { els.status.textContent = msg; }
@@ -936,7 +938,24 @@
   function refreshGitCred() {
     return api('/api/git/cred-status').then(function (r) { return r.json(); })
       .then(function (d) { if (d) { gitCred = d; maybeFillAuthor(); } })
-      .catch(function () {});
+      .catch(function () {})
+      .then(refreshGitCloneItem); // 菜单项要看「有没有凭据 + 是不是仓库」，两者都刷新过再判
+  }
+
+  // Git 菜单里的「克隆 (clone)…」只在「已配好账户」且「当前稿件目录还不是仓库」时露出来。
+  // 服务端有同样的守卫（POST /api/git/clone：是仓库 → 409，目录里已有 .git → 409），
+  // 这里只是不让用户点进一条必然失败的路。
+  function refreshGitCloneItem() {
+    if (!els.gitClone) return Promise.resolve(false);
+    return api('/api/git/status').then(function (r) { return r.json(); }).then(function (d) {
+      gitIsRepo = !!(d && d.isRepo);
+      var show = !!gitCred.configured && !gitIsRepo;
+      els.gitClone.hidden = !show;
+      return show;
+    }).catch(function () {
+      els.gitClone.hidden = true; // 问不到就按「不可用」处理，别让用户点了才知道不行
+      return false;
+    });
   }
 
   // 登录过 Git（或服务器用 JUST_EDIT_GIT_USER 预置了凭据）就把用户名自动填进「审阅人」框。
@@ -998,6 +1017,7 @@
           var filled = maybeFillAuthor();
           setStatus('已加载 Git 凭据：' + d.username + (filled ? '（审阅人已填入）' : ''));
           close();
+          refreshGitCloneItem(); // 有了账户、且当前目录不是仓库 → 「克隆 (clone)…」就该露出来
         }).catch(function (e) { msg(root, '#gaMsg', e.message); });
       }, '保存');
 
@@ -1028,10 +1048,49 @@
             var line = document.querySelector('.git-line');
             if (line) line.textContent = (d && d.note) || '凭据已清除';
             setStatus('已清除 Git 凭据');
+            refreshGitCloneItem(); // 没有账户了 → 克隆项收回去
           })
           .catch(function (e) { msg(document, '#gaMsg', e.message); });
       };
     });
+  }
+
+  // 克隆：把远程仓库装进「当前稿件根目录本身」—— .git 直接落在根目录，不会多套一层与仓库同名的子目录。
+  // 后端走 init + remote add + fetch + checkout（不是 `git clone url .`，因为根目录里通常已有稿件，
+  // git 会拒绝「目标目录非空」）；已有同名文件时 git 会拒绝检出并列出清单（409），这里原样显示。
+  function openClone() {
+    var html =
+      '<label>远程仓库地址（只支持 http / https 的完整地址）<input type="text" id="gcUrl" placeholder="https://github.com/you/books.git" autocomplete="off"></label>' +
+      '<label>分支（留空 = 用远端默认分支；远端分支多又没默认指针时必填）<input type="text" id="gcBranch" placeholder="如 main" autocomplete="off"></label>' +
+      '<div class="modal-note">仓库会装进<b>当前稿件根目录</b>（<code>.git</code> 直接建在该目录下），已有的稿件不会被覆盖。' +
+      '远端账户用当前已登录的 Git 凭据：<span id="gcWho"></span>。</div>' +
+      '<div id="gcMsg" class="modal-msg"></div>';
+    openModal('克隆远程仓库到当前目录', html, function (root, close) {
+      var url = mval(root, '#gcUrl').trim();
+      if (!url) { msg(root, '#gcMsg', '请把远程仓库地址填上（https://…）'); return; }
+      var body = { url: url, branch: mval(root, '#gcBranch').trim() };
+      var ok = root.querySelector('.modal-ok');
+      if (ok) { ok.disabled = true; ok.textContent = '克隆中…（仓库大会比较久）'; }
+      msg(root, '#gcMsg', '');
+      api('/api/git/clone', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+      }).then(function (r) { return r.json(); }).then(function (d) {
+        close();
+        setStatus('已克隆到当前目录（分支 ' + (d.branch || '?') + '，remote=' + (d.remote || 'origin') + '）');
+        refreshGitCloneItem(); // 已经是仓库 → 这一项收起，fetch / pull / push 那几项才真能用
+        loadFileList();        // 仓库里的稿件是新出现的，稿件列表要重取
+        if (d.output) showGitResult('git clone 输出', d.output);
+      }).catch(function (e) {
+        msg(root, '#gcMsg', '克隆失败：' + e.message);
+        if (ok) { ok.disabled = false; ok.textContent = '开始克隆'; }
+      });
+    }, '开始克隆');
+    var who = document.getElementById('gcWho');
+    if (who) {
+      who.textContent = gitCred.username
+        ? (gitCred.username + (gitCred.host ? ' @ ' + gitCred.host : ''))
+        : '（还没有登录，公开仓库能克隆，私有仓库会失败）';
+    }
   }
 
   function openFetch() {
@@ -1114,6 +1173,7 @@
       case 'git-checkout': openCheckout(); break;
       case 'git-commit': openCommit(); break;
       case 'git-auth': openGitAuth(); break;
+      case 'git-clone': openClone(); break;
       case 'git-fetch': openFetch(); break;
       case 'git-pull': openPull(); break;
       case 'git-push': openPush(); break;

@@ -10,7 +10,7 @@ Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本�
 
 版本号只有一处真值 —— `main.go` 里的 `var version`。脚本把它读出来，同一份值同时喂给
 `go build -ldflags "-X main.version=…"`、`docker build --build-arg VERSION`、镜像 tag 和归档文件名，
-所以不会出现「镜像 tag 写 1.2.0、二进制里印的还是 1.1.0」。临时换版本号用 `-Version` / `-V`
+所以不会出现「镜像 tag 写 1.4.0、二进制里印的还是 1.3.0」。临时换版本号用 `-Version` / `-V`
 （脚本会提醒它与 `main.go` 不一致，且不会去改源码）。
 
 | 目标     | 做什么                                       | 产物                                        |
@@ -54,9 +54,9 @@ Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本�
 
 测试分五层：Go 单元层（每个 `.go` 一份同名 `_test.go`）、API 契约层（`api_test.go` / `api_helpers_test.go`）、
 跨模块集成层（`integration_test.go`）、前端 JS 自测层（`jsunit/`）、浏览器端到端层（`e2e/`）。
-Go 三层合计 **386 个 Test**：Windows 与 Linux 两侧整包语句覆盖率都是
+Go 三层合计 **408 个 Test**：Windows 与 Linux 两侧整包语句覆盖率都是
 **100.0%**（两侧的差异分支靠参数化处理，见本节末尾「平台分界」）。
-JS 自测层 **23 个 test**（纯字符串进、纯字符串出的规则），e2e 层 **17 条用例**（真浏览器点真界面）。
+JS 自测层 **23 个 test**（纯字符串进、纯字符串出的规则），e2e 层 **18 条用例**（真浏览器点真界面）。
 跑法（脚本已固化关键参数）：
 
 ```powershell
@@ -121,7 +121,7 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
   `api_test.go` + `api_helpers_test.go` 是**API 契约层**（锁的就是 [API.md](API.md) 那套对外形状）——用 `httptest.NewServer(withCORS(withAuth(newMux(...))))`
   （与 `main.go` 同一条中间件链）起真服务打真路由表，锁「方法 × 状态码 × JSON 字段集合 × 错误语义」，
   并核对路由表与 `main.go` 源码不漂移
-  （25 条接口 + `/` 兜底 + `/api/` 未知接口兜底，多一条或少一条都失败）；
+  （26 条接口 + `/` 兜底 + `/api/` 未知接口兜底，多一条或少一条都失败）；
   `integration_test.go` 是**跨模块场景层**，把「稿件文件 / 标注 / 导出 / 上传 / git / 登录」串成真实流程，
   核三处视图一致（响应 == 磁盘 == 再读一次）、并发写靠 `savedAt` 水位挡住、
   以及「一个模块失败不污染另一个模块的数据」——每个坏路径用例都对整个稿件根做前后快照比对，
@@ -167,7 +167,7 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
   加本机无头 Chrome / Chromium / Edge，用 Node 内置的 `WebSocket` 直接说 Chrome DevTools Protocol 点真实界面，
   零 npm 依赖、只连 127.0.0.1。**整套用例默认就开着登录跑**：服务带 `JUST_EDIT_LOGIN_USER` / `JUST_EDIT_LOGIN_PASS`
   （中文用户名 + 带空格的口令）起来，启动阶段先在真实表单里登录一次，所以每条用例都走带凭据的路径。
-  17 条用例覆盖：首屏（遮罩 → 登录 → 列表填充）、加载稿件、选区标注条
+  18 条用例覆盖：首屏（遮罩 → 登录 → 列表填充）、加载稿件、选区标注条
   （出现 / 五个按钮文案 / 位于选区下方且不相交 / 换选区贴着新选区跟随 / `pointerdown` 不塌选区 /
   背景 alpha 与 `--menu-alpha` 一致 + 模糊）、点按钮落标注并同步顶栏类型、落盘与重载后还原、
   卡片「修改」（`created_at` 不变 `updated_at` 变）、标记解决与删除、编辑模式下不出标注条 + 保存写回磁盘
@@ -180,6 +180,9 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
   未登录时页内 `fetch` 拿到**不带挑战头**的 401 并且 Promise 正常返回、用户名前后带空格也能登录、
   口令与 `Basic ` 头都不进 `localStorage` / `sessionStorage`）、凭据轮换（服务在同一端口重起换口令 →
   点一次「加载」就被 401 打回登录遮罩，再用新口令在真实表单里登录，正文 / 标注 / 状态栏全部恢复）、
+  Git 克隆（没有 Git 账户时菜单里那一项藏着 → 在真实对话框里登录一次账户后露出；空地址不发请求；
+  `file://` 被服务端 400 挡下并原样显示；不可达的 `https://…invalid` 走真 git，回 502、失败文案带「已撤销」，
+  同时 Node 侧核对稿件根目录：没有 `.git` 残留、目录条目与用例开始前一字不差；清除凭据后菜单项又收起）、
   最后一条是全程零 console 错误。
   跑法：`.\build.ps1 -Target e2e` / `./build.sh e2e`；需要 Node ≥ 21 与本机浏览器，
   `JE_E2E_BROWSER` 可强制指定浏览器可执行文件。已知抖动：无头页起手是未聚焦态，第一次程序化 `addRange`
@@ -204,7 +207,9 @@ just-edit/                 全部 .go 都在同一个 package main，按职责�
   frpc_guard_other.go      非 Linux：普通启动，退出只靠 SIGINT/SIGTERM/SIGHUP
   util.go                  小工具：JSON 响应、resolve() 路径解析（防穿越）、环境变量读取、地址显示
   *_test.go                单元层：每个 .go 一份同名测试（util / main / documents / annotations / git /
-                           git_http / frpc / frpc_guard_other / frpc_guard_linux / auth）；契约层：api_test.go +
+                           git_http / git_clone / frpc / frpc_guard_other / frpc_guard_linux / auth）；
+                           git_clone_test.go 单独一份是因为克隆有「四步流程 + 回滚现场」这组自己的用例；
+                           契约层：api_test.go +
                            api_helpers_test.go 用真 HTTP 打真路由表（挂的就是线上那条
                            withCORS(withAuth(mux)) 链）；集成层：integration_test.go 跨模块场景。
                            全部用 gomocker v2 打桩，见「测试与覆盖率」
@@ -213,7 +218,7 @@ just-edit/                 全部 .go 都在同一个 package main，按职责�
   jsunit/                    前端 JS 自测：load.cjs（用 node:vm 把浏览器脚本装进空 window）、
                              markdown.test.cjs / annotations.test.cjs（node --test，零 npm 依赖）、
                              coverage.cjs（把 NODE_V8_COVERAGE 聚合成行覆盖率并卡下限）、README.md（怎么跑、怎么写新测试）
-  e2e/                       浏览器端到端：run.cjs（入口 + 17 条用例，走 CDP）、cdp.cjs（CDP 客户端与
+  e2e/                       浏览器端到端：run.cjs（入口 + 18 条用例，走 CDP）、cdp.cjs（CDP 客户端与
                              端口 / 进程工具）、fixtures.cjs（夹具稿件）、README.md（怎么跑、怎么加用例）
   .github/workflows/       ci.yaml：ubuntu + windows 跑 gofmt / vet / node --check / node --test jsunit /
                            go test -gcflags=all=-l（卡整包覆盖率 = 100.0%），外加一个 e2e job 跑无头浏览器端到端

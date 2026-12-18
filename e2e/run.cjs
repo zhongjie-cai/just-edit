@@ -81,14 +81,15 @@ let netOn = false;
 let serverStopping = false; // 用例 16 主动重启服务时，别把「进程退出」记成提前退出
 
 // JS_COV_FLOORS：浏览器层的行覆盖率下限（口径与 jsunit/coverage.cjs 一致：只统计有内容的行）。
-// 本机实测（登录整链 + 凭据轮换 + 导出下载名两条退路，17 条）：app.js 70.01%、annotations.js 93.58%、markdown.js 97.08%。
-// 下限按「实测往下留 4~7 个点」取：app.js 60 → 64（登录遮罩 / 登录表单 / 带空格用户名 / auth-status 问询 /
-// Blob 导出 / requireLoginNow 这些以前点不到的路径把实测抬了近 4 个点，下限跟着抬才仍然有「用例被删就变红」的效力）；
+// 本机实测（登录整链 + 凭据轮换 + 导出下载名两条退路 + Git 克隆菜单与失败回滚，18 条）：
+//   app.js 76.87%、annotations.js 93.58%、markdown.js 97.08%。
+// 下限按「实测往下留 4~7 个点」取：app.js 64 → 70（克隆项的条件露出、克隆对话框、
+// 地址校验与失败撤销这些路径以前完全点不到，这轮抬了约 7 个点；下限跟着抬才有「用例被删就变红」的效力）；
 // annotations.js / markdown.js 维持 90 / 95（这两份的浏览器层没变化，抬太高会让 Linux CI / Edge 的抖动变红）。
-// app.js 剩下的三百七十行是 git 各弹窗、上传、frp 状态面板、上一个/下一个稿件这些没被点到的路径。
+// app.js 剩下约三百行是 提交/分支/上传/frp 状态面板/上一个下一个稿件 这些没被点到的路径。
 // 想抬数字就往 run.cjs 里加用例；确认是有意少点了哪块，就同步改这里并写清原因。
 const JS_COV_FLOORS = {
-  'app.js': 64,
+  'app.js': 70,
   'annotations.js': 90,
   'markdown.js': 95
 };
@@ -305,13 +306,17 @@ async function waitStatusEntry(prefix, timeoutMs, label) {
 async function waitDownloadFile(realName, timeoutMs, sinceNames) {
   const want = path.parse(String(realName)).name;
   const skip = sinceNames || [];
-  const limit = timeoutMs || 8000;
+  const limit = timeoutMs || 15000;
   const deadline = Date.now() + limit;
   while (Date.now() < deadline) {
     let entries = [];
     try { entries = fs.readdirSync(downloadDir); } catch (e) { /* 目录还没被浏览器碰过 */ }
     const hit = entries.filter(function (f) {
-      return skip.indexOf(f) < 0 && path.parse(f).name.indexOf(want) === 0;
+      if (skip.indexOf(f) >= 0) return false;
+      // Chrome 写一半时文件叫 `名字.crdownload`，写完才改名。它不该被当成结果：
+      // 名字虽然按 basename 能认出来，但那是个中间态（本机慢时用例 13 就被它坑过一次）。
+      if (/\.crdownload$/i.test(f)) return false;
+      return path.parse(f).name.indexOf(want) === 0;
     })[0];
     if (hit) {
       const abs = path.join(downloadDir, hit);
@@ -1847,7 +1852,90 @@ testCase(16, '凭据轮换：服务按原端口换口令重启后，app 自己�
     '用第二个口令在 UI 里重新登录 → 稿件正文 / 标注 / 状态栏全部恢复');
 });
 
-testCase(17, '全程零 console 错误 / 零未捕获异常', async function () {
+testCase(17, 'Git 克隆：只在「已配账户 + 当前目录不是仓库」时出现；地址校验、失败撤销 .git、清除凭据后收起', async function () {
+  // 这条不打真实网络：不可达地址用 RFC 6761 保留的 .invalid TLD，任何机器都必 DNS 失败。
+  const before = fs.readdirSync(docsDir);
+  assert(before.indexOf('.git') < 0, '用例开始时稿件根目录不该已经有 .git：' + fmt(before));
+
+  // 1) 还没配 Git 账户 → 菜单里不该有这一项
+  assertEq(await js('const b = document.querySelector("#gitClone"); return !!b && !b.hidden;'), false,
+    '没配 Git 账户时「克隆 (clone)…」不该出现');
+
+  // 2) 走真实 UI 登录 Git（假凭据：host 是 .invalid，绝不会发出去）
+  await js('document.querySelector("#ddGit").click();' +
+    'document.querySelector(\'#ddGitMenu button[data-act="git-auth"]\').click();');
+  await jsWait('return !!document.querySelector("#gaUser");', 6000, 'Git 登录对话框打开');
+  await js('document.querySelector("#gaUser").value = "je-test";' +
+    'document.querySelector("#gaPass").value = "not-a-real-token";' +
+    'document.querySelector("#gaHost").value = "example.invalid";' +
+    'document.querySelector(".modal-ok").click();');
+  await jsWait('return !document.querySelector(".modal-mask");', 8000, 'Git 登录对话框关闭');
+  const cred = await js('const r = await fetch("/api/git/cred-status"); return await r.json();');
+  assertEq(cred && cred.configured, true, 'Git 登录没生效：' + fmt(cred));
+
+  // 3) 条件露出：有了账户、且当前目录仍不是仓库
+  await jsWait('const b = document.querySelector("#gitClone"); return !!b && !b.hidden;', 8000,
+    '配好账户且不是仓库 → 「克隆 (clone)…」应出现');
+
+  // 4) 对话框：空地址提交不该发请求
+  // Network 观察里的 URL 是绝对地址（页内 fetch 写的是相对路径），所以要比 appUrl() 拼出来的那个。
+  const cloneURL = appUrl() + 'api/git/clone';
+  await startRequestHeaderProbe();
+  await js('document.querySelector("#gitClone").click();');
+  await jsWait('return !!document.querySelector("#gcUrl") && !!document.querySelector("#gcMsg");', 6000, '克隆对话框元素齐全');
+  const who = await js('return (document.querySelector("#gcWho") || {}).textContent || "";');
+  assert(who.indexOf('je-test') >= 0, '克隆对话框应显示当前账户：' + fmt(who));
+  await js('document.querySelector(".modal-ok").click();');
+  assertEq(await js('return document.querySelector("#gcMsg").textContent;'), '请把远程仓库地址填上（https://…）',
+    '空地址的提示不对');
+  assertEq(netRequests(cloneURL).length, 0, '空地址不该发出 /api/git/clone 请求');
+
+  // 5) file:// 被服务端拒 → 400 + 提示原样落到 #gcMsg
+  await js('document.querySelector("#gcUrl").value = "file:///etc/git/x.git"; document.querySelector(".modal-ok").click();');
+  const mFile = await jsWait('var t = document.querySelector("#gcMsg").textContent; return t.indexOf("克隆失败") === 0 ? t : "";', 8000,
+    'file:// 地址被拒的提示');
+  assert(mFile.indexOf('仓库地址不合法') >= 0, 'file:// 应当被地址校验挡掉：' + fmt(mFile));
+  const reqs5 = netRequests(cloneURL);
+  assert(reqs5.length >= 1 && reqs5[reqs5.length - 1].status === 400, 'file:// 那次请求应回 400：' + fmt(reqs5));
+
+  // 6) 真走一遍 git：不可达的 https 地址 → 抓取失败 → 撤销刚建的 .git
+  await js('document.querySelector("#gcUrl").value = "https://je-does-not-exist.invalid/books.git";');
+  const during = await js('var b = document.querySelector(".modal-ok"); b.click(); return { text: b.textContent, disabled: b.disabled };');
+  assert(/克隆中/.test(during.text) && during.disabled, '克隆进行中按钮应变「克隆中…」并禁用，实际 ' + fmt(during));
+  const mNet = await jsWait('var t = document.querySelector("#gcMsg").textContent; return t.indexOf("抓取远端失败") >= 0 ? t : "";', 30000,
+    '不可达远端的失败提示（应含「已撤销」）');
+  assert(mNet.indexOf('已撤销') >= 0, '失败信息里应说明已撤销 .git：' + fmt(mNet));
+  assertEq(await js('var b = document.querySelector(".modal-ok"); return b.textContent + "|" + b.disabled;'), '开始克隆|false',
+    '失败后按钮要恢复可点');
+  const reqs6 = netRequests(cloneURL);
+  const lastReq = reqs6[reqs6.length - 1];
+  assertEq(lastReq && lastReq.status, 502, '不可达远端应回 502（category network）：' + fmt(reqs6));
+
+  // 7) Node 侧核对现场：.git 必须被撤销，整个稿件根目录应与用例开始前一字不差
+  const after = fs.readdirSync(docsDir);
+  assert(after.indexOf('.git') < 0, '克隆失败后稿件根目录里不该留 .git：' + fmt(after));
+  assertEq(JSON.stringify(after.slice().sort()), JSON.stringify(before.slice().sort()),
+    '克隆失败前后，稿件根目录里的条目应当完全一致（夹具一份不少、也没多出东西）');
+
+  // 8) 目录仍不是仓库，账户还在 → 这一项仍可见
+  const gs = await js('const r = await fetch("/api/git/status"); return await r.json();');
+  assertEq(gs && gs.isRepo, false, '失败的克隆不该把目录变成仓库：' + fmt(gs));
+  assertEq(await js('const b = document.querySelector("#gitClone"); return !!b && !b.hidden;'), true, '账户还在时克隆项应仍可见');
+
+  // 9) 清除凭据 → 状态机另一半：这一项收起
+  await js('document.querySelector(\'#ddGitMenu button[data-act="git-auth"]\').click();');
+  await jsWait('return !!document.querySelector("#gaClear");', 6000, 'Git 登录对话框（带「清除凭据」）');
+  await js('document.querySelector("#gaClear").click();');
+  await jsWait('const b = document.querySelector("#gitClone"); return !!b && b.hidden;', 8000, '清除凭据后克隆项应收起');
+  await js('var x = document.querySelector(".modal-x"); if (x) x.click(); return 1;');
+  await stopRequestHeaderProbe();
+
+  observations.push('克隆用例实况：无账户不露出 → 登录 Git 后露出；空地址不发请求；file:// → 400「仓库地址不合法」；' +
+    '不可达 https → 502「抓取远端失败…已撤销」，稿件根目录里没有 .git 残留、夹具一份不少；清除凭据后菜单项收起。' +
+    '（失败提示原文：' + clip(fmt(mNet), 200) + '）');
+});
+
+testCase(18, '全程零 console 错误 / 零未捕获异常', async function () {
   const bad = problems.filter(function (p) { return p.kind === 'exception'; });
   const logs = problems.filter(function (p) { return p.kind !== 'exception'; });
   assertEq(logs.length, 0, 'console error/warning 不为 0：' + clip(fmt(logs), 600));

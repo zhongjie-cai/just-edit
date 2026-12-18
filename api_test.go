@@ -57,7 +57,7 @@ import (
 
 // ---------------- 契约 1：路由表完整性 + CORS + 预检 ----------------
 
-// apiPathsWant：main.go 里注册的 25 个 API 路径（不含 "/" 静态兜底）。
+// apiPathsWant：main.go 里注册的 26 个 API 路径（不含 "/" 静态兜底）。
 // 这份清单会和 main.go 源码双向核对（见 TestAPI_RouteTable_EveryRegisteredPath…），
 // 线上少注册 / 多注册 / 清单漏一条都会失败。
 var apiPathsWant = []string{
@@ -85,6 +85,7 @@ var apiPathsWant = []string{
 	"/api/git/pull",
 	"/api/git/push",
 	"/api/git/ls-remote",
+	"/api/git/clone",
 	"/api/frp/status",
 }
 
@@ -95,7 +96,7 @@ const apiBogusPath = "/api/definitely-not-registered"
 const apiFallbackPattern = "/api/"
 
 // 锁契约 1：
-// a) main.go 注册的路由集合 == 清单里的 25 个 API 路径 + "/"（静态兜底）+ "/api/"（API 兜底，双向核对）；
+// a) main.go 注册的路由集合 == 清单里的 26 个 API 路径 + "/"（静态兜底）+ "/api/"（API 兜底，双向核对）；
 // b) 每条 API 路径都被路由到"自己"（mux 自省 pattern 等于路径本身，而不是兜底 pattern），
 // 并且响应是 application/json —— 静态兜底只会给 text/plain 的 "404 page not found"；
 // c) 未注册的路径落到 "/api/" 兜底 → 404 + JSON {"error":"unknown api endpoint"}（不再是静态兜底的 text/plain）；
@@ -104,8 +105,8 @@ const apiFallbackPattern = "/api/"
 //
 // d) 每个响应都带 CORS 三件套（apiEnv.send 里对每个请求统一断言）。
 func TestAPI_RouteTable_EveryRegisteredPathIsRoutedAndCarriesCORS(t *testing.T) {
-	if len(apiPathsWant) != 25 {
-		t.Fatalf("清单里的 API 路径数 = %d, want 25", len(apiPathsWant))
+	if len(apiPathsWant) != 26 {
+		t.Fatalf("清单里的 API 路径数 = %d, want 26", len(apiPathsWant))
 	}
 	registered := routePatternsFromSource(t)
 	count := map[string]int{}
@@ -163,6 +164,7 @@ func TestAPI_RouteTable_EveryRegisteredPathIsRoutedAndCarriesCORS(t *testing.T) 
 		{"/api/git/pull", http.StatusMethodNotAllowed},
 		{"/api/git/push", http.StatusMethodNotAllowed},
 		{"/api/git/ls-remote", http.StatusMethodNotAllowed},
+		{"/api/git/clone", http.StatusMethodNotAllowed}, // POST-only；GET 先撞方法守卫（不是「不是仓库」的 409）
 		{"/api/frp/status", http.StatusOK},
 	}
 	if len(probes) != len(apiPathsWant) {
@@ -365,6 +367,8 @@ func TestAPI_MethodMatrix_WriteEndpointsRejectGET(t *testing.T) {
 	for _, p := range []string{
 		"/api/git/branch", "/api/git/checkout", "/api/git/commit", "/api/git/cred",
 		"/api/git/fetch", "/api/git/pull", "/api/git/push", "/api/git/ls-remote",
+		// clone 的「是否仓库」守卫是反的（仓库里才 409），但方法守卫仍在最前：GET 一律 405。
+		"/api/git/clone",
 	} {
 		resp := env.get(p)
 		resp.needError(t, http.StatusMethodNotAllowed, "POST only")

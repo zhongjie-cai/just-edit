@@ -793,3 +793,247 @@ func handleGitLsRemote(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "remote": remote, "branches": branches})
 }
+
+// ---------------- 克隆：把远程仓库装进「当前稿件根目录」本身 ----------------
+
+// safeCloneURL 校验用户填的远程仓库地址，合法就返回去掉两侧空白的地址，不合法返回空串。
+//
+// 只接受显式的 https:// 与 http://，刻意拒绝：
+//
+//	file://            会把机器上任意本地仓库拷进稿件目录
+//	ext::…             git 的扩展传输能直接执行外部命令（等于远程代码执行）
+//	ssh:// 与 scp 式 git@host:path  本程序的凭据路径只走 HTTPS（见 README「Git 登录与凭据」）
+//
+// 另外拒绝地址里带账号（authority 段出现 @），免得口令溜进日志、界面和 .git/config；
+// 也拒绝空白、引号、$、反引号、反斜杠与以 - 开头的值（后者会被 git 当成选项）。
+func safeCloneURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 500 || strings.HasPrefix(s, "-") {
+		return ""
+	}
+	if strings.ContainsAny(s, " \t\r\n\"'`$\\") || strings.Contains(s, "..") {
+		return ""
+	}
+	rest := ""
+	switch low := strings.ToLower(s); {
+	case strings.HasPrefix(low, "https://"):
+		rest = s[len("https://"):]
+	case strings.HasPrefix(low, "http://"):
+		rest = s[len("http://"):]
+	default:
+		return ""
+	}
+	authority, _, _ := strings.Cut(rest, "/")
+	if authority == "" || strings.Contains(authority, "@") {
+		return ""
+	}
+	return s
+}
+
+// undoGitInit 撤销「刚 init 出来的 .git」。只在还没往工作目录写出任何仓库文件之前调用
+// （remote add / fetch / branch 这一步失败），撤销后目录回到克隆前的样子，用户可以改了参数再来。
+// checkout 那一步失败**不**撤销：仓库已经 init + fetch 好了，留着 .git 用户才能在 Git 菜单里
+// 继续 fetch / 切分支 / 拉取，把 .git 删掉只会让现场更难查。
+func undoGitInit() string {
+	if err := os.RemoveAll(filepath.Join(rootDir, ".git")); err != nil {
+		log.Printf("撤销 git init 失败（%s）：%v", rootDir, err)
+		return "（注意：撤销 .git 失败，请手工检查该目录）"
+	}
+	return "（已撤销：删除刚创建的 .git，目录回到克隆前）"
+}
+
+// chooseCloneBranch 从 `git branch -r` 的输出里挑出要检出的分支。
+// 优先级：用户指定的分支 → 远端默认分支（origin/HEAD -> …）→ 唯一的分支；
+// 挑不出来时返回空串 + 一句给人看的中文说明（分支名一定在 heads 里，不会带奇怪字符）。
+func chooseCloneBranch(listOut, remote, want string) (string, string) {
+	var heads []string
+	def := ""
+	for _, line := range strings.Split(listOut, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || !strings.HasPrefix(line, remote+"/") {
+			continue
+		}
+		name := strings.TrimPrefix(line, remote+"/")
+		if i := strings.Index(name, "->"); i >= 0 { // origin/HEAD -> origin/main 这种符号行
+			tgt := strings.TrimSpace(name[i+2:])
+			if strings.HasPrefix(tgt, remote+"/") {
+				def = strings.TrimPrefix(tgt, remote+"/")
+			}
+			continue
+		}
+		heads = append(heads, name)
+	}
+	if want != "" {
+		for _, n := range heads {
+			if n == want {
+				return n, "按指定分支检出：" + n
+			}
+		}
+		return "", fmt.Sprintf("远端没有分支 %q（可选：%s）", want, strings.Join(heads, ", "))
+	}
+	if def != "" {
+		for _, n := range heads {
+			if n == def {
+				return def, "按远端默认分支检出：" + def
+			}
+		}
+	}
+	if len(heads) == 0 {
+		return "", "远端没有任何分支，克隆不了"
+	}
+	if len(heads) == 1 {
+		return heads[0], "远端只有一个分支：" + heads[0]
+	}
+	return "", "远端有多个分支，请指定要克隆哪一个：" + strings.Join(heads, ", ")
+}
+
+// cloneOutcome 是一次克隆的结果：output 是累积的 git 输出，status 为 0 表示成功；
+// 失败时 status/msg 给出该回的状态码与中文前缀，failure 是最后一步 git 的 stderr（可能为空）。
+type cloneOutcome struct {
+	output  string
+	failure string
+	status  int
+	msg     string
+	branch  string
+	rolled  bool // 是否撤销过 .git（写进输出，让用户看得见现场）
+}
+
+func (o cloneOutcome) ok() bool { return o.status == 0 }
+
+// stepText 把一步 git 的 stdout / stderr 折进累积输出里。
+func stepText(out, eerr string) string {
+	s := strings.TrimSpace(out + "\n" + eerr)
+	if s == "" {
+		return "\n"
+	}
+	return s + "\n"
+}
+
+// cloneIntoRoot 把 url 克隆进 rootDir 本身 —— **.git 直接落在根目录**，不会多套一层与仓库同名的子目录。
+//
+// 为什么不直接 `git clone url .`：稿件根目录几乎一定已经有内容（还有启动时自动建的 .just-edit/），
+// git 会当场拒绝「目标目录非空」。这里用等价的四步：
+//
+//	git init → git remote add <remote> <url> → git fetch <remote> → git checkout -b <分支> --track <remote>/<分支>
+//
+// 这样既保证 .git 在根目录，又保住已有稿件：真要检出的文件与目录里已有文件同名，
+// git 会拒绝检出并列出清单（409 / conflict），而不是悄悄把用户的稿子盖掉。
+// fetch 走带凭据的那条路（runGitAuth），所以网页里配好的账户对克隆同样生效。
+func cloneIntoRoot(url, remote, branch string) cloneOutcome {
+	var res cloneOutcome
+	fail := func(status int, msg, failure string) cloneOutcome {
+		res.status, res.msg, res.failure = status, msg, failure
+		return res
+	}
+	// 还没往工作目录写出任何仓库文件 → 撤销 .git，现场回到克隆前。
+	rolledFail := func(msg, out, eerr string) cloneOutcome {
+		note := undoGitInit()
+		res.rolled = true
+		return fail(gitStatusForFailure(eerr, out), msg+note, capGitOut(eerr))
+	}
+
+	out, eerr, err := runGit("init")
+	res.output += stepText(out, eerr)
+	if err != nil {
+		return fail(gitStatusForFailure(eerr, out), "git init 失败：", capGitOut(eerr))
+	}
+
+	out, eerr, err = runGit("remote", "add", remote, url)
+	res.output += stepText(out, eerr)
+	if err != nil {
+		return rolledFail("配置远端失败：", out, eerr)
+	}
+
+	out, eerr, err = runGitAuth(true, "fetch", "--prune", remote)
+	res.output += stepText(out, eerr)
+	if err != nil {
+		return rolledFail("抓取远端失败：", out, eerr)
+	}
+
+	listed, lerr, err := runGit("branch", "-r")
+	res.output += stepText(listed, lerr)
+	if err != nil {
+		return rolledFail("读取远端分支失败：", listed, lerr)
+	}
+
+	name, note := chooseCloneBranch(listed, remote, branch)
+	res.output += note + "\n"
+	if name == "" {
+		res.rolled = true
+		return fail(http.StatusBadRequest, "选不出要检出的分支："+note+undoGitInit(), "")
+	}
+	res.branch = name
+
+	out, eerr, err = runGit("checkout", "-b", name, "--track", remote+"/"+name)
+	res.output += stepText(out, eerr)
+	if err != nil {
+		// 不撤销：仓库已经 init + fetch 好了，留着 .git 用户才能在 Git 菜单里继续 fetch / 切换。
+		return fail(gitStatusForFailure(eerr, out), "检出 "+name+" 失败（目录里可能已有同名文件；.git 保留，可在 Git 菜单里继续处理）：", capGitOut(eerr))
+	}
+	isGitRepo = true
+	log.Printf("git clone: %s → %s（分支 %s，remote=%s）", url, rootDir, name, remote)
+	return res
+}
+
+// gitStatusForFailure 对一步 git 的输出做分类（先脱敏再分类，与 respondGitFailure 同一口径）。
+func gitStatusForFailure(eerr, out string) int {
+	status, _ := gitFailure(capGitOut(strings.ToLower(eerr)), capGitOut(strings.ToLower(out)))
+	return status
+}
+
+// POST /api/git/clone  {url, branch?, remote?}
+// 只有「当前目录不是仓库」时才允许；已经存在 .git（哪怕启动时没探测到）一律拒绝，绝不覆盖。
+func handleGitClone(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST only")
+		return
+	}
+	if isGitRepo {
+		writeErr(w, http.StatusConflict, "当前稿件目录已经是 Git 仓库（克隆只在非仓库目录启用）")
+		return
+	}
+	var req struct {
+		URL    string `json:"url"`
+		Branch string `json:"branch"`
+		Remote string `json:"remote"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	url := safeCloneURL(req.URL)
+	if url == "" {
+		writeErr(w, http.StatusBadRequest, "仓库地址不合法：只支持 http(s):// 的完整地址，且不要在地址里带账号或口令")
+		return
+	}
+	remote := strings.TrimSpace(req.Remote)
+	if remote == "" {
+		remote = "origin"
+	}
+	if !safeRemoteName(remote) {
+		writeErr(w, http.StatusBadRequest, "远端名不合法（允许 中英文/数字/_-.）")
+		return
+	}
+	branch := strings.TrimSpace(req.Branch)
+	if branch != "" && !safeBranchName(branch) {
+		writeErr(w, http.StatusBadRequest, "分支名不合法")
+		return
+	}
+	if _, err := os.Stat(filepath.Join(rootDir, ".git")); err == nil {
+		writeErr(w, http.StatusConflict, "当前目录下已经有一个 .git（可能上次操作中断，或在外部 git init 过），本接口不会覆盖它")
+		return
+	}
+	res := cloneIntoRoot(url, remote, branch)
+	if !res.ok() {
+		if res.failure == "" {
+			writeErr(w, res.status, res.msg)
+			return
+		}
+		respondGitFailure(w, res.failure, res.output, res.msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "branch": res.branch, "remote": remote, "isRepo": true,
+		"output": capGitOut(res.output),
+	})
+}
