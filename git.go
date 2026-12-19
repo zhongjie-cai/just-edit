@@ -1285,7 +1285,7 @@ func remoteGitRun(kind, remote, branch string, args ...string) gitRunResult {
 			msg += "\n被中止前 git 的最后输出：\n" + tailTxt
 		}
 		msg += fmt.Sprintf("\n要更久就调上限（%s=30m）；怀疑是容器到不了这个 host，就在 Git 菜单点「服务器日志 / 诊断」，"+
-			"看 [git] 那几行里的「目标=」是什么。", envGitRemoteTimeout)
+			"看 [git] 那几行里的「remote=」是什么。", envGitRemoteTimeout)
 		logWarnf("[git] %s 超时中止：上限 %s，remote=%s", kind, fmtDurGo(to), remote)
 		remoteOps.finish(op.seq, false, http.StatusGatewayTimeout, "timeout", tailOneLine(eerr, 300))
 		return gitRunResult{out: out, eerr: eerr, err: err, status: http.StatusGatewayTimeout, category: "timeout", msg: msg}
