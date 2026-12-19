@@ -54,7 +54,7 @@ Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本�
 
 测试分五层：Go 单元层（每个 `.go` 一份同名 `_test.go`）、API 契约层（`api_test.go` / `api_helpers_test.go`）、
 跨模块集成层（`integration_test.go`）、前端 JS 自测层（`jsunit/`）、浏览器端到端层（`e2e/`）。
-Go 三层合计 **434 个 Test**：Windows 与 Linux 两侧整包语句覆盖率都是
+Go 三层合计 **435 个 Test**：Windows 与 Linux 两侧整包语句覆盖率都是
 **100.0%**（两侧的差异分支靠参数化处理，见本节末尾「平台分界」）。
 JS 自测层 **23 个 test**（纯字符串进、纯字符串出的规则），e2e 层 **18 条用例**（真浏览器点真界面）。
 跑法（脚本已固化关键参数）：

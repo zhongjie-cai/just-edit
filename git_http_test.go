@@ -978,15 +978,13 @@ func TestHandleGitIdent_Branches(t *testing.T) {
 	if rec = gitCall(t, handleGitIdent, http.MethodPost, "{"); rec.Code != http.StatusBadRequest {
 		t.Fatalf("坏 JSON → %d, want 400 (%s)", rec.Code, rec.Body.String())
 	}
-	// 只填一个：git 还是不知道用谁，直接挡掉
-	for _, body := range []string{`{"name":"只此"}`, `{"email":"a@b.com"}`} {
-		rec = gitCall(t, handleGitIdent, http.MethodPost, body)
-		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "都填上") {
-			t.Errorf("%s → %d %s, want 400 且提示都填上", body, rec.Code, rec.Body.String())
-		}
+	// 只有 name 不够：提交归谁是由 email 决定的（name 可以留空，到用时补）
+	rec = gitCall(t, handleGitIdent, http.MethodPost, `{"name":"只此"}`)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "只有 name 不够") {
+		t.Errorf("只有 name → %d %s, want 400 且说明「只有 name 不够」", rec.Code, rec.Body.String())
 	}
 	// name / email 各自非法
-	for _, body := range []string{`{"name":"a<b","email":"x@y.com"}`, `{"name":"n","email":"nope"}`} {
+	for _, body := range []string{`{"name":"a<b","email":"x@y.com"}`, `{"name":"","email":"nope"}`} {
 		rec = gitCall(t, handleGitIdent, http.MethodPost, body)
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("%s → %d, want 400 (%s)", body, rec.Code, rec.Body.String())
@@ -1013,6 +1011,17 @@ func TestHandleGitIdent_Branches(t *testing.T) {
 	}
 	if gitIdentStore == nil || gitIdentStore.FromEnv {
 		t.Errorf("经接口设的身份不该标 FromEnv: %#v", gitIdentStore)
+	}
+	// 只给 email 也接受：name 到用时按「账户名 → email 前缀」补，视图里给的是补好的那一份
+	rec = gitCall(t, handleGitIdent, http.MethodPost, `{"name":"","email":"only-prefix@example.com"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("只给 email 应能设身份 → %d (%s)", rec.Code, rec.Body.String())
+	}
+	if v := decodeJSONMap(t, rec); v["name"] != "only-prefix" || v["nameSource"] != nameSourceEmail {
+		t.Errorf("视图里该给补好的 name 与其来源: %#v", v)
+	}
+	if gitIdentStore == nil || gitIdentStore.Name != "" {
+		t.Errorf("内存里存的不该是补出来的名字（账户换了要跟着换）: %#v", gitIdentStore)
 	}
 	// 两个都空 = 清除
 	rec = gitCall(t, handleGitIdent, http.MethodPost, `{"name":"","email":""}`)

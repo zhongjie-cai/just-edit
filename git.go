@@ -65,19 +65,31 @@ const envGitCloneTimeout = "JUST_EDIT_GIT_CLONE_TIMEOUT"
 // envGitName / envGitEmail 预置**提交身份**（git commit 用的 user.name / user.email）。
 // 容器里几乎必须：镜像里没有 ~/.gitconfig，卷里的仓库也没有 local 配置，
 // git 会直接 `Author identity unknown … unable to auto-detect email address`。
-// 两个都要非空才生效（只给一个等于 git 还是不知道用谁，跟登录参数同一口径）。
+//
+// 其中 **email 是关键**：它决定这行改动归谁，写错了只能改写历史修，所以绝不凭空造
+// （不拿账户名拼 @users.noreply.github.com 之类：host 不一定是 GitHub，而且登录账户常常是机器账号）。
+// **name 可以省**：它只是提交里的显示名，留空时按「登录账户名 → email 的 @ 前缀」补，
+// 这样常见的个人部署只需要给一个变量。
 const (
 	envGitName  = "JUST_EDIT_GIT_NAME"
 	envGitEmail = "JUST_EDIT_GIT_EMAIL"
 )
 
 // gitIdentity 是一次提交身份的内存态（同样不落盘、不写 .git/config）。
+// Name 允许为空：真正用的时候由 effectiveIdentityLocked 按上面的顺序补。
 type gitIdentity struct {
 	Name    string
 	Email   string
 	FromEnv bool
 	SetAt   time.Time
 }
+
+// nameSource 说明「这次用的 name 是哪来的」，随 cred-status 回给界面，避免用户猜。
+const (
+	nameSourceExplicit = "explicit"     // 使用者填的
+	nameSourceAccount  = "account"      // 补的：登录账户名（JUST_EDIT_GIT_USER / 网页里填的用户名）
+	nameSourceEmail    = "email-prefix" // 补的：email 的 @ 前面那一段
+)
 
 var (
 	identMu       sync.Mutex
@@ -103,6 +115,7 @@ func safeIdentEmail(s string) bool {
 }
 
 // setGitIdentity 设置（或清除，两者皆空时）内存里的提交身份。
+// email 空而 name 非空是没意义的（归因靠 email），调用方自己挡在前面。
 func setGitIdentity(name, email string, fromEnv bool) {
 	identMu.Lock()
 	defer identMu.Unlock()
@@ -113,39 +126,70 @@ func setGitIdentity(name, email string, fromEnv bool) {
 	gitIdentStore = &gitIdentity{Name: name, Email: email, FromEnv: fromEnv, SetAt: now()}
 }
 
-// loadGitIdentityFromEnv 在启动时读一次环境变量预置（两个都非空才生效）。
+// loadGitIdentityFromEnv 在启动时读一次环境变量预置。
+// 只给 email 就够（name 用的时候补）；只给 name 则警告并忽略 —— 那没法构成身份。
 func loadGitIdentityFromEnv() {
 	name := strings.TrimSpace(os.Getenv(envGitName))
 	email := strings.TrimSpace(os.Getenv(envGitEmail))
 	if name == "" && email == "" {
 		return
 	}
-	if name == "" || email == "" {
-		log.Printf("警告：提交身份只提供了其中一个（%s / %s），未启用（需要两个都非空）", envGitName, envGitEmail)
+	if email == "" {
+		log.Printf("警告：只提供了 %s 没有 %s —— 提交归谁是由 email 决定的，name 可以留空（会自动用登录账户名或 email 前缀），email 不能省；本次未启用提交身份", envGitName, envGitEmail)
 		return
 	}
-	if !safeIdentName(name) || !safeIdentEmail(email) {
+	if (name != "" && !safeIdentName(name)) || !safeIdentEmail(email) {
 		log.Printf("警告：提交身份含非法字符（%s / %s），未启用", envGitName, envGitEmail)
 		return
 	}
 	setGitIdentity(name, email, true)
-	log.Printf("git commit identity loaded in memory (name=%s email=%s)", name, email)
+	who := name
+	if who == "" {
+		who = "（留空：用时自动补，优先登录账户名、其次 email 前缀）"
+	}
+	log.Printf("git commit identity loaded in memory (name=%s email=%s)", who, email)
+}
+
+// effectiveIdentityLocked 算出真正要交给 git 的身份；**调用方必须已持有 credMu 与 identMu**
+// （统一按 credMu → identMu 的顺序，见 identityArgs 与 credPublic）。
+// email 为空（没设身份）时返回三个空串。
+func effectiveIdentityLocked() (name, email, source string) {
+	if gitIdentStore == nil || gitIdentStore.Email == "" {
+		return "", "", ""
+	}
+	email = gitIdentStore.Email
+	if n := gitIdentStore.Name; n != "" {
+		return n, email, nameSourceExplicit
+	}
+	if gitCredStore != nil && gitCredStore.Username != "" {
+		return gitCredStore.Username, email, nameSourceAccount
+	}
+	if i := strings.Index(email, "@"); i > 0 {
+		return email[:i], email, nameSourceEmail
+	}
+	return "", "", "" // 理论上到不了：email 过校验就必然有非空前缀
 }
 
 // identityArgs 给需要作者身份的 git 命令前置 `-c user.name=… -c user.email=…`；没设就返回空。
 // 刻意用 -c（只作用于这一条命令）而不是 `git config --global`：
 // 前者不留痕迹，后者会把身份写进容器里的全局配置，换镜像就没了、还影响同一容器里的其它仓库。
+// 顺带说明为什么不靠 git 自带的 GIT_AUTHOR_*：那样要四个变量（实测只给 GIT_AUTHOR_NAME/EMAIL
+// 会改报 "Committer identity unknown"），而 -c user.* 一次把作者与提交者都定下来。
 func identityArgs() []string {
+	credMu.Lock()
+	defer credMu.Unlock()
 	identMu.Lock()
 	defer identMu.Unlock()
-	if gitIdentStore == nil {
+	name, email, _ := effectiveIdentityLocked()
+	if email == "" {
 		return nil
 	}
-	return []string{"-c", "user.name=" + gitIdentStore.Name, "-c", "user.email=" + gitIdentStore.Email}
+	return []string{"-c", "user.name=" + name, "-c", "user.email=" + email}
 }
 
 // POST /api/git/ident  {name,email}  设置内存里的提交身份；两个都留空 = 清除
 // （清除后 git 会回到「仓库 local / 全局配置」那套，也就是原生行为）。
+// email 必须有（它决定归因），name 可以省 —— 用的时候按「登录账户名 → email 前缀」补。
 func handleGitIdent(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "POST only")
@@ -161,8 +205,8 @@ func handleGitIdent(w http.ResponseWriter, r *http.Request) {
 	}
 	name := strings.TrimSpace(req.Name)
 	email := strings.TrimSpace(req.Email)
-	if (name == "") != (email == "") {
-		writeErr(w, http.StatusBadRequest, "提交身份要把 name 与 email 都填上（只填一个 git 还是不知道该用谁）；两个都留空 = 清除")
+	if email == "" && name != "" {
+		writeErr(w, http.StatusBadRequest, "只有 name 不够：提交归谁是由 email 决定的。name 可以留空（会自动用登录账户名，没有账户时用 email 的 @ 前缀）；两个都留空 = 清除")
 		return
 	}
 	if name != "" && !safeIdentName(name) {
@@ -174,7 +218,7 @@ func handleGitIdent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setGitIdentity(name, email, false)
-	if name == "" {
+	if email == "" {
 		log.Printf("git commit identity cleared from memory")
 	} else {
 		log.Printf("git commit identity loaded in memory (name=%s email=%s)", name, email)
@@ -280,14 +324,13 @@ func credPublic() map[string]any {
 		out["host"] = gitCredStore.Host
 		out["set_at"] = gitCredStore.SetAt.Format(time.RFC3339)
 	}
-	out["identitySet"] = gitIdentStore != nil
-	if gitIdentStore != nil {
-		out["name"] = gitIdentStore.Name
-		out["email"] = gitIdentStore.Email
-	} else {
-		out["name"] = ""
-		out["email"] = ""
-	}
+	// 提交身份回给界面的是**真正会用的那一份**：name 留空时这里已经是补好的值，
+	// nameSource 说明它是填的还是补的（account = 登录账户名，email-prefix = email 的 @ 前缀）。
+	name, email, source := effectiveIdentityLocked()
+	out["identitySet"] = email != ""
+	out["name"] = name
+	out["email"] = email
+	out["nameSource"] = source
 	return out
 }
 

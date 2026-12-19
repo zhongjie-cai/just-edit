@@ -371,10 +371,10 @@ func TestCredPublic_NilStoreReportsNotConfigured(t *testing.T) {
 	withIdent(t, nil)
 	withGitRepo(t, false)
 	got := credPublic()
-	if got["configured"] != false || got["isRepo"] != false || len(got) != 5 {
+	if got["configured"] != false || got["isRepo"] != false || len(got) != 6 {
 		t.Fatalf("无凭据时视图不对: %#v", got)
 	}
-	if got["identitySet"] != false || got["name"] != "" || got["email"] != "" {
+	if got["identitySet"] != false || got["name"] != "" || got["email"] != "" || got["nameSource"] != "" {
 		t.Errorf("没有提交身份时应显式给空: %#v", got)
 	}
 	for _, k := range []string{"password", "token", "secret"} {
@@ -899,19 +899,21 @@ func TestSetGitIdentityClearsWhenBothEmpty(t *testing.T) {
 }
 
 // 测：环境变量预置提交身份（容器里没有 ~/.gitconfig 时的正路）。
+// email 是唯一必需的：只给 email 就启用，name 留空到用时补（见 effectiveIdentityLocked）。
 func TestLoadGitIdentityFromEnv(t *testing.T) {
 	withIdent(t, nil)
 	cases := []struct {
-		name    string
-		n, e    string
-		wantSet bool
+		name     string
+		n, e     string
+		wantSet  bool
+		wantName string // 存进去的原始 name（空 = 留空待补）
 	}{
-		{"都没设", "", "", false},
-		{"只设 name", "张三", "", false},
-		{"只设 email", "", "z@x.com", false},
-		{"name 含非法字符", "张<三>", "z@x.com", false},
-		{"email 非法", "张三", "not-an-email", false},
-		{"正常（前后空白 trim）", "  张三  ", " z@x.com ", true},
+		{"都没设", "", "", false, ""},
+		{"只设 name（不能凭空造 email）", "张三", "", false, ""},
+		{"只设 email（最常见：一个变量就够）", "", " z@x.com ", true, ""},
+		{"name 含非法字符", "张<三>", "z@x.com", false, ""},
+		{"email 非法", "张三", "not-an-email", false, ""},
+		{"两个都给（前后空白 trim）", "  张三  ", " z@x.com ", true, "张三"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -923,9 +925,86 @@ func TestLoadGitIdentityFromEnv(t *testing.T) {
 			if c.wantSet != (id != nil) {
 				t.Fatalf("wantSet=%v, 实际 = %#v", c.wantSet, id)
 			}
-			if id != nil && (id.Name != "张三" || id.Email != "z@x.com" || !id.FromEnv) {
-				t.Errorf("预置结果不对: %#v", id)
+			if id == nil {
+				return
+			}
+			if id.Name != c.wantName || id.Email != "z@x.com" || !id.FromEnv {
+				t.Errorf("预置结果不对: %#v（wantName=%q）", id, c.wantName)
 			}
 		})
+	}
+}
+
+// identityPartsForTest 按生产代码的锁顺序（credMu → identMu）读一次「真正会用的身份」。
+func identityPartsForTest() (name, email, source string) {
+	credMu.Lock()
+	defer credMu.Unlock()
+	identMu.Lock()
+	defer identMu.Unlock()
+	return effectiveIdentityLocked()
+}
+
+// 测：name 的回退顺序 —— 自己填的 > 登录账户名 > email 的 @ 前缀；email 永远不猜。
+func TestEffectiveIdentityFallbacks(t *testing.T) {
+	// 1) 没设身份：什么都没有
+	withCredStore(t, nil)
+	withIdent(t, nil)
+	if n, e, src := identityPartsForTest(); e != "" || n != "" || src != "" {
+		t.Errorf("没设身份时应全空: %q %q %q", n, e, src)
+	}
+	if got := identityArgs(); got != nil {
+		t.Errorf("没设身份不该加参数: %v", got)
+	}
+
+	// 2) 自己填了 name → explicit
+	withIdent(t, &gitIdentity{Name: "张三", Email: "z@x.com"})
+	if n, e, src := identityPartsForTest(); n != "张三" || e != "z@x.com" || src != nameSourceExplicit {
+		t.Errorf("填了 name 时: %q %q %q", n, e, src)
+	}
+
+	// 3) name 留空 + 有登录账户 → 用账户名
+	withCredStore(t, &gitCred{Username: "caizh", Password: "tok", Host: "github.com"})
+	withIdent(t, &gitIdentity{Email: "caizh@example.com"})
+	if n, _, src := identityPartsForTest(); n != "caizh" || src != nameSourceAccount {
+		t.Errorf("name 应回退到账户名: %q / %q", n, src)
+	}
+	if got := identityArgs(); !reflect.DeepEqual(got,
+		[]string{"-c", "user.name=caizh", "-c", "user.email=caizh@example.com"}) {
+		t.Errorf("identityArgs 没按回退结果拼: %v", got)
+	}
+
+	// 4) name 留空 + 没有账户（公开仓库）→ 用 email 前缀
+	withCredStore(t, nil)
+	withIdent(t, &gitIdentity{Email: "only-prefix@example.com"})
+	if n, _, src := identityPartsForTest(); n != "only-prefix" || src != nameSourceEmail {
+		t.Errorf("没有账户时 name 应回退到 email 前缀: %q / %q", n, src)
+	}
+
+	// 5) 有账户但账户名是空的（异常数据）→ 仍要能落到 email 前缀
+	withCredStore(t, &gitCred{Username: "", Password: "tok"})
+	withIdent(t, &gitIdentity{Email: "fallback@example.com"})
+	if n, _, src := identityPartsForTest(); n != "fallback" || src != nameSourceEmail {
+		t.Errorf("账户名为空时应落到 email 前缀: %q / %q", n, src)
+	}
+
+	// 6) 只有 name、没有 email（脏数据）→ 不构成长份身份，绝不加参数
+	withCredStore(t, nil)
+	withIdent(t, &gitIdentity{Name: "张三"})
+	if n, e, src := identityPartsForTest(); n != "" || e != "" || src != "" {
+		t.Errorf("没有 email 就不该凑身份: %q %q %q", n, e, src)
+	}
+	if got := identityArgs(); got != nil {
+		t.Errorf("没有 email 不该加参数: %v", got)
+	}
+
+	// 7) email 没有可用的 @ 前缀（脏数据：@x.com / 不含 @）→ 同样不凑身份
+	for _, bad := range []string{"@example.com", "没有 at 的地址"} {
+		withIdent(t, &gitIdentity{Email: bad})
+		if n, e, src := identityPartsForTest(); n != "" || e != "" || src != "" {
+			t.Errorf("email=%q 时不该凑出身份: %q %q %q", bad, n, e, src)
+		}
+		if got := identityArgs(); got != nil {
+			t.Errorf("email=%q 时不该加参数: %v", bad, got)
+		}
 	}
 }

@@ -117,7 +117,8 @@ catch 顶成「加载失败: login required」；等下一次 frpc 轮询（6 �
   `active:false, done:true, phase:"抓取远端"`。
   同一条用例里还走一遍**提交身份**（Git 菜单「提交身份…」）：非法 email → 服务端 400 的文案落到 `#giMsg`
   且服务器内存里没留下身份；填好保存 → `cred-status` 里 `identitySet:true` + name / email 正确；
-  重开对话框会回填；两个都留空保存 → 身份被清除 |
+  重开对话框会回填；**只给 email** 保存 → `name` 自动回退成刚登录的账户名（`nameSource:"account"`），再重开时回填的
+  就是补出来的那一份；两个都留空保存 → 身份被清除 |
 | 18 | 全程 console error/warning 与未捕获异常累计为 0（400 / 401 / 405 / 409 / 502 这些响应只进浏览器网络日志，不产生 console 条目） |
 
 ## JS 覆盖率（顺带产出）
@@ -153,7 +154,8 @@ catch 顶成「加载失败: login required」；等下一次 frpc 轮询（6 �
 - `loadDocViaUI(path)`、`ensurePreviewMode()`、`selectInPreview(段落序号, 起始比例, 字数)`、`expectSelBarShown()`、`selBarGeom()`、`cardSnapshot()`、`fetchAnnotations(path)`、`waitServerAnnotations(path, 判定, …)`、`clickCardButton(卡片选择器, 按钮文案)`、`reloadApp()`。
 - 登录相关：`pageLoginState()`（一次性掏出遮罩 / `#loginMsg` / `#fileSelect` / 状态栏 / 包装器开关）、`waitLoginMask()`、`submitLoginForm(用户, 口令)`（派发 `submit`，回 `defaultPrevented`）、`loginThroughUI('阶段名')`（用的是当前 `activePass`）、`reloadBare()`（只刷新不登录，给登录用例用）、`loginSelfCheck(标签, 口令, 旧口令)`（Node 侧断登录开关 + 401 形状 + CORS）、`restartServerWithPassword(新口令)`（同端口重起服务并换口令）、`startRequestHeaderProbe()` / `stopRequestHeaderProbe()` / `netRequests(url)`（Network 域看实际发出去的请求头与状态码，只读不拦）。
 - 下载名与落盘：`waitDownloadFile(真名, 超时, 已存在文件名)` 按 `path.parse().name` 认文件（中文 / 空格 / 分号都能对上，也躲开 Chrome 的 `xxx (1).json` 另存），配合 `Browser.downloadWillBegin` 事件用；轮询时会**跳过 `名字.crdownload`**（Chrome 写一半的中间态，
-  写完才改名；本机慢的时候用例 13 就被它坑过一次），默认等待也从 8s 放宽到 15s；用例 13 里的 `exportWithHeaderRewrite(mode, 稿件, 按钮, 期望名)` 会在 Response 阶段改写导出响应头（`drop` 剥掉 `Content-Disposition`、`ascii` 只留 ASCII 兜底名）再点按钮。
+  写完才改名；本机慢的时候用例 13 就被它坑过一次），三处落盘等待也从 8s 放宽到 **20s**（只是等得久一点，
+  文件名 / 内容 / 「没有导航」这些判定一点没放松）；用例 13 里的 `exportWithHeaderRewrite(mode, 稿件, 按钮, 期望名)` 会在 Response 阶段改写导出响应头（`drop` 剥掉 `Content-Disposition`、`ascii` 只留 ASCII 兜底名）再点按钮。
 - 抓一闪而过的状态栏文案：`startStatusRecorder()` 挂 `#status` 的 MutationObserver，`waitStatusEntry('前缀')` 在变更记录里等，超时把整条记录打进失败信息（「已登录」「已导出 …」都会被后面的 `setStatus` 顶掉，事后读 `#status` 必然偶发漏）。
 - 要跨用例带数据（比如标注 id）就用 `global.__e2e = Object.assign({}, global.__e2e, { annId })`；下游用例缺数据时应当显式「依赖用例 N」而不是崩在半路。
 - 夹具在 `e2e/fixtures.cjs`：正文别放会被 Markdown 拆碎的 inline 语法，保证「段落 = 一个文本节点」，选区偏移才稳。

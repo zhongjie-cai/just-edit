@@ -33,10 +33,10 @@
 | POST | /api/git/branch                   | `{"name","from","checkout"}`                                   | 新建分支（`from` 可空 = 当前 HEAD，`checkout` 可选立即切换）        |
 | POST | /api/git/checkout                 | `{"name"}`                                                     | 切换分支（前端切换后会自动刷新文件列表）                            |
 | POST | /api/git/commit                   | `{"message","files":[...],"all":bool}`                         | 提交；`all=true` 或 `files` 为空时用 `git add -A`                   |
-| GET  | /api/git/cred-status              | —                                                              | 是否已加载凭据；只回显 `username` / `host` / `source`，绝不回显密码；另带 `identitySet` / `name` / `email`（提交身份，不是秘密） |
+| GET  | /api/git/cred-status              | —                                                              | 是否已加载凭据；只回显 `username` / `host` / `source`，绝不回显密码；另带 `identitySet` / `name` / `email` / `nameSource`（提交身份，不是秘密；`name` 是**真正会用的那一份**） |
 | POST | /api/git/cred                     | `{"username","password","host"}`                               | 手动登录：凭据只存内存；`host` 留空 = 对所有 host 生效              |
 | POST | /api/git/cred-clear               | —                                                              | 清除内存中的凭据                                                    |
-| POST | /api/git/ident                    | `{"name","email"}`                                               | 设 / 清**提交身份**（git commit 用的 user.name / user.email）：内存态；两个都留空 = 清除 |
+| POST | /api/git/ident                    | `{"name?","email"}`                                              | 设 / 清**提交身份**：`email` 必需，`name` 可省（用时补）；两者皆空 = 清除 |
 | GET  | /api/git/remotes                  | —                                                              | 远端列表（URL 内嵌的账号 / 令牌已脱敏为 `***@`）                    |
 | POST | /api/git/fetch                    | `{"remote","prune":bool}`                                      | `git fetch [--prune] <remote>`                                      |
 | POST | /api/git/pull                     | `{"remote","branch","rebase":bool}`                            | `git pull [--rebase] <remote> [branch]`；成功后前端会重新加载稿件   |
@@ -96,8 +96,10 @@
   认不出就落 `500 / unknown`，宁可多报也不误判；这张表就是对外契约的一部分（`git_test.go` 里有表驱动用例钉住，
   改它要同步 `api_test.go` 的契约用例与本节）。另外：凭据三接口与「是不是仓库」无关（非仓库也能设 / 看 / 清），
   `/api/git/status` 在非仓库下仍是 200 `{"isRepo":false}`。
-- **提交身份**：`POST /api/git/ident` `{name,email}` 设 / 清一次内存里的身份（两个必须同时给，否则 400；
-  `name` 禁换行 / 引号 / 尖括号 / 反斜杠、≤128 字节，`email` 要求恰好一个 @ 且不含空白与控制字符、≤254 字节）。
+- **提交身份**：`POST /api/git/ident` `{name?,email}` 设 / 清一次内存里的身份：`email` 必需（它决定归因，
+  我们不替你猜），`name` 可省，回退顺序「登录账户名 → email 的 @ 前缀」，`nameSource` 会写明是
+  `explicit` / `account` / `email-prefix`；只给 name 不给 email → `400 "只有 name 不够…"`；
+  `name` 含换行 / 引号 / 尖括号 / 反斜杠或 >128 字节、`email` 不是恰好一个 @ 或含空白控制字符或 >254 字节 → 400。
   设过之后 `POST /api/git/commit` 会带上 `-c user.name=… -c user.email=…`（只作用于那一条命令，
   不写 `.git/config`、不写全局配置）；没设过则交给 git 原生行为，git 报身份缺失时响应是
   `400 / category:"identity"`，`error` 前拼一段中文指引（怎么在网页上填、怎么在服务器上配、容器里用

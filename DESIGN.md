@@ -168,8 +168,19 @@ Android Chrome / Edge 的选择手柄都会触发；**iOS / iPadOS Safari 长按
 
 做法：内存里存一份**提交身份**（`gitIdentity`，与凭据同样不落盘），提交时给那一条命令加
 `-c user.name=… -c user.email=…`。设置入口两个：网页 Git 菜单 →「提交身份…」，
-或环境变量 `JUST_EDIT_GIT_NAME` / `JUST_EDIT_GIT_EMAIL`（两个都要给；只给一个就在启动日志里警告并忽略，
-跟登录参数同一口径）。
+或环境变量 `JUST_EDIT_GIT_EMAIL`（必需）与 `JUST_EDIT_GIT_NAME`（可省；只给 name 不给 email 会在启动日志里
+警告并忽略 —— 归因靠 email，我们不给它编一个）。
+
+`name` 与 `email` 不是一回事，所以补法也不同：**email 是归因地址**（GitHub 之类还会拿它把提交关联到账号），
+猜错了只能改写历史修，所以必须由人来给；**name 只是提交里的显示名**，怎么改都不影响归因，
+于是允许留空，按「登录账户名 → email 的 @ 前面那段」补，`nameSource`（`explicit` / `account` / `email-prefix`）
+随 `cred-status` 回给界面，让用户看得见这次到底用了谁的名字。
+存的时候**存原始值**（留空就是空），到用的时候才补：这样他后来换了登录账户，提交里的名字会跟着变，
+而不是把补出来的那一份冻在内存里。
+
+顺带说明为什么不走 git 自带的 `GIT_AUTHOR_NAME` / `GIT_AUTHOR_EMAIL`：实测只给这两个不够，
+git 会改报 `Committer identity unknown`，要作者 + 提交者**四个**变量才凑齐；而 `-c user.name/user.email`
+一次把两边都定下来，所以这里只有两个环境变量要填。
 
 为什么不选别的几条路：
 
@@ -191,7 +202,13 @@ Android Chrome / Edge 的选择手柄都会触发；**iOS / iPadOS Safari 长按
 `HOME` 下没有 gitconfig：不带身份提交 → 拿到上面那条 400 与中文指引；
 `POST /api/git/ident` 设好之后提交 → 200，`git log -1 --format="%an <%ae>"` 是 `张三 <zhangsan@example.com>`；
 `grep user.name .git/config` 什么都没有（证明没往盘上写）；两个字段清空后再提交 → 又回到指引那条。
-另外单独跑一个只用 `JUST_EDIT_GIT_NAME` / `JUST_EDIT_GIT_EMAIL` 预置的实例：不经过任何接口也能提交成功。
+另外单独跑三种预置组合（同样是 uid 12345、无 gitconfig）：
+① 只给 `JUST_EDIT_GIT_EMAIL`（没有账户）→ 提交成功，作者是 `only-prefix <only-prefix@example.com>`（email 前缀）；
+② 给账户 + 只给 email → 作者是 `caizh <caizh@example.com>`（账户名），`cred-status` 里 `nameSource:"account"`，
+`.git/config` 里 `user.name` 出现 0 次；
+③ 只给 name 不给 email → 启动日志给出警告并忽略，提交仍走「缺身份」那条 400 指引；
+④ 只给 email 预置 + 在网页里把 name 填上 → `nameSource:"explicit"`，作者是填的那一份。
+（同一批里还量过只给 `GIT_AUTHOR_NAME/EMAIL` 不够：git 改报 `Committer identity unknown`。）
 
 ## 容器里的「可疑所有权」（dubious ownership）
 

@@ -1067,18 +1067,17 @@
   function openGitIdent() {
     var cur = gitCred || {};
     var html =
-      '<label>user.name（提交里显示的作者名）<input type="text" id="giName" placeholder="如 张三" autocomplete="off" value="' + esc(cur.name || '') + '"></label>' +
-      '<label>user.email<input type="text" id="giEmail" placeholder="如 you@example.com" autocomplete="off" value="' + esc(cur.email || '') + '"></label>' +
+      '<label>user.name（提交里显示的作者名，可留空）<input type="text" id="giName" placeholder="留空 = 自动用登录账户名" autocomplete="off" value="' + esc(cur.name || '') + '"></label>' +
+      '<label>user.email（必填，它才决定提交归谁）<input type="text" id="giEmail" placeholder="如 you@example.com" autocomplete="off" value="' + esc(cur.email || '') + '"></label>' +
       '<div class="modal-note">只存在于服务器进程内存：提交时以 <code>-c user.name=… -c user.email=…</code> 传给那一条 git 命令，' +
-      '<b>不改仓库配置、不改全局配置</b>。两个都留空 = 清除，回到 git 原生行为（读仓库 / 全局配置）。' +
-      '想在部署里固化，用环境变量 <code>JUST_EDIT_GIT_NAME</code> 与 <code>JUST_EDIT_GIT_EMAIL</code>（两个都要给）。</div>' +
+      '<b>不改仓库配置、不改全局配置</b>。name 留空会自动补（先用登录账户名，没有账户时用 email 的 @ 前面那段）；' +
+      'email 不猜 —— 猜错要改写历史才能修。两个都留空 = 清除，回到 git 原生行为（读仓库 / 全局配置）。' +
+      '想在部署里固化：环境变量 <code>JUST_EDIT_GIT_EMAIL</code>（必需）与 <code>JUST_EDIT_GIT_NAME</code>（可省）。</div>' +
       '<div id="giMsg" class="modal-msg"></div>';
     openModal('提交身份（git commit 用的 user.name / user.email）', html, function (root, close) {
       var name = mval(root, '#giName').trim();
       var email = mval(root, '#giEmail').trim();
-      if (!name || !email) {
-        if (name || email) { msg(root, '#giMsg', '要设身份就得把 name 与 email 都填上；两个都留空是清除'); return; }
-      }
+      if (!email && name) { msg(root, '#giMsg', '只有 name 不够：email 才决定提交归谁。name 可以留空（会自动补），两个都留空是清除'); return; }
       // 两个都空 → 走服务端「清除身份」那条路
       api('/api/git/ident', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -1086,9 +1085,10 @@
       }).then(function (r) { return r.json(); }).then(function (d) {
         gitCred = d;
         close();
-        setStatus(d.identitySet
-          ? ('提交身份已设为 ' + d.name + ' <' + d.email + '>')
-          : '已清除提交身份（git 会去读仓库 / 全局配置）');
+        if (!d.identitySet) { setStatus('已清除提交身份（git 会去读仓库 / 全局配置）'); return; }
+        var by = d.nameSource === 'account' ? '（name 用了登录账户名）'
+          : d.nameSource === 'email-prefix' ? '（name 用了 email 的 @ 前缀）' : '';
+        setStatus('提交身份已设为 ' + d.name + ' <' + d.email + '>' + by);
       }).catch(function (e) { msg(root, '#giMsg', e.message); });
     }, '保存');
   }

@@ -447,7 +447,7 @@ func TestAPI_MethodMatrix_MethodGuardWinsOverNonRepoGitCheck(t *testing.T) {
 	set := env.postJSON("/api/git/cred", `{"username":"caizh","password":"`+nonRepoSecret+`","host":"github.com"}`).
 		needStatus(t, http.StatusOK)
 	setObj := set.needJSON(t)
-	needKeys(t, setObj, "configured", "isRepo", "username", "host", "source", "set_at", "name", "email", "identitySet")
+	needKeys(t, setObj, "configured", "isRepo", "username", "host", "source", "set_at", "name", "email", "identitySet", "nameSource")
 	if setObj["configured"] != true || setObj["isRepo"] != false || setObj["source"] != "memory" {
 		t.Errorf("非仓库设置凭据的响应 = %#v, want configured:true isRepo:false source:memory", setObj)
 	}
@@ -456,7 +456,7 @@ func TestAPI_MethodMatrix_MethodGuardWinsOverNonRepoGitCheck(t *testing.T) {
 
 	st := env.get("/api/git/cred-status").needStatus(t, http.StatusOK)
 	stObj := st.needJSON(t)
-	needKeys(t, stObj, "configured", "isRepo", "username", "host", "source", "set_at", "name", "email", "identitySet")
+	needKeys(t, stObj, "configured", "isRepo", "username", "host", "source", "set_at", "name", "email", "identitySet", "nameSource")
 	if stObj["isRepo"] != false || stObj["configured"] != true {
 		t.Errorf("非仓库 cred-status = %#v", stObj)
 	}
@@ -1423,8 +1423,7 @@ func TestAPI_Boundary_InvalidBodiesAndMissingFieldsAreClientErrors(t *testing.T)
 		{"/api/git/cred", `{"username":"u","password":"` + strings.Repeat("s", 8193) + `"}`, []string{"过长"}},
 		{"/api/git/cred", "not json", nil},
 		// 提交身份（/api/git/ident）：两个字段要么都填、要么都不填；字符集收紧是给 git 的 config 用的
-		{"/api/git/ident", `{"name":"只有名字"}`, []string{"提交身份要把 name 与 email 都填上"}},
-		{"/api/git/ident", `{"email":"only@example.com"}`, []string{"提交身份要把 name 与 email 都填上"}},
+		{"/api/git/ident", `{"name":"只有名字"}`, []string{"只有 name 不够"}},
 		{"/api/git/ident", `{"name":"a<b","email":"x@y.com"}`, []string{"name 不合法"}},
 		{"/api/git/ident", `{"name":"a\nb","email":"x@y.com"}`, []string{"name 不合法"}},
 		{"/api/git/ident", `{"name":"` + strings.Repeat("长", 60) + `","email":"x@y.com"}`, []string{"name 不合法"}},
@@ -1521,7 +1520,7 @@ func TestAPI_GitNonRepoGuardShapesRunNothing(t *testing.T) {
 	}
 
 	cred := env.get("/api/git/cred-status").needStatus(t, http.StatusOK).needJSON(t)
-	needKeys(t, cred, "configured", "isRepo", "name", "email", "identitySet")
+	needKeys(t, cred, "configured", "isRepo", "name", "email", "identitySet", "nameSource")
 	needNoKeys(t, cred, "username", "host", "source", "set_at", "password", "token")
 	if cred["configured"] != false || cred["isRepo"] != false {
 		t.Errorf("未配置凭据时 = %#v", cred)
@@ -1815,6 +1814,20 @@ func TestAPI_GitIdentityRoundTripWithoutCredentials(t *testing.T) {
 		needStatus(t, http.StatusOK).needJSON(t); got["name"] != "张三" || got["email"] != "z@x.com" {
 		t.Errorf("身份字段应 trim: %#v", got)
 	}
+	// email 是唯一必需的：只给 email 也能设，name 由「登录账户名 → email 前缀」补
+	if got := env.postJSON("/api/git/ident", `{"name":"","email":"only-prefix@example.com"}`).
+		needStatus(t, http.StatusOK).needJSON(t); got["name"] != "only-prefix" || got["nameSource"] != "email-prefix" {
+		t.Errorf("没有账户时 name 应回退到 email 前缀: %#v", got)
+	}
+	// 配了账户之后，同样的空 name 应改用账户名（这是最常见的部署：一个变量都不用多填）
+	if c := env.postJSON("/api/git/cred", `{"username":"caizh","password":"tok3n","host":"github.com"}`).
+		needStatus(t, http.StatusOK).needJSON(t); c["configured"] != true {
+		t.Errorf("预置账户失败: %#v", c)
+	}
+	if got := env.postJSON("/api/git/ident", `{"name":"","email":"caizh@example.com"}`).
+		needStatus(t, http.StatusOK).needJSON(t); got["name"] != "caizh" || got["nameSource"] != "account" {
+		t.Errorf("有账户时 name 应回退到账户名: %#v", got)
+	}
 	// 两个都空 = 清除，回到「用仓库 / 全局配置」的原生行为
 	cleared := env.postJSON("/api/git/ident", `{"name":"","email":""}`).
 		needStatus(t, http.StatusOK).needJSON(t)
@@ -1840,7 +1853,7 @@ func TestAPI_GitCredFlowNeverLeaksPasswordOrTouchesDisk(t *testing.T) {
 	set := env.postJSON("/api/git/cred", `{"username":"caizh","password":"`+secret+`","host":"github.com"}`).
 		needStatus(t, http.StatusOK)
 	obj := set.needJSON(t)
-	needKeys(t, obj, "configured", "isRepo", "username", "host", "source", "set_at", "name", "email", "identitySet")
+	needKeys(t, obj, "configured", "isRepo", "username", "host", "source", "set_at", "name", "email", "identitySet", "nameSource")
 	set.needSecretFree(t, secret)
 	if obj["configured"] != true || obj["username"] != "caizh" || obj["host"] != "github.com" || obj["source"] != "memory" {
 		t.Errorf("设置凭据后的响应 = %#v", obj)
@@ -1849,7 +1862,7 @@ func TestAPI_GitCredFlowNeverLeaksPasswordOrTouchesDisk(t *testing.T) {
 
 	status := env.get("/api/git/cred-status").needStatus(t, http.StatusOK)
 	statusObj := status.needJSON(t)
-	needKeys(t, statusObj, "configured", "isRepo", "username", "host", "source", "set_at", "name", "email", "identitySet")
+	needKeys(t, statusObj, "configured", "isRepo", "username", "host", "source", "set_at", "name", "email", "identitySet", "nameSource")
 	status.needSecretFree(t, secret)
 
 	// 环境变量预置的凭据要显示 source=env，clear 的提示也要指向环境变量
@@ -1864,7 +1877,7 @@ func TestAPI_GitCredFlowNeverLeaksPasswordOrTouchesDisk(t *testing.T) {
 		t.Errorf("clear 响应 = %#v, want note 里提示环境变量 %s", cleared, helperEnvUser)
 	}
 	after := env.get("/api/git/cred-status").needStatus(t, http.StatusOK).needJSON(t)
-	needKeys(t, after, "configured", "isRepo", "name", "email", "identitySet")
+	needKeys(t, after, "configured", "isRepo", "name", "email", "identitySet", "nameSource")
 	if after["configured"] != false {
 		t.Errorf("clear 之后 configured = %#v, want false", after["configured"])
 	}

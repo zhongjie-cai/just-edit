@@ -303,6 +303,8 @@ async function waitStatusEntry(prefix, timeoutMs, label) {
 // `第一章 稿件.annotations.json` 与 `第一章 稿件.reviewed.md` 共享同一段主干，前缀匹配会互相认错。
 // sinceNames：点开之前就存在的文件名，用来避开「同名文件已落过盘」的情况（Chrome 会另存成 `xxx (1).json`）。
 // 返回 { name, size, abs } 或 null（拿不到证据时由调用方决定记观察还是判失败）。
+// 落盘等待给到 20 秒：Chrome 在负载下写文件会明显慢于点击（本机观察到 8 秒不够、用例 13 偶发红一次）。
+// 这里放宽只是等得更久，判定本身（文件名 / 内容 / 没有导航）一点没放松。
 async function waitDownloadFile(realName, timeoutMs, sinceNames) {
   const want = path.parse(String(realName)).name;
   const skip = sinceNames || [];
@@ -1451,7 +1453,7 @@ testCase(13, '导出：接口 200 + 下载头正确；点真实按钮走 Blob �
       const st = await waitStatusEntry('已导出 ', 8000, c.btn + ' 点完之后');
       assertEq(st, '已导出 ' + c.disposition, c.btn + ' 之后状态栏的导出文案不对');
       const begun = takeDownloadEvents(evFrom).filter(function (e) { return e.kind === 'begin'; });
-      const file = await waitDownloadFile(c.disposition, 8000);
+      const file = await waitDownloadFile(c.disposition, 20000);
       if (begun.length) {
         assertEq(begun[0].name, c.disposition, c.btn + ' 的 Browser.downloadWillBegin 文件名不对：' + clip(fmt(begun.map(function (e) { return e.name; })), 200));
         assert(/^blob:/.test(begun[0].url), c.btn + ' 的下载 URL 不是 blob:（说明还在走导航下载？）：' + begun[0].url);
@@ -1503,7 +1505,7 @@ testCase(13, '导出：接口 200 + 下载头正确；点真实按钮走 Blob �
       assert(begun.length === 1, c.btn + ' 导出 ' + c.doc + ' 应当只产生一次下载，实际 ' + begun.length);
       assertEq(begun[0].name, c.real, c.doc + ' 在浏览器里最终的下载名（downloadWillBegin.suggestedFilename）不对');
       assert(/^blob:/.test(begun[0].url), c.doc + ' 的下载 URL 不是 blob:：' + begun[0].url);
-      const file2 = await waitDownloadFile(c.real, 8000);
+      const file2 = await waitDownloadFile(c.real, 20000);
       assert(file2, c.doc + ' 的导出没落到下载目录（浏览器提议名 ' + fmt(begun[0].name) + '，目录里 ' +
         clip(fmt(fs.readdirSync(downloadDir)), 240) + '）');
       assertEq(file2.name, c.real, c.doc + ' 落盘后的文件名不对（被改写成了 ' + fmt(file2.name) + '）');
@@ -1577,7 +1579,7 @@ testCase(13, '导出：接口 200 + 下载头正确；点真实按钮走 Blob �
         const evx = takeDownloadEvents(evFrom).filter(function (e) { return e.kind === 'begin'; });
         assertEq(evx.length, 1, 'mode=' + mode + ' 的导出应当只产生一次下载，实际 ' + evx.length);
         assertEq(evx[0].name, expectName, 'mode=' + mode + ' 时浏览器里的下载名不对');
-        const fx = await waitDownloadFile(expectName, 8000, beforeFiles);
+        const fx = await waitDownloadFile(expectName, 20000, beforeFiles);
         assert(fx, 'mode=' + mode + ' 的导出没落到下载目录（浏览器提议名 ' + fmt(evx[0].name) + '）');
         dlProof.push('改写(' + mode + ') → ' + fx.name);
         return fx;
@@ -1971,6 +1973,14 @@ testCase(17, 'Git 克隆：只在「已配账户 + 当前目录不是仓库」�
   await js('document.querySelector(\'#ddGitMenu button[data-act="git-ident"]\').click();');
   await jsWait('var n = document.querySelector("#giName"); return !!n && n.value === "编辑" && document.querySelector("#giEmail").value === "editor@example.com";',
     8000, '重开对话框应回填当前身份');
+  // name 留空 → 自动用刚登录的账户名（部署时少填一个变量就是这条路）
+  await js('document.querySelector("#giName").value = ""; document.querySelector("#giEmail").value = "je@example.com"; document.querySelector(".modal-ok").click();');
+  const identDerived = await jsWait('const j = await (await fetch("/api/git/cred-status")).json(); return j.identitySet && j.nameSource === "account" ? (j.name + "|" + j.email) : "";',
+    8000, 'name 留空时应回退到登录账户名');
+  assertEq(identDerived, 'je-test|je@example.com', 'name 的回退不对');
+  // 再开一次：回填的是「真正会用的那份」（name 是补出来的账户名），两个清空即清除
+  await js('document.querySelector(\'#ddGitMenu button[data-act="git-ident"]\').click();');
+  await jsWait('var n = document.querySelector("#giName"); return !!n && n.value === "je-test";', 6000, '身份对话框应回填补出来的 name');
   await js('document.querySelector("#giName").value = ""; document.querySelector("#giEmail").value = ""; document.querySelector(".modal-ok").click();');
   const identCleared = await jsWait('const j = await (await fetch("/api/git/cred-status")).json(); return j.identitySet === false;', 8000,
     '两个都留空 = 清除身份');

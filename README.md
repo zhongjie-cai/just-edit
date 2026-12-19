@@ -113,8 +113,9 @@ login required (HTTP Basic, user=编辑, 用户名来自 flag, 口令来自 env 
 
 另有三个可选环境变量用于预置 Git 凭据（只驻留内存、不落盘）：
 `JUST_EDIT_GIT_USER` / `JUST_EDIT_GIT_PASS` / `JUST_EDIT_GIT_HOST`，详见 [DESIGN.md](DESIGN.md) 的「Git 登录与凭据」。
-`git commit` 还需要**提交身份**（`user.name` / `user.email`），可以用 `JUST_EDIT_GIT_NAME` / `JUST_EDIT_GIT_EMAIL`
-预置（两个都要给），也可以在网页的 Git 菜单 →「提交身份…」里填，见「Git 使用」。
+`git commit` 还需要**提交身份**（`user.name` / `user.email`），可以用 `JUST_EDIT_GIT_EMAIL`（必需）与
+`JUST_EDIT_GIT_NAME`（可省：留空会自动用登录账户名，没有账户时用 email 的 @ 前缀）预置，也可以在网页的
+Git 菜单 →「提交身份…」里填，见「Git 使用」。
   克隆还有个上限时长 `JUST_EDIT_GIT_CLONE_TIMEOUT`（默认 10 分钟；`10m` / `90s` / 裸秒数 `600` 都认，`0` = 不限），见「Git 使用」。
 还有一个 `JUST_EDIT_FRPC_BIN`：`frpc` 不在 PATH 里时用它显式指定可执行文件路径，见「frp 隧道（可选）」。
 
@@ -147,7 +148,7 @@ docker run -d --name just-edit -p 9090:9090 \
 # 想让私有远端免手工登录，可在启动时预置凭据（只进进程内存，不落盘）
 docker run -d --name just-edit -p 8080:8080 \
   -e JUST_EDIT_GIT_USER=octocat -e JUST_EDIT_GIT_PASS=ghp_xxxxx -e JUST_EDIT_GIT_HOST=github.com \
-  -e JUST_EDIT_GIT_NAME=张三 -e JUST_EDIT_GIT_EMAIL=octocat@example.com \
+  -e JUST_EDIT_GIT_EMAIL=octocat@example.com \
   -v /srv/books:/opt/data just-edit:1.2.0
 
 # 顺带把 frp 隧道也带进容器：frpc 配置只读挂进来（镜像里已带 frpc）
@@ -275,7 +276,8 @@ JUST_EDIT_LOGIN_USER=编辑 JUST_EDIT_LOGIN_PASS='p@ss 词' ./just-edit -root /s
   `Author identity unknown … unable to auto-detect email address`。两种办法：
   ① 网页 Git 菜单 →「提交身份…」填一次（只存在服务器内存里；提交时以 `-c user.name=… -c user.email=…`
   传给那一条 git 命令，**不改仓库配置也不改全局配置**；两个字段都留空即清除，回到 git 原生行为）；
-  ② 部署时用环境变量 `JUST_EDIT_GIT_NAME` / `JUST_EDIT_GIT_EMAIL`（两个都要给，见「容器部署」）。
+  ② 部署时用环境变量：`JUST_EDIT_GIT_EMAIL` 必需，`JUST_EDIT_GIT_NAME` 可省（见「容器部署」）。
+  name 留空时按「登录账户名 → email 的 @ 前缀」自动补；**email 不会替你猜**（猜错要改写历史才能修）。
   没设身份又去提交时，服务端不会丢给你一行天书，而是先给一段中文指引再附 git 的原话（`400 / identity`）。
 - 建议把 `.just-edit/` 加入 `.gitignore`，避免标注文件混入稿件提交。
 
