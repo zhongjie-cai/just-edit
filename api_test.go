@@ -57,7 +57,7 @@ import (
 
 // ---------------- 契约 1：路由表完整性 + CORS + 预检 ----------------
 
-// apiPathsWant：main.go 里注册的 27 个 API 路径（不含 "/" 静态兜底）。
+// apiPathsWant：main.go 里注册的 28 个 API 路径（不含 "/" 静态兜底）。
 // 这份清单会和 main.go 源码双向核对（见 TestAPI_RouteTable_EveryRegisteredPath…），
 // 线上少注册 / 多注册 / 清单漏一条都会失败。
 var apiPathsWant = []string{
@@ -80,6 +80,7 @@ var apiPathsWant = []string{
 	"/api/git/cred-status",
 	"/api/git/cred",
 	"/api/git/cred-clear",
+	"/api/git/ident",
 	"/api/git/remotes",
 	"/api/git/fetch",
 	"/api/git/pull",
@@ -97,7 +98,7 @@ const apiBogusPath = "/api/definitely-not-registered"
 const apiFallbackPattern = "/api/"
 
 // 锁契约 1：
-// a) main.go 注册的路由集合 == 清单里的 27 个 API 路径 + "/"（静态兜底）+ "/api/"（API 兜底，双向核对）；
+// a) main.go 注册的路由集合 == 清单里的 28 个 API 路径 + "/"（静态兜底）+ "/api/"（API 兜底，双向核对）；
 // b) 每条 API 路径都被路由到"自己"（mux 自省 pattern 等于路径本身，而不是兜底 pattern），
 // 并且响应是 application/json —— 静态兜底只会给 text/plain 的 "404 page not found"；
 // c) 未注册的路径落到 "/api/" 兜底 → 404 + JSON {"error":"unknown api endpoint"}（不再是静态兜底的 text/plain）；
@@ -106,8 +107,8 @@ const apiFallbackPattern = "/api/"
 //
 // d) 每个响应都带 CORS 三件套（apiEnv.send 里对每个请求统一断言）。
 func TestAPI_RouteTable_EveryRegisteredPathIsRoutedAndCarriesCORS(t *testing.T) {
-	if len(apiPathsWant) != 27 {
-		t.Fatalf("清单里的 API 路径数 = %d, want 27", len(apiPathsWant))
+	if len(apiPathsWant) != 28 {
+		t.Fatalf("清单里的 API 路径数 = %d, want 28", len(apiPathsWant))
 	}
 	registered := routePatternsFromSource(t)
 	count := map[string]int{}
@@ -160,7 +161,8 @@ func TestAPI_RouteTable_EveryRegisteredPathIsRoutedAndCarriesCORS(t *testing.T) 
 		{"/api/git/cred-status", http.StatusOK},
 		{"/api/git/cred", http.StatusMethodNotAllowed}, // 没有仓库守卫了（凭据是内存态），GET 直接 405
 		{"/api/git/cred-clear", http.StatusMethodNotAllowed},
-		{"/api/git/remotes", http.StatusOK}, // 无方法守卫；非仓库 → {"remotes":[]}
+		{"/api/git/ident", http.StatusMethodNotAllowed}, // POST-only（设 / 清提交身份）
+		{"/api/git/remotes", http.StatusOK},             // 无方法守卫；非仓库 → {"remotes":[]}
 		{"/api/git/fetch", http.StatusMethodNotAllowed},
 		{"/api/git/pull", http.StatusMethodNotAllowed},
 		{"/api/git/push", http.StatusMethodNotAllowed},
@@ -311,6 +313,9 @@ func TestAPI_MethodMatrix_ReadEndpointsRejectWriteMethods(t *testing.T) {
 		{http.MethodPost, "/api/git/clone-status", "GET only"},
 		{http.MethodPut, "/api/git/clone-status", "GET only"},
 		{http.MethodDelete, "/api/git/clone-status", "GET only"},
+		{http.MethodGet, "/api/git/ident", "POST only"},
+		{http.MethodPut, "/api/git/ident", "POST only"},
+		{http.MethodDelete, "/api/git/ident", "POST only"},
 		{http.MethodPut, "/api/frp/status", "GET only"}, // 批次 3：文案与全站一致
 		{http.MethodDelete, "/api/frp/status", "GET only"},
 		{http.MethodGet, "/api/upload", "POST only"},
@@ -373,7 +378,7 @@ func TestAPI_MethodMatrix_WriteEndpointsRejectGET(t *testing.T) {
 		"/api/git/branch", "/api/git/checkout", "/api/git/commit", "/api/git/cred",
 		"/api/git/fetch", "/api/git/pull", "/api/git/push", "/api/git/ls-remote",
 		// clone 的「是否仓库」守卫是反的（仓库里才 409），但方法守卫仍在最前：GET 一律 405。
-		"/api/git/clone",
+		"/api/git/clone", "/api/git/ident",
 	} {
 		resp := env.get(p)
 		resp.needError(t, http.StatusMethodNotAllowed, "POST only")
@@ -442,7 +447,7 @@ func TestAPI_MethodMatrix_MethodGuardWinsOverNonRepoGitCheck(t *testing.T) {
 	set := env.postJSON("/api/git/cred", `{"username":"caizh","password":"`+nonRepoSecret+`","host":"github.com"}`).
 		needStatus(t, http.StatusOK)
 	setObj := set.needJSON(t)
-	needKeys(t, setObj, "configured", "isRepo", "username", "host", "source", "set_at")
+	needKeys(t, setObj, "configured", "isRepo", "username", "host", "source", "set_at", "name", "email", "identitySet")
 	if setObj["configured"] != true || setObj["isRepo"] != false || setObj["source"] != "memory" {
 		t.Errorf("非仓库设置凭据的响应 = %#v, want configured:true isRepo:false source:memory", setObj)
 	}
@@ -451,7 +456,7 @@ func TestAPI_MethodMatrix_MethodGuardWinsOverNonRepoGitCheck(t *testing.T) {
 
 	st := env.get("/api/git/cred-status").needStatus(t, http.StatusOK)
 	stObj := st.needJSON(t)
-	needKeys(t, stObj, "configured", "isRepo", "username", "host", "source", "set_at")
+	needKeys(t, stObj, "configured", "isRepo", "username", "host", "source", "set_at", "name", "email", "identitySet")
 	if stObj["isRepo"] != false || stObj["configured"] != true {
 		t.Errorf("非仓库 cred-status = %#v", stObj)
 	}
@@ -1417,6 +1422,16 @@ func TestAPI_Boundary_InvalidBodiesAndMissingFieldsAreClientErrors(t *testing.T)
 		{"/api/git/cred", `{"username":"u"}`, []string{"用户名与密码 / Token 均不能为空"}},
 		{"/api/git/cred", `{"username":"u","password":"` + strings.Repeat("s", 8193) + `"}`, []string{"过长"}},
 		{"/api/git/cred", "not json", nil},
+		// 提交身份（/api/git/ident）：两个字段要么都填、要么都不填；字符集收紧是给 git 的 config 用的
+		{"/api/git/ident", `{"name":"只有名字"}`, []string{"提交身份要把 name 与 email 都填上"}},
+		{"/api/git/ident", `{"email":"only@example.com"}`, []string{"提交身份要把 name 与 email 都填上"}},
+		{"/api/git/ident", `{"name":"a<b","email":"x@y.com"}`, []string{"name 不合法"}},
+		{"/api/git/ident", `{"name":"a\nb","email":"x@y.com"}`, []string{"name 不合法"}},
+		{"/api/git/ident", `{"name":"` + strings.Repeat("长", 60) + `","email":"x@y.com"}`, []string{"name 不合法"}},
+		{"/api/git/ident", `{"name":"n","email":"没有 at"}`, []string{"email 不合法"}},
+		{"/api/git/ident", `{"name":"n","email":"a@b@c.com"}`, []string{"email 不合法"}},
+		{"/api/git/ident", `{"name":"n","email":"a b@x.com"}`, []string{"email 不合法"}},
+		{"/api/git/ident", "not json", nil},
 	}
 	for _, c := range gitBodies {
 		resp := env.postJSON(c.target, c.body)
@@ -1481,7 +1496,7 @@ func TestAPI_Boundary_AnnotationRangeIsShapeOnlyNeverAgainstManuscript(t *testin
 // ---------------- 契约 6：git / frp 只锁形状与守卫（真跑 git 的部分一律打桩） ----------------
 
 // 锁契约 6：非仓库时 /api/git/status 只返回 {"isRepo":false}，不能出现 branch/changes/recent；
-// /api/git/remotes 是空数组不是 null；/api/git/cred-status 只有 configured+isRepo。全程零 git 调用。
+// /api/git/remotes 是空数组不是 null；/api/git/cred-status 只回 configured+isRepo 加三个提交身份字段（name/email/identitySet，都不是秘密）。全程零 git 调用。
 func TestAPI_GitNonRepoGuardShapesRunNothing(t *testing.T) {
 	env := newAPIEnv(t)
 	m := gomocker.NewMocker(t)
@@ -1506,7 +1521,7 @@ func TestAPI_GitNonRepoGuardShapesRunNothing(t *testing.T) {
 	}
 
 	cred := env.get("/api/git/cred-status").needStatus(t, http.StatusOK).needJSON(t)
-	needKeys(t, cred, "configured", "isRepo")
+	needKeys(t, cred, "configured", "isRepo", "name", "email", "identitySet")
 	needNoKeys(t, cred, "username", "host", "source", "set_at", "password", "token")
 	if cred["configured"] != false || cred["isRepo"] != false {
 		t.Errorf("未配置凭据时 = %#v", cred)
@@ -1767,6 +1782,51 @@ func TestAPI_GitLocalFailuresMapToCategoryStatuses(t *testing.T) {
 	un.needGitError(t, http.StatusInternalServerError, "unknown", "unable to write index")
 }
 
+// 锁契约：/api/git/ident 设 / 清提交身份 —— 内存态、不落盘、cred-status 里能看到；
+// 身份与凭据是两回事（没配凭据也能只设身份，公开仓库照样要身份才能 commit）。
+func TestAPI_GitIdentityRoundTripWithoutCredentials(t *testing.T) {
+	env := newAPIEnv(t)
+	withGitRepo(t, false)
+	withIdent(t, nil)
+	m := gomocker.NewMocker(t)
+	m.Mock(runGit).NotCalled()
+	m.Mock(runGitAuth).NotCalled()
+
+	// 没设过身份：三个字段都在，值为空
+	before := env.get("/api/git/cred-status").needStatus(t, http.StatusOK).needJSON(t)
+	if before["identitySet"] != false || before["name"] != "" || before["email"] != "" {
+		t.Errorf("初始身份字段不对: %#v", before)
+	}
+
+	set := env.postJSON("/api/git/ident", `{"name":"编辑","email":"caizh@example.com"}`).
+		needStatus(t, http.StatusOK).needJSON(t)
+	if set["identitySet"] != true || set["name"] != "编辑" || set["email"] != "caizh@example.com" {
+		t.Errorf("设置身份后的响应 = %#v", set)
+	}
+	if set["configured"] != false {
+		t.Errorf("只设身份不该顺手「已配置凭据」: %#v", set)
+	}
+	st := env.get("/api/git/cred-status").needStatus(t, http.StatusOK).needJSON(t)
+	if st["identitySet"] != true || st["name"] != "编辑" {
+		t.Errorf("cred-status 没跟上身份: %#v", st)
+	}
+	// 前后空白会被 trim（跟用户名同一口径）
+	if got := env.postJSON("/api/git/ident", `{"name":"  张三  ","email":"  z@x.com "}`).
+		needStatus(t, http.StatusOK).needJSON(t); got["name"] != "张三" || got["email"] != "z@x.com" {
+		t.Errorf("身份字段应 trim: %#v", got)
+	}
+	// 两个都空 = 清除，回到「用仓库 / 全局配置」的原生行为
+	cleared := env.postJSON("/api/git/ident", `{"name":"","email":""}`).
+		needStatus(t, http.StatusOK).needJSON(t)
+	if cleared["identitySet"] != false || cleared["name"] != "" {
+		t.Errorf("清除身份后的响应 = %#v", cleared)
+	}
+	// 身份全程只写内存：这个环境里没写稿件，根目录该是空的（连 .just-edit 都不该出现）
+	if names := env.rootFileNames(); len(names) != 0 {
+		t.Errorf("身份接口不该在磁盘上留东西, 实际: %v", names)
+	}
+}
+
 // 锁契约 6：/api/git/cred 系列的凭据契约 —— 只回显 username/host/source/set_at，
 // 绝不回显密码；内存态、不落盘；clear 之后 configured 变 false。
 func TestAPI_GitCredFlowNeverLeaksPasswordOrTouchesDisk(t *testing.T) {
@@ -1780,7 +1840,7 @@ func TestAPI_GitCredFlowNeverLeaksPasswordOrTouchesDisk(t *testing.T) {
 	set := env.postJSON("/api/git/cred", `{"username":"caizh","password":"`+secret+`","host":"github.com"}`).
 		needStatus(t, http.StatusOK)
 	obj := set.needJSON(t)
-	needKeys(t, obj, "configured", "isRepo", "username", "host", "source", "set_at")
+	needKeys(t, obj, "configured", "isRepo", "username", "host", "source", "set_at", "name", "email", "identitySet")
 	set.needSecretFree(t, secret)
 	if obj["configured"] != true || obj["username"] != "caizh" || obj["host"] != "github.com" || obj["source"] != "memory" {
 		t.Errorf("设置凭据后的响应 = %#v", obj)
@@ -1789,7 +1849,7 @@ func TestAPI_GitCredFlowNeverLeaksPasswordOrTouchesDisk(t *testing.T) {
 
 	status := env.get("/api/git/cred-status").needStatus(t, http.StatusOK)
 	statusObj := status.needJSON(t)
-	needKeys(t, statusObj, "configured", "isRepo", "username", "host", "source", "set_at")
+	needKeys(t, statusObj, "configured", "isRepo", "username", "host", "source", "set_at", "name", "email", "identitySet")
 	status.needSecretFree(t, secret)
 
 	// 环境变量预置的凭据要显示 source=env，clear 的提示也要指向环境变量
@@ -1804,7 +1864,7 @@ func TestAPI_GitCredFlowNeverLeaksPasswordOrTouchesDisk(t *testing.T) {
 		t.Errorf("clear 响应 = %#v, want note 里提示环境变量 %s", cleared, helperEnvUser)
 	}
 	after := env.get("/api/git/cred-status").needStatus(t, http.StatusOK).needJSON(t)
-	needKeys(t, after, "configured", "isRepo")
+	needKeys(t, after, "configured", "isRepo", "name", "email", "identitySet")
 	if after["configured"] != false {
 		t.Errorf("clear 之后 configured = %#v, want false", after["configured"])
 	}

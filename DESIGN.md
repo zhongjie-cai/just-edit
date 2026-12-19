@@ -159,6 +159,40 @@ Android Chrome / Edge 的选择手柄都会触发；**iOS / iPadOS Safari 长按
   前端在稿件有未保存改动时会先弹确认。
 - 凭据未加载时不会注入助手，机器上原有的 GCM / ssh-agent 认证路径不受影响。
 
+## 提交身份：为什么用 `-c` 而不是 `git config`
+
+`git commit` 需要作者身份（`user.name` + `user.email`）。容器里几乎必然没有：镜像里没有 `~/.gitconfig`，
+卷里的仓库通常也没写 local 配置，于是 git 直接报
+`Author identity unknown … unable to auto-detect email address (got 'root@079ffc90967f.(none)')` ——
+一行对使用者毫无 actionable 信息的天书。
+
+做法：内存里存一份**提交身份**（`gitIdentity`，与凭据同样不落盘），提交时给那一条命令加
+`-c user.name=… -c user.email=…`。设置入口两个：网页 Git 菜单 →「提交身份…」，
+或环境变量 `JUST_EDIT_GIT_NAME` / `JUST_EDIT_GIT_EMAIL`（两个都要给；只给一个就在启动日志里警告并忽略，
+跟登录参数同一口径）。
+
+为什么不选别的几条路：
+
+- **`git config --global`**：写的是容器里的全局状态，换镜像 / 换容器就没了，而且会**改变同一容器里所有仓库**
+  的 git 行为。用户只想要这一次提交，不该收到一个看不见的持久副作用。
+- **写仓库 local 配置（`git config user.email …`）**：那是往用户稿件树里的 `.git/config` 动手脚 —— 超出本程序
+  声明的写入面（稿件正文 + `.just-edit/`），而且会被他同步 / 打包 / 提交走，事后很难发现。
+- **替他造一个身份**（比如拿登录用户名拼 `xxx@users.noreply.github.com`）：登录身份是**认证**用的，
+  未必是**作者**（机器账号 / CI token 很常见）；拼出来的邮箱会把工作归到错的地址上，
+  而提交作者一旦写下就只能改写历史来修。宁可让他填一次。
+- **不报错、静默失败**：git 自己就会失败，我们做的是把它的失败**翻译**成能照着做的指引：
+  分类成 `400 / category:"identity"`，`error` 前面拼一段中文（网页在哪填、服务器上怎么配、容器里用哪两个环境变量），
+  后面照旧附上 git 的原话（脱敏 + 截断后的同一份文本）。
+
+字段规则之所以收紧（`name` 禁换行 / 引号 / 尖括号 / 反斜杠，`email` 要求恰好一个 @ 且无空白），
+是因为这些值会进 git 的 config 解析器；不做 RFC 级邮箱校验，内网常见 `编辑@git.local` 这种形状也要能用。
+
+验证方式（真跑，不是推理）：容器里把仓库属主留成 root、进程降到 uid 12345（顺带复现 dubious ownership），
+`HOME` 下没有 gitconfig：不带身份提交 → 拿到上面那条 400 与中文指引；
+`POST /api/git/ident` 设好之后提交 → 200，`git log -1 --format="%an <%ae>"` 是 `张三 <zhangsan@example.com>`；
+`grep user.name .git/config` 什么都没有（证明没往盘上写）；两个字段清空后再提交 → 又回到指引那条。
+另外单独跑一个只用 `JUST_EDIT_GIT_NAME` / `JUST_EDIT_GIT_EMAIL` 预置的实例：不经过任何接口也能提交成功。
+
 ## 容器里的「可疑所有权」（dubious ownership）
 
 git 2.35.2 起会比对**仓库属主的 uid** 与当前进程 uid，不一致就直接拒绝干活：

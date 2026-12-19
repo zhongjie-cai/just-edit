@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -44,6 +45,20 @@ func withCredStore(t *testing.T, c *gitCred) {
 		credMu.Lock()
 		gitCredStore = old
 		credMu.Unlock()
+	})
+}
+
+// withIdent 临时替换全局提交身份 gitIdentStore（带锁读写），测完还原。
+func withIdent(t *testing.T, id *gitIdentity) {
+	t.Helper()
+	identMu.Lock()
+	old := gitIdentStore
+	gitIdentStore = id
+	identMu.Unlock()
+	t.Cleanup(func() {
+		identMu.Lock()
+		gitIdentStore = old
+		identMu.Unlock()
 	})
 }
 
@@ -350,12 +365,22 @@ func selfHelperPathFixture() (in, want string) {
 // ---------------- credPublic ----------------
 
 func TestCredPublic_NilStoreReportsNotConfigured(t *testing.T) {
-	// 分支：gitCredStore == nil → 只报 configured/isRepo；isRepo 跟随全局 isGitRepo。
+	// 分支：gitCredStore == nil → configured=false，但仍然带上提交身份那三个字段
+	// （身份与凭据是两回事：公开仓库不用凭据，commit 也一样需要身份）。
 	withCredStore(t, nil)
+	withIdent(t, nil)
 	withGitRepo(t, false)
 	got := credPublic()
-	if got["configured"] != false || got["isRepo"] != false || len(got) != 2 {
+	if got["configured"] != false || got["isRepo"] != false || len(got) != 5 {
 		t.Fatalf("无凭据时视图不对: %#v", got)
+	}
+	if got["identitySet"] != false || got["name"] != "" || got["email"] != "" {
+		t.Errorf("没有提交身份时应显式给空: %#v", got)
+	}
+	for _, k := range []string{"password", "token", "secret"} {
+		if _, ok := got[k]; ok {
+			t.Errorf("视图里不该出现 %q", k)
+		}
 	}
 	withGitRepo(t, true)
 	if got := credPublic(); got["configured"] != false || got["isRepo"] != true {
@@ -634,6 +659,7 @@ func TestGitFailureSpecs_Shape(t *testing.T) {
 		"network":     http.StatusBadGateway,
 		"ref-missing": http.StatusNotFound,
 		"conflict":    http.StatusConflict,
+		"identity":    http.StatusBadRequest, // 缺提交身份（容器里最常见）
 		"usage":       http.StatusBadRequest,
 	}
 	if len(gitFailureSpecs) != len(wantByCategory) {
@@ -789,5 +815,117 @@ func TestSafeBranchName_Table(t *testing.T) {
 		if got := safeBranchName(c.in); got != c.want {
 			t.Fatalf("%s: safeBranchName(%q) = %v, want %v", c.name, c.in, got, c.want)
 		}
+	}
+}
+
+// ---------------- 提交身份（git commit 用的 user.name / user.email） ----------------
+
+func TestSafeIdentName(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want bool
+	}{
+		{"中文可以", "张三", true},
+		{"名字里带空格是常态", "Caizh Zhang", true},
+		{"以短横开头没事（值经 argv 直接给 git，不经 shell）", "-x", true},
+		{"空", "", false},
+		{"含换行", "a\nb", false},
+		{"含制表", "a\tb", false},
+		{"含回车", "a\rb", false},
+		{"含尖括号（git 用它分隔 name 与 email）", "a<b>", false},
+		{"含双引号", "a\"b", false},
+		{"含单引号", "a'b", false},
+		{"含反斜杠", `a\b`, false},
+		{"超长（180 字节 > 128）", strings.Repeat("名", 60), false},
+	}
+	for _, c := range cases {
+		if got := safeIdentName(c.in); got != c.want {
+			t.Fatalf("%s: safeIdentName(%q) = %v, want %v", c.name, c.in, got, c.want)
+		}
+	}
+}
+
+func TestSafeIdentEmail(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want bool
+	}{
+		{"普通", "a@b.com", true},
+		{"GitHub 的 noreply 形式", "caizh@users.noreply.github.com", true},
+		{"内网域名", "编辑@git.local", true},
+		{"空", "", false},
+		{"没有 @", "abc", false},
+		{"两个 @", "a@b@c", false},
+		{"含空格", "a b@c.com", false},
+		{"含尖括号", "a<b@c.com", false},
+		{"含引号", `"a"@b.com`, false},
+		{"含反斜杠", `a\b@c.com`, false},
+		{"含换行", "a\n@b.com", false},
+		{"超长（250 + 8 > 254）", strings.Repeat("x", 250) + "@a.com", false},
+	}
+	for _, c := range cases {
+		if got := safeIdentEmail(c.in); got != c.want {
+			t.Fatalf("%s: safeIdentEmail(%q) = %v, want %v", c.name, c.in, got, c.want)
+		}
+	}
+}
+
+// 测：identityArgs —— 没设身份时一个参数都不加；设了就用 -c 只作用于这一条命令（不落盘、不改配置）。
+func TestIdentityArgs(t *testing.T) {
+	withIdent(t, nil)
+	if got := identityArgs(); got != nil {
+		t.Errorf("没设身份时不该加任何参数: %v", got)
+	}
+	withIdent(t, &gitIdentity{Name: "张三", Email: "z@x.com"})
+	want := []string{"-c", "user.name=张三", "-c", "user.email=z@x.com"}
+	if got := identityArgs(); !reflect.DeepEqual(got, want) {
+		t.Errorf("identityArgs = %v, want %v", got, want)
+	}
+}
+
+// 测：setGitIdentity 两个都空 = 清除（回到「用仓库 / 全局配置」的原生行为）。
+func TestSetGitIdentityClearsWhenBothEmpty(t *testing.T) {
+	withIdent(t, nil)
+	setGitIdentity("a", "a@b.com", false)
+	if id := gitIdentStore; id == nil || id.Name != "a" || id.Email != "a@b.com" || id.FromEnv || id.SetAt.IsZero() {
+		t.Fatalf("设置不对: %#v", id)
+	}
+	setGitIdentity("", "", true)
+	if gitIdentStore != nil {
+		t.Fatalf("两个都空应清除: %#v", gitIdentStore)
+	}
+}
+
+// 测：环境变量预置提交身份（容器里没有 ~/.gitconfig 时的正路）。
+func TestLoadGitIdentityFromEnv(t *testing.T) {
+	withIdent(t, nil)
+	cases := []struct {
+		name    string
+		n, e    string
+		wantSet bool
+	}{
+		{"都没设", "", "", false},
+		{"只设 name", "张三", "", false},
+		{"只设 email", "", "z@x.com", false},
+		{"name 含非法字符", "张<三>", "z@x.com", false},
+		{"email 非法", "张三", "not-an-email", false},
+		{"正常（前后空白 trim）", "  张三  ", " z@x.com ", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv(envGitName, c.n)
+			t.Setenv(envGitEmail, c.e)
+			setGitIdentity("", "", false) // 每轮先清干净
+			loadGitIdentityFromEnv()
+			id := gitIdentStore
+			if c.wantSet != (id != nil) {
+				t.Fatalf("wantSet=%v, 实际 = %#v", c.wantSet, id)
+			}
+			if id != nil && (id.Name != "张三" || id.Email != "z@x.com" || !id.FromEnv) {
+				t.Errorf("预置结果不对: %#v", id)
+			}
+		})
 	}
 }

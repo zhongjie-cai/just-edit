@@ -33,9 +33,10 @@
 | POST | /api/git/branch                   | `{"name","from","checkout"}`                                   | 新建分支（`from` 可空 = 当前 HEAD，`checkout` 可选立即切换）        |
 | POST | /api/git/checkout                 | `{"name"}`                                                     | 切换分支（前端切换后会自动刷新文件列表）                            |
 | POST | /api/git/commit                   | `{"message","files":[...],"all":bool}`                         | 提交；`all=true` 或 `files` 为空时用 `git add -A`                   |
-| GET  | /api/git/cred-status              | —                                                              | 是否已加载凭据；只回显 `username` / `host` / `source`，绝不回显密码 |
+| GET  | /api/git/cred-status              | —                                                              | 是否已加载凭据；只回显 `username` / `host` / `source`，绝不回显密码；另带 `identitySet` / `name` / `email`（提交身份，不是秘密） |
 | POST | /api/git/cred                     | `{"username","password","host"}`                               | 手动登录：凭据只存内存；`host` 留空 = 对所有 host 生效              |
 | POST | /api/git/cred-clear               | —                                                              | 清除内存中的凭据                                                    |
+| POST | /api/git/ident                    | `{"name","email"}`                                               | 设 / 清**提交身份**（git commit 用的 user.name / user.email）：内存态；两个都留空 = 清除 |
 | GET  | /api/git/remotes                  | —                                                              | 远端列表（URL 内嵌的账号 / 令牌已脱敏为 `***@`）                    |
 | POST | /api/git/fetch                    | `{"remote","prune":bool}`                                      | `git fetch [--prune] <remote>`                                      |
 | POST | /api/git/pull                     | `{"remote","branch","rebase":bool}`                            | `git pull [--rebase] <remote> [branch]`；成功后前端会重新加载稿件   |
@@ -52,7 +53,7 @@
 - **登录**：启用后缺 / 错凭据 → `401 {"error":"login required"}`。`WWW-Authenticate: Basic` 挑战只给**导航请求**
   （地址栏直接打开 `/api/…`），页内 `fetch` 只拿状态码 —— 带挑战的 401 会让 Chrome 去弹原生认证框，
   弹不出来时 fetch 永不返回。判定发生在所有 handler 之前，所以 401 时不会有半套状态、也不会执行任何 git / 磁盘写。
-- **守卫顺序统一**：方法 → 是否 Git 仓库 → 参数。27 条接口全部有方法守卫，误用方法在任何状态下都是 `405`，
+- **守卫顺序统一**：方法 → 是否 Git 仓库 → 参数。28 条接口全部有方法守卫，误用方法在任何状态下都是 `405`，
   文案只有 `GET only` / `POST only` / `GET/POST only` 三种。
 - **克隆（`POST /api/git/clone`）的是仓库守卫反过来**：方法 → **已经是 Git 仓库 → 409** → 参数校验 →
   目录里已存在 `.git` 也 409（绝不覆盖别人的仓库）。地址只接受显式 `http(s)://`；`file://`、`ext::…`、`ssh://`、
@@ -88,12 +89,19 @@
 | `network` | 502 | could not resolve host / failed to connect / connection refused / timed out / unable to access / the remote end hung up unexpectedly / RPC failed |
 | `ref-missing` | 404 | does not exist / not a valid object name / unknown revision / did not match any file(s)… |
 | `conflict` | 409 | already exists / non-fast-forward / rejected / cannot lock ref / would be overwritten / CONFLICT (content) / automatic merge failed |
+| `identity` | 400 | Author identity unknown / Please tell me who you are / unable to auto-detect email address（容器里没配提交身份；`error` 前会拼一段中文指引，见下） |
 | `usage` | 400 | nothing to commit / usage: / not a git repository / does not appear to be a git repository / no such remote |
 | `unknown` | 500 | 其余一律保留 500 |
 
   认不出就落 `500 / unknown`，宁可多报也不误判；这张表就是对外契约的一部分（`git_test.go` 里有表驱动用例钉住，
   改它要同步 `api_test.go` 的契约用例与本节）。另外：凭据三接口与「是不是仓库」无关（非仓库也能设 / 看 / 清），
   `/api/git/status` 在非仓库下仍是 200 `{"isRepo":false}`。
+- **提交身份**：`POST /api/git/ident` `{name,email}` 设 / 清一次内存里的身份（两个必须同时给，否则 400；
+  `name` 禁换行 / 引号 / 尖括号 / 反斜杠、≤128 字节，`email` 要求恰好一个 @ 且不含空白与控制字符、≤254 字节）。
+  设过之后 `POST /api/git/commit` 会带上 `-c user.name=… -c user.email=…`（只作用于那一条命令，
+  不写 `.git/config`、不写全局配置）；没设过则交给 git 原生行为，git 报身份缺失时响应是
+  `400 / category:"identity"`，`error` 前拼一段中文指引（怎么在网页上填、怎么在服务器上配、容器里用
+  `JUST_EDIT_GIT_NAME` / `JUST_EDIT_GIT_EMAIL`），后面照旧附 git 原话。
 - **frpc**：`/api/frp/status` 的 `phase` 恒在 `off|bad-config|no-frpc|starting|connecting|connected|exited` 内
   （连 `startFrpc` 都没跑过的挂载也是 `off`），`proxies` / `readyProxies` / `recentLog` 永远是数组不会缺席；
   配了管理接口时 `admin` 恒定 8 个键 `url` `reachable` `httpStatus` `status` `reconnecting` `connections` `error` `note`，

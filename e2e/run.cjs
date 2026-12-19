@@ -81,8 +81,8 @@ let netOn = false;
 let serverStopping = false; // 用例 16 主动重启服务时，别把「进程退出」记成提前退出
 
 // JS_COV_FLOORS：浏览器层的行覆盖率下限（口径与 jsunit/coverage.cjs 一致：只统计有内容的行）。
-// 本机实测（登录整链 + 凭据轮换 + 导出下载名两条退路 + Git 克隆菜单/失败回滚/克隆进度轮询，18 条）：
-//   app.js 78.06%、annotations.js 93.58%、markdown.js 97.08%。
+// 本机实测（登录整链 + 凭据轮换 + 导出下载名两条退路 + Git 克隆菜单/失败回滚/克隆进度轮询 + 提交身份，18 条）：
+//   app.js 78.29%、annotations.js 93.58%、markdown.js 97.08%。
 // 下限按「实测往下留 4~7 个点」取：app.js 64 → 70 → 72（上一轮加克隆对话框与撤销、这一轮加
 // 进度区渲染 / 状态轮询 / attempt 校准这些以前点不到的路径；下限跟着抬才有「用例被删就变红」的效力）；
 // annotations.js / markdown.js 维持 90 / 95（这两份的浏览器层没变化，抬太高会让 Linux CI / Edge 的抖动变红）。
@@ -1951,6 +1951,30 @@ testCase(17, 'Git 克隆：只在「已配账户 + 当前目录不是仓库」�
   const gs = await js('const r = await fetch("/api/git/status"); return await r.json();');
   assertEq(gs && gs.isRepo, false, '失败的克隆不该把目录变成仓库：' + fmt(gs));
   assertEq(await js('const b = document.querySelector("#gitClone"); return !!b && !b.hidden;'), true, '账户还在时克隆项应仍可见');
+
+  // 8b) 提交身份：容器里没有 user.name / user.email，git commit 会直接失败；
+  //     菜单里要能设（含非法输入的提示、成功后回填），也能两个都留空清掉。
+  assertEq(await js('const b = document.querySelector(\'#ddGitMenu button[data-act="git-ident"]\'); return !!b;'),
+    true, 'Git 菜单里应有「提交身份…」');
+  await js('document.querySelector(\'#ddGitMenu button[data-act="git-ident"]\').click();');
+  await jsWait('return !!document.querySelector("#giName") && !!document.querySelector("#giEmail");', 6000, '提交身份对话框');
+  await js('document.querySelector("#giName").value = "编辑"; document.querySelector("#giEmail").value = "不是邮箱"; document.querySelector(".modal-ok").click();');
+  const badIdent = await jsWait('var t = document.querySelector("#giMsg").textContent; return t.indexOf("email 不合法") >= 0 ? t : "";', 8000,
+    '非法 email 的提示');
+  assert(/email 不合法/.test(badIdent), 'email 非法应有提示：' + fmt(badIdent));
+  assertEq(await js('const j = await (await fetch("/api/git/cred-status")).json(); return j.identitySet;'), false,
+    '非法输入不该把身份写进服务器');
+  await js('document.querySelector("#giEmail").value = "editor@example.com"; document.querySelector(".modal-ok").click();');
+  const identSet = await jsWait('const j = await (await fetch("/api/git/cred-status")).json(); return j.identitySet ? (j.name + "|" + j.email) : "";', 8000,
+    '提交身份应写进服务器内存');
+  assertEq(identSet, '编辑|editor@example.com', '身份设置结果不对');
+  await js('document.querySelector(\'#ddGitMenu button[data-act="git-ident"]\').click();');
+  await jsWait('var n = document.querySelector("#giName"); return !!n && n.value === "编辑" && document.querySelector("#giEmail").value === "editor@example.com";',
+    8000, '重开对话框应回填当前身份');
+  await js('document.querySelector("#giName").value = ""; document.querySelector("#giEmail").value = ""; document.querySelector(".modal-ok").click();');
+  const identCleared = await jsWait('const j = await (await fetch("/api/git/cred-status")).json(); return j.identitySet === false;', 8000,
+    '两个都留空 = 清除身份');
+  assertEq(identCleared, true, '清除身份没生效');
 
   // 9) 清除凭据 → 状态机另一半：这一项收起
   await js('document.querySelector(\'#ddGitMenu button[data-act="git-auth"]\').click();');

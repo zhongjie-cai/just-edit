@@ -98,6 +98,9 @@ func main() {
 		credMu.Unlock()
 		log.Printf("preloaded git credentials from environment (user=%s host=%s)", u, os.Getenv(helperEnvHost))
 	}
+	// 提交身份（git commit 用的 user.name / user.email）也允许环境变量预置：
+	// 容器里没有 ~/.gitconfig，git 会直接报 "Author identity unknown"。
+	loadGitIdentityFromEnv()
 	// 静态资源先解好：这样下面 startFrpc 之后再遇到 log.Fatal 的可能性就基本没有了，
 	// 不会因为前端资源出问题而把已经起来的 frpc 丢成孤儿。
 	static, err := fs.Sub(staticFolder, "static")
@@ -159,6 +162,7 @@ func newMux(static fs.FS) *http.ServeMux {
 	mux.HandleFunc("/api/git/cred-status", handleGitCredStatus)
 	mux.HandleFunc("/api/git/cred", handleGitCredSet)
 	mux.HandleFunc("/api/git/cred-clear", handleGitCredClear)
+	mux.HandleFunc("/api/git/ident", handleGitIdent)
 	mux.HandleFunc("/api/git/remotes", handleGitRemotes)
 	mux.HandleFunc("/api/git/fetch", handleGitFetch)
 	mux.HandleFunc("/api/git/pull", handleGitPull)

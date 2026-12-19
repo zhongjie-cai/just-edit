@@ -54,7 +54,7 @@ Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本�
 
 测试分五层：Go 单元层（每个 `.go` 一份同名 `_test.go`）、API 契约层（`api_test.go` / `api_helpers_test.go`）、
 跨模块集成层（`integration_test.go`）、前端 JS 自测层（`jsunit/`）、浏览器端到端层（`e2e/`）。
-Go 三层合计 **422 个 Test**：Windows 与 Linux 两侧整包语句覆盖率都是
+Go 三层合计 **434 个 Test**：Windows 与 Linux 两侧整包语句覆盖率都是
 **100.0%**（两侧的差异分支靠参数化处理，见本节末尾「平台分界」）。
 JS 自测层 **23 个 test**（纯字符串进、纯字符串出的规则），e2e 层 **18 条用例**（真浏览器点真界面）。
 跑法（脚本已固化关键参数）：
@@ -100,6 +100,12 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
   临时目录用 `t.TempDir()`、环境变量用 `t.Setenv()`、handler 用 `httptest.NewRecorder()` + `httptest.NewRequest()`；
   任何用例都不许真的执行 git / frpc 或联网，也不许留后台 goroutine（`startFrpc` 那两个监督 goroutine
   靠把 `(*exec.Cmd).Wait` 与 `time.Sleep` 打桩成「门」来确定性收干净）。
+- **Windows 的时间戳是惰性的**：标注的并发水位 `savedAt` 就是标注文件的 mtime，而本机实测连续
+  3000 次 `WriteFile` + `Stat` 有 **1303 次读到与上一次完全相同的 mtime**（Linux 上 0 次）。
+  于是 `saveAnnotations` 写完之后会把 mtime 显式推到「比上一次更靠后」（`stampAfterWrite`：取
+  `max(now, 上次水位+1ms)`；显式 `Chtimes` 之后 `Stat` 立刻可见，两个平台都验过），
+  `annotations_test.go` 里连写 200 次钉死它。不这么做的话「别处改过一次 → 409」那条契约用例会在
+  Windows CI 上偶发红（真红过一次，这条就是这么发现的）。
 - **平台分界（两侧都要跑才算完整）**：`frpc_guard_other.go` 与它的测试带 `//go:build !linux`；
   `frpc_guard_linux.go`（PDEATHSIG 那套）与它的测试带 `//go:build linux`，只在 Linux 编译。Linux 侧这样跑：
 
@@ -122,7 +128,7 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
   `api_test.go` + `api_helpers_test.go` 是**API 契约层**（锁的就是 [API.md](API.md) 那套对外形状）——用 `httptest.NewServer(withCORS(withAuth(newMux(...))))`
   （与 `main.go` 同一条中间件链）起真服务打真路由表，锁「方法 × 状态码 × JSON 字段集合 × 错误语义」，
   并核对路由表与 `main.go` 源码不漂移
-  （27 条接口 + `/` 兜底 + `/api/` 未知接口兜底，多一条或少一条都失败）；
+  （28 条接口 + `/` 兜底 + `/api/` 未知接口兜底，多一条或少一条都失败）；
   `integration_test.go` 是**跨模块场景层**，把「稿件文件 / 标注 / 导出 / 上传 / git / 登录」串成真实流程，
   核三处视图一致（响应 == 磁盘 == 再读一次）、并发写靠 `savedAt` 水位挡住、
   以及「一个模块失败不污染另一个模块的数据」——每个坏路径用例都对整个稿件根做前后快照比对，

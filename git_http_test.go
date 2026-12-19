@@ -917,6 +917,116 @@ func TestHandleGitCommit_SuccessAll(t *testing.T) {
 	}
 }
 
+// 测：设过提交身份 → commit 那条命令带上 `-c user.name=… -c user.email=…`。
+// 刻意只作用于这一条命令：`git config --global` 会把身份写进容器里的全局配置（换镜像就没、
+// 还影响同一容器里的其它仓库），写仓库 local 配置则是往用户的 .git/config 里动手脚。
+func TestHandleGitCommit_AppliesSessionIdentity(t *testing.T) {
+	withGitRepo(t, true)
+	withIdent(t, &gitIdentity{Name: "张三", Email: "z@x.com"})
+	m := gomocker.NewMocker(t)
+	m.Mock(runGit).Expects("add", "-A").Returns("", "", nil).Once()
+	m.Mock(runGit).Expects("-c", "user.name=张三", "-c", "user.email=z@x.com", "commit", "-m", "改稿").
+		Returns("[main abc1234] 改稿", "", nil).Once()
+
+	rec := gitCall(t, handleGitCommit, http.MethodPost, `{"message":"改稿","all":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d (%s)", rec.Code, rec.Body.String())
+	}
+	if v := decodeJSONMap(t, rec); v["ok"] != true || v["output"] != "[main abc1234] 改稿" {
+		t.Fatalf("响应不对: %#v", v)
+	}
+}
+
+// 测：git 报「Author identity unknown」（容器里没配身份的典型现场）→ 400 + category=identity，
+// 而且响应里先给一份能照着做的中文指引，再附 git 的原话 —— 不能把
+// "unable to auto-detect email address (got 'root@079ffc90967f.(none)')" 当天书丢给用户。
+func TestHandleGitCommit_IdentityFailureGivesGuidance(t *testing.T) {
+	withGitRepo(t, true)
+	withIdent(t, nil)
+	m := gomocker.NewMocker(t)
+	m.Mock(runGit).Expects("add", "-A").Returns("", "", nil).Once()
+	m.Mock(runGit).Expects("commit", "-m", "msg").
+		Returns("", "fatal: Author identity unknown\n***\n*** Please tell me who you are.\n\nRun\n\n  git config --global user.email \"you@example.com\"\n\nfatal: unable to auto-detect email address (got 'root@079ffc90967f.(none)')",
+			errors.New("exit status 128")).Once()
+
+	rec := gitCall(t, handleGitCommit, http.MethodPost, `{"message":"msg","all":true}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("状态码 = %d, want 400 (%s)", rec.Code, rec.Body.String())
+	}
+	got, cat := gitErrOf(t, rec)
+	if cat != "identity" {
+		t.Fatalf("category = %q, want identity", cat)
+	}
+	for _, want := range []string{"缺少提交身份", "提交身份…", "git config user.name", envGitName, envGitEmail, "git 的原话", "Author identity unknown"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("指引里缺 %q：%q", want, got)
+		}
+	}
+}
+
+// ---------------- POST /api/git/ident ----------------
+
+func TestHandleGitIdent_Branches(t *testing.T) {
+	withIdent(t, nil)
+
+	// 方法守卫：一律 POST only（与其余凭据接口同口径，且不看 isGitRepo）
+	rec := gitCall(t, handleGitIdent, http.MethodGet, "")
+	if rec.Code != http.StatusMethodNotAllowed || !strings.Contains(rec.Body.String(), "POST only") {
+		t.Fatalf("GET → %d %s, want 405 POST only", rec.Code, rec.Body.String())
+	}
+	// 请求体不是 JSON
+	if rec = gitCall(t, handleGitIdent, http.MethodPost, "{"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("坏 JSON → %d, want 400 (%s)", rec.Code, rec.Body.String())
+	}
+	// 只填一个：git 还是不知道用谁，直接挡掉
+	for _, body := range []string{`{"name":"只此"}`, `{"email":"a@b.com"}`} {
+		rec = gitCall(t, handleGitIdent, http.MethodPost, body)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "都填上") {
+			t.Errorf("%s → %d %s, want 400 且提示都填上", body, rec.Code, rec.Body.String())
+		}
+	}
+	// name / email 各自非法
+	for _, body := range []string{`{"name":"a<b","email":"x@y.com"}`, `{"name":"n","email":"nope"}`} {
+		rec = gitCall(t, handleGitIdent, http.MethodPost, body)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s → %d, want 400 (%s)", body, rec.Code, rec.Body.String())
+		}
+		want := "name 不合法"
+		if strings.Contains(body, "nope") {
+			want = "email 不合法"
+		}
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("%s 的文案应含 %q：%s", body, want, rec.Body.String())
+		}
+	}
+	if gitIdentStore != nil {
+		t.Fatalf("一路非法请求之后不该留下身份: %#v", gitIdentStore)
+	}
+	// 正常设置：响应就是 credPublic 那份视图
+	rec = gitCall(t, handleGitIdent, http.MethodPost, `{"name":"张三","email":"z@x.com"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("设置身份 → %d (%s)", rec.Code, rec.Body.String())
+	}
+	v := decodeJSONMap(t, rec)
+	if v["identitySet"] != true || v["name"] != "张三" || v["email"] != "z@x.com" {
+		t.Errorf("设置后的视图不对: %#v", v)
+	}
+	if gitIdentStore == nil || gitIdentStore.FromEnv {
+		t.Errorf("经接口设的身份不该标 FromEnv: %#v", gitIdentStore)
+	}
+	// 两个都空 = 清除
+	rec = gitCall(t, handleGitIdent, http.MethodPost, `{"name":"","email":""}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("清除身份 → %d (%s)", rec.Code, rec.Body.String())
+	}
+	if v := decodeJSONMap(t, rec); v["identitySet"] != false || v["name"] != "" {
+		t.Errorf("清除后的视图不对: %#v", v)
+	}
+	if gitIdentStore != nil {
+		t.Errorf("清除后内存里不该留身份: %#v", gitIdentStore)
+	}
+}
+
 func TestHandleGitCommit_SuccessFiles(t *testing.T) {
 	// 分支：files 非空且 all=false → git add -- 后成功提交。
 	withGitRepo(t, true)

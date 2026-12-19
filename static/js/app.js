@@ -918,6 +918,11 @@
         return '<label class="chk"><input type="checkbox" class="cmFile" value="' + esc(c.file) + '" checked> ' + esc(c.status) + ' ' + esc(c.file) + '</label>';
       }).join('') || '<div class="modal-msg">工作区没有改动</div>';
       var html =
+        (gitCred.identitySet
+          ? '<div class="git-line">提交身份：<b>' + esc(gitCred.name) + '</b> &lt;' + esc(gitCred.email) +
+            '&gt;（存在服务器内存里，只作用于这一条 git 命令）</div>'
+          : '<div class="modal-note">没有提交身份：git 会去读仓库 / 全局配置。<b>容器里通常什么都没配，会报 Author identity unknown</b>；' +
+            '可以先点 Git 菜单里的「提交身份…」填一份。</div>') +
         '<label>提交信息<textarea id="cmMsg" rows="3" placeholder="如 完成第一章初审"></textarea></label>' +
         '<label class="chk"><input type="checkbox" id="cmAll" checked> 提交全部改动 (git add -A)</label>' +
         '<div class="cm-files">' + boxes + '</div><div id="cmErr" class="modal-msg"></div>';
@@ -1053,6 +1058,39 @@
           .catch(function (e) { msg(document, '#gaMsg', e.message); });
       };
     });
+  }
+
+  // 提交身份：git commit 需要 user.name / user.email。服务器（尤其容器）里通常两者都没配，
+  // git 会直接 `Author identity unknown … unable to auto-detect email address`。
+  // 这里填的只存在服务器内存里，提交时以 `-c user.name=… -c user.email=…` 传给那一条命令 ——
+  // 不写 .git/config，也不动容器里的全局配置（换镜像就没了，还会影响同一容器里的其它仓库）。
+  function openGitIdent() {
+    var cur = gitCred || {};
+    var html =
+      '<label>user.name（提交里显示的作者名）<input type="text" id="giName" placeholder="如 张三" autocomplete="off" value="' + esc(cur.name || '') + '"></label>' +
+      '<label>user.email<input type="text" id="giEmail" placeholder="如 you@example.com" autocomplete="off" value="' + esc(cur.email || '') + '"></label>' +
+      '<div class="modal-note">只存在于服务器进程内存：提交时以 <code>-c user.name=… -c user.email=…</code> 传给那一条 git 命令，' +
+      '<b>不改仓库配置、不改全局配置</b>。两个都留空 = 清除，回到 git 原生行为（读仓库 / 全局配置）。' +
+      '想在部署里固化，用环境变量 <code>JUST_EDIT_GIT_NAME</code> 与 <code>JUST_EDIT_GIT_EMAIL</code>（两个都要给）。</div>' +
+      '<div id="giMsg" class="modal-msg"></div>';
+    openModal('提交身份（git commit 用的 user.name / user.email）', html, function (root, close) {
+      var name = mval(root, '#giName').trim();
+      var email = mval(root, '#giEmail').trim();
+      if (!name || !email) {
+        if (name || email) { msg(root, '#giMsg', '要设身份就得把 name 与 email 都填上；两个都留空是清除'); return; }
+      }
+      // 两个都空 → 走服务端「清除身份」那条路
+      api('/api/git/ident', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: name, email: email })
+      }).then(function (r) { return r.json(); }).then(function (d) {
+        gitCred = d;
+        close();
+        setStatus(d.identitySet
+          ? ('提交身份已设为 ' + d.name + ' <' + d.email + '>')
+          : '已清除提交身份（git 会去读仓库 / 全局配置）');
+      }).catch(function (e) { msg(root, '#giMsg', e.message); });
+    }, '保存');
   }
 
   // 克隆进度：POST 还挂着的时候，每 800ms 问一次 /api/git/clone-status，把后端的现场
@@ -1263,6 +1301,7 @@
       case 'git-checkout': openCheckout(); break;
       case 'git-commit': openCommit(); break;
       case 'git-auth': openGitAuth(); break;
+      case 'git-ident': openGitIdent(); break;
       case 'git-clone': openClone(); break;
       case 'git-fetch': openFetch(); break;
       case 'git-pull': openPull(); break;

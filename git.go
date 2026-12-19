@@ -62,6 +62,126 @@ const (
 // 界面要拿到一个结论，而不是永远转圈。
 const envGitCloneTimeout = "JUST_EDIT_GIT_CLONE_TIMEOUT"
 
+// envGitName / envGitEmail 预置**提交身份**（git commit 用的 user.name / user.email）。
+// 容器里几乎必须：镜像里没有 ~/.gitconfig，卷里的仓库也没有 local 配置，
+// git 会直接 `Author identity unknown … unable to auto-detect email address`。
+// 两个都要非空才生效（只给一个等于 git 还是不知道用谁，跟登录参数同一口径）。
+const (
+	envGitName  = "JUST_EDIT_GIT_NAME"
+	envGitEmail = "JUST_EDIT_GIT_EMAIL"
+)
+
+// gitIdentity 是一次提交身份的内存态（同样不落盘、不写 .git/config）。
+type gitIdentity struct {
+	Name    string
+	Email   string
+	FromEnv bool
+	SetAt   time.Time
+}
+
+var (
+	identMu       sync.Mutex
+	gitIdentStore *gitIdentity
+)
+
+// safeIdentName 校验 user.name：长度、控制字符、git 用来分隔 name/email 的尖括号与引号都不许有。
+// 值是经 argv（-c user.name=…）交给 git 的，不经 shell，但坏字符仍会让 git 的 config 解析出怪相。
+func safeIdentName(s string) bool {
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	return !strings.ContainsAny(s, "\r\n\t\"'<>\\")
+}
+
+// safeIdentEmail 校验 user.email：一个 @、不含空白与控制字符。（不做 RFC 级校验：
+// 企业内部 git 常用 @git.local 这种形状，卡太严只会挡住真人。）
+func safeIdentEmail(s string) bool {
+	if s == "" || len(s) > 254 || strings.ContainsAny(s, "\r\n\t\"'<>\\ ") {
+		return false
+	}
+	return strings.Count(s, "@") == 1
+}
+
+// setGitIdentity 设置（或清除，两者皆空时）内存里的提交身份。
+func setGitIdentity(name, email string, fromEnv bool) {
+	identMu.Lock()
+	defer identMu.Unlock()
+	if name == "" && email == "" {
+		gitIdentStore = nil
+		return
+	}
+	gitIdentStore = &gitIdentity{Name: name, Email: email, FromEnv: fromEnv, SetAt: now()}
+}
+
+// loadGitIdentityFromEnv 在启动时读一次环境变量预置（两个都非空才生效）。
+func loadGitIdentityFromEnv() {
+	name := strings.TrimSpace(os.Getenv(envGitName))
+	email := strings.TrimSpace(os.Getenv(envGitEmail))
+	if name == "" && email == "" {
+		return
+	}
+	if name == "" || email == "" {
+		log.Printf("警告：提交身份只提供了其中一个（%s / %s），未启用（需要两个都非空）", envGitName, envGitEmail)
+		return
+	}
+	if !safeIdentName(name) || !safeIdentEmail(email) {
+		log.Printf("警告：提交身份含非法字符（%s / %s），未启用", envGitName, envGitEmail)
+		return
+	}
+	setGitIdentity(name, email, true)
+	log.Printf("git commit identity loaded in memory (name=%s email=%s)", name, email)
+}
+
+// identityArgs 给需要作者身份的 git 命令前置 `-c user.name=… -c user.email=…`；没设就返回空。
+// 刻意用 -c（只作用于这一条命令）而不是 `git config --global`：
+// 前者不留痕迹，后者会把身份写进容器里的全局配置，换镜像就没了、还影响同一容器里的其它仓库。
+func identityArgs() []string {
+	identMu.Lock()
+	defer identMu.Unlock()
+	if gitIdentStore == nil {
+		return nil
+	}
+	return []string{"-c", "user.name=" + gitIdentStore.Name, "-c", "user.email=" + gitIdentStore.Email}
+}
+
+// POST /api/git/ident  {name,email}  设置内存里的提交身份；两个都留空 = 清除
+// （清除后 git 会回到「仓库 local / 全局配置」那套，也就是原生行为）。
+func handleGitIdent(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST only")
+		return
+	}
+	var req struct {
+		Name  string `json:"name"`
+		Email string `json:"email"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	email := strings.TrimSpace(req.Email)
+	if (name == "") != (email == "") {
+		writeErr(w, http.StatusBadRequest, "提交身份要把 name 与 email 都填上（只填一个 git 还是不知道该用谁）；两个都留空 = 清除")
+		return
+	}
+	if name != "" && !safeIdentName(name) {
+		writeErr(w, http.StatusBadRequest, "name 不合法（不能含换行、引号、尖括号或反斜杠，最长 128 字节）")
+		return
+	}
+	if email != "" && !safeIdentEmail(email) {
+		writeErr(w, http.StatusBadRequest, "email 不合法（需要恰好一个 @，不含空白与尖括号引号）")
+		return
+	}
+	setGitIdentity(name, email, false)
+	if name == "" {
+		log.Printf("git commit identity cleared from memory")
+	} else {
+		log.Printf("git commit identity loaded in memory (name=%s email=%s)", name, email)
+	}
+	writeJSON(w, http.StatusOK, credPublic())
+}
+
 var (
 	helperOnce sync.Once
 	helperPath string
@@ -142,24 +262,33 @@ func selfHelperPath() (string, error) {
 }
 
 // credPublic 只暴露可公开的信息，绝不回传密码 / 令牌。
+// 顺带带上**提交身份**（name / email / identitySet）：它不是秘密，而且与「有没有配凭据」是两回事
+// —— 公开仓库不需要凭据，但 commit 一样需要身份。锁顺序固定为 credMu → identMu（别处不反向套）。
 func credPublic() map[string]any {
 	credMu.Lock()
 	defer credMu.Unlock()
-	if gitCredStore == nil {
-		return map[string]any{"configured": false, "isRepo": isGitRepo}
+	identMu.Lock()
+	defer identMu.Unlock()
+	out := map[string]any{"configured": gitCredStore != nil, "isRepo": isGitRepo}
+	if gitCredStore != nil {
+		src := "memory"
+		if gitCredStore.FromEnv {
+			src = "env"
+		}
+		out["source"] = src
+		out["username"] = gitCredStore.Username
+		out["host"] = gitCredStore.Host
+		out["set_at"] = gitCredStore.SetAt.Format(time.RFC3339)
 	}
-	src := "memory"
-	if gitCredStore.FromEnv {
-		src = "env"
+	out["identitySet"] = gitIdentStore != nil
+	if gitIdentStore != nil {
+		out["name"] = gitIdentStore.Name
+		out["email"] = gitIdentStore.Email
+	} else {
+		out["name"] = ""
+		out["email"] = ""
 	}
-	return map[string]any{
-		"configured": true,
-		"isRepo":     isGitRepo,
-		"username":   gitCredStore.Username,
-		"host":       gitCredStore.Host,
-		"source":     src,
-		"set_at":     gitCredStore.SetAt.Format(time.RFC3339),
-	}
+	return out
 }
 
 var credURLRe = regexp.MustCompile(`(?i)://[^/@\s]+@`)
@@ -221,6 +350,15 @@ var gitFailureSpecs = []struct {
 		"conflict (content)", // pull / merge 撞车
 		"automatic merge failed",
 		"merge conflict",
+	}},
+	{http.StatusBadRequest, "identity", []string{
+		// git 没有作者身份时（容器里最典型：没有 ~/.gitconfig，卷里的仓库也没 local 配置）：
+		//   fatal: Author identity unknown … Please tell me who you are …
+		//   fatal: unable to auto-detect email address (got 'root@079ffc90967f.(none)')
+		// 这不是「用错了参数」，是缺一份身份，得给能照着做的中文指引（见 handleGitCommit）。
+		"author identity unknown",
+		"please tell me who you are",
+		"unable to auto-detect email address",
 	}},
 	{http.StatusBadRequest, "usage", []string{
 		"nothing to commit",
@@ -853,9 +991,18 @@ func handleGitCommit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	out, eerr, err := runGit("commit", "-m", req.Message)
+	// 提交身份：设过就用 `-c` 带上（只作用于这一条命令，不写盘、不改配置），
+	// 没设过就交给 git 自己（仓库 local / 全局配置 —— 容器里通常什么都没有，于是 git 报 identity，
+	// 下面接住并给一份能照着做的中文指引，而不是把 "root@079ffc90967f.(none)" 这种天书丢给用户）。
+	out, eerr, err := runGit(append(identityArgs(), "commit", "-m", req.Message)...)
 	if err != nil {
-		respondGitFailure(w, eerr, out, "")
+		prefix := ""
+		if _, category := gitFailure(capGitOut(eerr), capGitOut(out)); category == "identity" {
+			prefix = "git 不知道这条提交算谁的（缺少提交身份）。请在 Git 菜单的「提交身份…」里填 user.name 与 user.email，" +
+				"或在服务器上给这个仓库执行 git config user.name / user.email；容器里也可以用环境变量 " +
+				envGitName + " / " + envGitEmail + "。下面是 git 的原话：\n"
+		}
+		respondGitFailure(w, eerr, out, prefix)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": strings.TrimSpace(out)})

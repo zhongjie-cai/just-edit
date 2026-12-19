@@ -114,7 +114,10 @@ catch 顶成「加载失败: login required」；等下一次 frpc 轮询（6 �
   不可达远端失败后进度区仍可见，内容是「本轮克隆：抓取远端 ｜ 已用 N 秒 ｜ 上限 10 分 0 秒」+ 当前步骤 +
   「（git 未给百分比）」+ git 原话 + 输出尾巴（含 init 那句），进度条走 `gc-run` 那套「在动但不知道几成」样式；
   Network 侧断言 `/api/git/clone-status` 至少被请求 3 次（打开 / 基准 / 收尾），并用页内 `fetch` 复核状态是
-  `active:false, done:true, phase:"抓取远端"` |
+  `active:false, done:true, phase:"抓取远端"`。
+  同一条用例里还走一遍**提交身份**（Git 菜单「提交身份…」）：非法 email → 服务端 400 的文案落到 `#giMsg`
+  且服务器内存里没留下身份；填好保存 → `cred-status` 里 `identitySet:true` + name / email 正确；
+  重开对话框会回填；两个都留空保存 → 身份被清除 |
 | 18 | 全程 console error/warning 与未捕获异常累计为 0（400 / 401 / 405 / 409 / 502 这些响应只进浏览器网络日志，不产生 console 条目） |
 
 ## JS 覆盖率（顺带产出）
