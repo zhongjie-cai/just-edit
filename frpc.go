@@ -13,7 +13,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -218,7 +217,7 @@ func startFrpc(cfgArg string) {
 	running, phase, pid := frpcCmd != nil && frpcSt.Running, frpcSt.Phase, frpcSt.PID
 	frpcMu.Unlock()
 	if running {
-		log.Printf("frpc 已在运行（phase=%s pid=%d），忽略重复的启动请求", phase, pid)
+		logInfof("frpc 已在运行（phase=%s pid=%d），忽略重复的启动请求", phase, pid)
 		return
 	}
 	st, err := os.Stat(abs)
@@ -228,7 +227,7 @@ func startFrpc(cfgArg string) {
 			Note:    "配置文件不存在或不是普通文件",
 			Proxies: []string{}, ReadyProxies: []string{}, RecentLog: []string{}}
 		frpcMu.Unlock()
-		log.Printf("frpc config invalid: %s (%v) — 隧道未启动", abs, err)
+		logWarnf("frpc config invalid: %s (%v) — 隧道未启动", abs, err)
 		return
 	}
 	bin, err := frpcFindBin(abs)
@@ -238,7 +237,7 @@ func startFrpc(cfgArg string) {
 			Note:    err.Error(),
 			Proxies: []string{}, ReadyProxies: []string{}, RecentLog: []string{}}
 		frpcMu.Unlock()
-		log.Printf("frpc not available: %v — 隧道未启动", err)
+		logWarnf("frpc not available: %v — 隧道未启动", err)
 		return
 	}
 	frpcAdmin = frpcDetectAdmin(abs)
@@ -254,7 +253,7 @@ func startFrpc(cfgArg string) {
 	if perr == nil {
 		cmd.Stdout, cmd.Stderr = logW, logW // frpc 0.7x 把控制台日志写到 stdout，两个都接到同一个管道
 	} else {
-		log.Printf("frpc log pipe unavailable: %v（frpc 照常启动，只是看不到它的日志）", perr)
+		logWarnf("frpc log pipe unavailable: %v（frpc 照常启动，只是看不到它的日志）", perr)
 	}
 	// 启动方式按平台走：Linux 上设 PDEATHSIG 并在一个永不退出的锁定线程上 fork，
 	// 于是 kill -9 / OOM / 崩溃时内核也会把 frpc 收掉；其它平台就是普通 fork，只靠下面的信号处理。
@@ -272,12 +271,12 @@ func startFrpc(cfgArg string) {
 			Note: "frpc 启动失败", ExitErr: err.Error(),
 			Proxies: []string{}, ReadyProxies: []string{}, RecentLog: []string{}}
 		frpcMu.Unlock()
-		log.Printf("frpc start failed: %v", err)
+		logWarnf("frpc start failed: %v", err)
 		return
 	}
 	if note != "" {
 		guard = "pdeathsig"
-		log.Printf("frpc guard: %s", note)
+		logInfof("frpc guard: %s", note)
 	}
 	if logW != nil {
 		_ = logW.Close() // 本进程不再持有写端，EOF 只代表 frpc 退出
@@ -295,7 +294,7 @@ func startFrpc(cfgArg string) {
 		Proxies:   []string{}, ReadyProxies: []string{}, RecentLog: []string{},
 	}
 	frpcMu.Unlock()
-	log.Printf("frpc started: bin=%s config=%s pid=%d (admin api: %v)", bin, abs, cmd.Process.Pid, frpcAdmin != nil)
+	logInfof("frpc started: bin=%s config=%s pid=%d (admin api: %v)", bin, abs, cmd.Process.Pid, frpcAdmin != nil)
 
 	// 先把日志读干净（读到 EOF 就说明 frpc 走了）再 Wait，反过来会有竞态。
 	go func() {
@@ -322,10 +321,10 @@ func frpcReadLogs(r io.Reader) {
 		}
 		line = redactFrp(line)
 		frpcAbsorbLine(line)
-		log.Printf("frpc: %s", line)
+		logInfof("frpc: %s", line)
 	}
 	if err := sc.Err(); err != nil {
-		log.Printf("frpc log pipe read error: %v", err)
+		logWarnf("frpc log pipe read error: %v", err)
 	}
 }
 
@@ -393,7 +392,7 @@ func frpcNoteExit(err error) {
 	if frpcSt.Connected {
 		frpcSt.Note = "曾经连上过，随后 frpc 进程退出"
 	}
-	log.Printf("frpc exited (connected=%v): %v", frpcSt.Connected, err)
+	logWarnf("frpc exited (connected=%v): %v", frpcSt.Connected, err)
 }
 
 // frpcVerifyStart 就是「后台验证是否启动成功」：时间窗到点后把结论写进状态并打进日志。
@@ -403,12 +402,12 @@ func frpcVerifyStart() {
 	defer frpcMu.Unlock()
 	switch {
 	case frpcSt.Connected:
-		log.Printf("frpc startup check: ok (connected, proxies=%d, run id=%s)", len(frpcSt.ReadyProxies), frpcSt.RunID)
+		logInfof("frpc startup check: ok (connected, proxies=%d, run id=%s)", len(frpcSt.ReadyProxies), frpcSt.RunID)
 	case frpcSt.Running:
 		frpcSt.Note = "进程在跑，但还没连上 frps（检查 serverAddr / 端口 / token / 防火墙）"
-		log.Printf("frpc startup check: not connected yet, still running. last error: %s", frpcSt.LastError)
+		logInfof("frpc startup check: not connected yet, still running. last error: %s", frpcSt.LastError)
 	default:
-		log.Printf("frpc startup check: failed, process already exited: %s", frpcSt.ExitErr)
+		logWarnf("frpc startup check: failed, process already exited: %s", frpcSt.ExitErr)
 	}
 }
 
@@ -491,6 +490,17 @@ func frpcAdminProbe() map[string]any {
 
 // handleFrpcStatus 供前端轮询：进程状态 + 日志推导出的连线状态 + （若可用）frpc 自身状态。
 // 方法守卫的文案与其它只读接口一致（英文 "GET only"）。
+// frpcPID 返回当前 frpc 子进程的 pid（0 = 没有在跑）。git 侧收尸时要避开它：
+// 那是本文件自己在 wait 的进程，退出状态被抢走会让 frpc 的退出日志出错。
+func frpcPID() int {
+	frpcMu.Lock()
+	defer frpcMu.Unlock()
+	if frpcCmd != nil {
+		return frpcSt.PID
+	}
+	return 0
+}
+
 func handleFrpcStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeErr(w, http.StatusMethodNotAllowed, "GET only")
@@ -532,16 +542,16 @@ func stopFrpc(wait time.Duration) {
 	pid := cmd.Process.Pid
 	// 先请 frpc 自己退：Linux 上 frpc 会处理 SIGTERM，隧道干净断开，frps 侧不会留半开连接。
 	if serr := cmd.Process.Signal(syscall.SIGTERM); serr == nil && frpcClosed(done, 2*time.Second) {
-		log.Printf("frpc terminated by SIGTERM (pid %d)", pid)
+		logInfof("frpc terminated by SIGTERM (pid %d)", pid)
 		return
 	}
 	kerr := cmd.Process.Kill()
 	if done == nil {
 		if kerr != nil {
-			log.Printf("stop frpc failed: %v (pid %d)", kerr, pid)
+			logInfof("stop frpc failed: %v (pid %d)", kerr, pid)
 			return
 		}
-		log.Printf("frpc terminated (pid %d)", pid)
+		logInfof("frpc terminated (pid %d)", pid)
 		return
 	}
 	// 等 cmd.Wait 返回再下结论。注意 Kill 报错不一定是「没收到」：
@@ -550,12 +560,12 @@ func stopFrpc(wait time.Duration) {
 	select {
 	case <-done:
 		if kerr != nil {
-			log.Printf("frpc terminated (pid %d；Kill 返回 %v，但它本来就已经在退出了)", pid, kerr)
+			logInfof("frpc terminated (pid %d；Kill 返回 %v，但它本来就已经在退出了)", pid, kerr)
 			return
 		}
-		log.Printf("frpc terminated (pid %d)", pid)
+		logInfof("frpc terminated (pid %d)", pid)
 	case <-time.After(wait):
-		log.Printf("frpc (pid %d) 已发 SIGTERM+Kill 但未确认退出（Kill: %v）；Linux 上本进程退出时内核的 PDEATHSIG 还会再兜一道", pid, kerr)
+		logWarnf("frpc (pid %d) 已发 SIGTERM+Kill 但未确认退出（Kill: %v）；Linux 上本进程退出时内核的 PDEATHSIG 还会再兜一道", pid, kerr)
 	}
 }
 

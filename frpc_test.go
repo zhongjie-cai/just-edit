@@ -1566,3 +1566,20 @@ func TestFrpcClosed_timeoutFalse(t *testing.T) {
 		t.Fatal("应等满超时窗口")
 	}
 }
+
+// ---------------- frpcPID ----------------
+
+// 分支：frpcCmd 为 nil → 0；frpcCmd 非 nil → 回状态快照里的 pid。
+// git 侧收尸点名避开这个 pid 全靠 frpcPID，它是「两个 wait 不打架」的唯一入口。
+func TestFrpcPID_ReportsRunningChild(t *testing.T) {
+	setupFrpcGlobals(t)
+	if got := frpcPID(); got != 0 {
+		t.Fatalf("没在跑时应回 0，实际 %d", got)
+	}
+	st := frpcInitialStatus()
+	st.PID = 4321
+	setFrpcFields(st, exec.Command("frpc-不会真的起"), nil, time.Time{}, nil)
+	if got := frpcPID(); got != 4321 {
+		t.Errorf("有 frpc 在跑时应回快照里的 pid 4321，实际 %d", got)
+	}
+}

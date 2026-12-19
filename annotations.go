@@ -27,7 +27,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -148,12 +147,14 @@ func saveAnnotations(fileRel string, list []Annotation) error {
 	data, _ := json.MarshalIndent(annotationsFile{File: fileRel, Annotations: list}, "", "  ")
 	prev := annotationSavedAt(fileRel) // 写之前的水位：落盘后要确保它严格前进
 	if err := os.WriteFile(p, data, 0o644); err != nil {
+		logErrorf("[api] 标注写盘失败（%s）：%v", fileRel, err)
 		return err
 	}
+	logDebugf("[api] 标注已写盘：%s（%d 条，%d B）", fileRel, len(list), len(data))
 	if err := stampAfterWrite(p, prev); err != nil {
 		// 数据已经写下去了，不能因为水位推不动就报保存失败；但要说一声：
 		// 水位没能前进，意味着「别处改过」这类并发在这台机器上可能检测不到。
-		log.Printf("标注水位 mtime 推进失败（%s）：%v —— 并发检测可能变迟钝", fileRel, err)
+		logWarnf("[api] 标注水位 mtime 推进失败（%s）：%v —— 并发检测可能变迟钝", fileRel, err)
 	}
 	return nil
 }

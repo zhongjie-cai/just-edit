@@ -151,8 +151,11 @@ func TestRunGitAuth_UseAuthNoCred_NoHelperInjection(t *testing.T) {
 	if err != nil || out != "" || eerr != "" {
 		t.Fatalf("Run 桩返回 nil 时应零输出零错误: out=%q eerr=%q err=%v", out, eerr, err)
 	}
-	if want := []string{"git", "-c", "safe.directory=" + rootDir, "pull", "origin"}; !reflect.DeepEqual(captured.Args, want) {
-		t.Fatalf("无凭据时只该带 safe.directory，不该有别的 -c: %v", captured.Args)
+	// pull 会走网络 → 除 safe.directory 外还带低速看门狗（见 netSpeedArgs）。
+	want := append([]string{"git", "-c", "safe.directory=" + rootDir}, netSpeedArgs()...)
+	want = append(want, "pull", "origin")
+	if !reflect.DeepEqual(captured.Args, want) {
+		t.Fatalf("无凭据时只该带 safe.directory + 网络看门狗，不该有 credential.helper: %v", captured.Args)
 	}
 }
 
@@ -173,8 +176,8 @@ func TestRunGitAuth_UseAuthHelperPathError_KeepsPlainArgs(t *testing.T) {
 	if _, _, err := runGitAuth(true, "fetch"); err != nil {
 		t.Fatalf("不该报错: %v", err)
 	}
-	if want := []string{"git", "-c", "safe.directory=" + rootDir, "fetch"}; !reflect.DeepEqual(captured.Args, want) {
-		t.Fatalf("selfHelperPath 失败时不该带 credential.helper，但 safe.directory 仍要在: %v", captured.Args)
+	if want := append(append([]string{"git", "-c", "safe.directory=" + rootDir}, netSpeedArgs()...), "fetch"); !reflect.DeepEqual(captured.Args, want) {
+		t.Fatalf("selfHelperPath 失败时不该带 credential.helper，但 safe.directory 与网络看门狗仍要在: %v", captured.Args)
 	}
 	for _, kv := range captured.Env {
 		if strings.HasPrefix(kv, helperEnvPass+"=") {
@@ -206,8 +209,9 @@ func TestRunGitAuth_UseAuthInjectsHelperArgsAndEnv(t *testing.T) {
 		"-c", "safe.directory=" + rootDir,
 		"-c", "credential.helper=",
 		"-c", "credential.helper=C:/app/just-edit.exe",
-		"fetch", "origin",
 	}
+	want = append(want, netSpeedArgs()...) // fetch 会走网络 → 再加低速看门狗
+	want = append(want, "fetch", "origin")
 	if !reflect.DeepEqual(captured.Args, want) {
 		t.Fatalf("参数 = %v, want %v", captured.Args, want)
 	}

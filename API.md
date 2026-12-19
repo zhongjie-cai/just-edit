@@ -44,17 +44,23 @@
 | POST | /api/git/ls-remote                | `{"remote"}`                                                   | 测试登录：返回远端分支列表，用于验证凭据可用                        |
 | POST | /api/git/clone                    | `{"url","branch"?,"remote"?}`                                  | 把远程仓库克隆进**稿件根目录本身**（`.git` 直接在根目录下）；`remote` 默认 `origin`，`branch` 留空 = 远端默认分支 |
 | GET  | /api/git/clone-status             | —                                                              | 克隆进度快照：`{active,done,attempt,phase,percent,line,log[],elapsedMs,sinceLineMs,timeoutMs,error}`；非仓库也照样 200 |
+| GET  | /api/git/op-status                | —                                                              | 远端操作现场快照：`{active: null\|{kind,remote,branch,phase,line,log[],elapsedMs,sinceLineMs,timeoutMs,startedAt}, recent:[最多 20 条 {kind,remote,branch,startedAt,durationMs,phase,ok,status,category,brief}], cloneActive, cloneElapsedMs}`；只读、无参数、非仓库也 200；**不含仓库地址、不含凭据**；一次都没跑过也 200（`active:null`、`recent:[]`）。**克隆现场与远端操作现场是两份状态、两个接口**：上一行看克隆，这一行看 fetch / pull / push / ls-remote |
+| GET  | /api/logs                         | `?since=<seq>`、`?limit=`（默认 400，夹到 ≤ 500）              | 最近服务器日志：`{lines:[{seq,at,text}],latest,level,kept}`；`since` 只回 `seq` 大于游标的行；`at` 是服务器**本地时间**（与 std log 行首戳同口径）；每行入库前过一次脱敏 |
 | GET  | /api/frp/status                   | —                                                              | frp 隧道状态：进程 / 连线 / 代理 / 最近日志（不含 token）           |
 
 ### 错误与状态码约定
 
 - **统一形状**：错误一律 `{"error":"…"}`；git 失败还多带一个 `category`。未注册的 `/api/...` 不再掉进
   静态兜底，而是 `404 {"error":"unknown api endpoint"}`（`application/json`，照样带 CORS 三件套）。
+  字段个数没变：成功仍是 `{ok:true,output}`（一字未改），失败仍是 `{error,category}` 两键；新增的只有
+  两个 `category` 取值（`busy` / `timeout`）与两处 `error` 正文兜底（见下）。
 - **登录**：启用后缺 / 错凭据 → `401 {"error":"login required"}`。`WWW-Authenticate: Basic` 挑战只给**导航请求**
   （地址栏直接打开 `/api/…`），页内 `fetch` 只拿状态码 —— 带挑战的 401 会让 Chrome 去弹原生认证框，
   弹不出来时 fetch 永不返回。判定发生在所有 handler 之前，所以 401 时不会有半套状态、也不会执行任何 git / 磁盘写。
-- **守卫顺序统一**：方法 → 是否 Git 仓库 → 参数。28 条接口全部有方法守卫，误用方法在任何状态下都是 `405`，
-  文案只有 `GET only` / `POST only` / `GET/POST only` 三种。
+- **守卫顺序统一**：方法 → 是否 Git 仓库 → 参数。30 条接口全部有方法守卫（新加的 `GET /api/git/op-status` 与
+  `GET /api/logs` 是 GET-only → `405 "GET only"`），误用方法在任何状态下都是 `405`，
+  文案只有 `GET only` / `POST only` / `GET/POST only` 三种。条数与 `api_test.go` 里
+  `len(apiPathsWant) != 30` 的断言同步，加接口要三处一起改。
 - **克隆（`POST /api/git/clone`）的是仓库守卫反过来**：方法 → **已经是 Git 仓库 → 409** → 参数校验 →
   目录里已存在 `.git` 也 409（绝不覆盖别人的仓库）。地址只接受显式 `http(s)://`；`file://`、`ext::…`、`ssh://`、
   `git://`、scp 式 `git@host:path`、地址里带账号口令、含空白 / 引号 / `$` / 反斜杠 / `..`、以 `-` 开头的一律
@@ -92,10 +98,17 @@
 | `identity` | 400 | Author identity unknown / Please tell me who you are / unable to auto-detect email address（容器里没配提交身份；`error` 前会拼一段中文指引，见下） |
 | `usage` | 400 | nothing to commit / usage: / not a git repository / does not appear to be a git repository / no such remote |
 | `unknown` | 500 | 其余一律保留 500 |
+| `busy` | 409 | **不来自 git 文案**，是护栏直接给的结论：同一时刻只允许一个 Git 操作（远端操作之间互斥，且与克隆互斥）。`error` 里写清是谁在跑（`已经有一个推送 (push) 在跑（已用 12 秒）`）、为什么、以及去哪看现场 |
+| `timeout` | 504 | **不来自 git 文案**，是护栏直接给的结论：一次远端操作跑满 `JUST_EDIT_GIT_REMOTE_TIMEOUT`（默认 5 分钟；`10m` / `90s` / `600` 裸秒数；`0` 或负数 = 不限）被**按进程组中止**。`error` 里带上限时长、怎么调，以及被中止前 git 的最后输出 |
 
+  最后两行不参与文案匹配：状态码与 `category` 在护栏那一层就定好了（见「远端操作的三层护栏」），分类表不再介入；
+  其余 git 失败仍旧照表走，正文组成一字不变。
   认不出就落 `500 / unknown`，宁可多报也不误判；这张表就是对外契约的一部分（`git_test.go` 里有表驱动用例钉住，
   改它要同步 `api_test.go` 的契约用例与本节）。另外：凭据三接口与「是不是仓库」无关（非仓库也能设 / 看 / 清），
   `/api/git/status` 在非仓库下仍是 200 `{"isRepo":false}`。
+- **`error` 不能是空串**：git 失败但 stderr / stdout 都为空时（被信号杀掉的典型），正文不再是空字符串，
+  会补一句进程结果 —— 都以 `[git 没有输出任何信息]` 开头：远端操作补 `进程结果：<exec 的错误>`（如 `signal: killed`），
+  其它 git 接口补 `退出细节见服务器日志里同一时刻的 [git] 行`。字段与状态码都不受影响。
 - **提交身份**：`POST /api/git/ident` `{name?,email}` 设 / 清一次内存里的身份：`email` 必需（它决定归因，
   我们不替你猜），`name` 可省，回退顺序「登录账户名 → email 的 @ 前缀」，`nameSource` 会写明是
   `explicit` / `account` / `email-prefix`；只给 name 不给 email → `400 "只有 name 不够…"`；
@@ -108,6 +121,80 @@
   （连 `startFrpc` 都没跑过的挂载也是 `off`），`proxies` / `readyProxies` / `recentLog` 永远是数组不会缺席；
   配了管理接口时 `admin` 恒定 8 个键 `url` `reachable` `httpStatus` `status` `reconnecting` `connections` `error` `note`，
   不可达时补零值，前端不必按存在性分支。一次进程生命周期里只拉一份 frpc（重复的启动请求会被忽略，见「frp 隧道」）。
+
+## 远端操作的三层护栏（`fetch` / `pull` / `push` / `ls-remote`）
+
+这四条远端操作外面套着三层护栏，为的是让「点了推送、页面什么都没发生、服务器日志也什么都没有」变得可诊断；
+三层都在服务端，前端不需要配合：
+
+- **单飞**：同一时刻只允许一个 Git 操作。远端操作之间互斥，克隆也计入（两边都会抢 `index.lock`，
+  界面上的进度数字也会互相搅混）。抢不到就 `409 {"error":"已经有一个…在跑（已用 …）…","category":"busy"}`，
+  正文说清是谁在跑、已用多久、去哪看现场；反方向一样 —— 有远端操作在跑时 `POST /api/git/clone` 也是 `409`
+  （那条走 `writeErr`，只有 `error`、不带 `category`）。
+- **硬超时**：`JUST_EDIT_GIT_REMOTE_TIMEOUT` 限制一次远端操作的总时长（默认 **5 分钟**；写法 `10m` / `90s` / `1h30m`
+  / 裸秒数 `600`；`0` 或负数 = 不限制；认不出的写法警告一行后按默认）。到点**按进程组中止**（git 另起的
+  `git-remote-http` / `git-lfs` 一起收，Windows 上没有 POSIX 进程组、只 Kill 直接子进程 `git.exe`），
+  响应 `504 {"error":…,"category":"timeout"}`。与克隆的 `JUST_EDIT_GIT_CLONE_TIMEOUT`（默认 10 分钟）各算各的。
+- **低速看门狗**：自动给走网络的 git 命令加 `-c http.lowSpeedLimit=1024 -c http.lowSpeedTime=N`，
+  N 来自 `JUST_EDIT_GIT_LOW_SPEED`（默认 **30 秒**；`0` = 关闭，这时只有硬超时兜底；填负数或认不出的值按默认 30 秒并警告一行）。
+  看门狗与截止时间都只挂在真会走网络的命令上（判据是第一个真子命令：`fetch` / `pull` / `push` / `clone` /
+  `ls-remote` 这类；`git status`、`git -c user.name=… commit` 不加）。
+  实测同一个「TCP 连上但对端不说话」的远端：**不加看门狗 60 秒仍在等**；加 `http.lowSpeedTime=5` 就 5 秒回
+  `502 / network`，正文是 `fatal: unable to access …: Operation too slow. Less than 1024 bytes/sec transferred the last 5 seconds`。
+
+## 现场与日志接口：`GET /api/git/op-status`、`GET /api/logs`
+
+两个都是只读、无副作用、非 GET → `405 "GET only"`；启用登录时同样要带 `Authorization: Basic …`。
+
+`GET /api/git/op-status`（无参数，非仓库也 200）返回远端操作的现场与最近结果，**不含仓库地址、不含凭据**
+（`remote` 只是远端名，如 `origin`）：
+
+```json
+{
+  "active": {
+    "kind": "push", "remote": "origin", "branch": "main",
+    "phase": "push", "line": "Receiving objects: 42%",
+    "log": ["…最近 12 行输出，最后一行也进 line…"],
+    "elapsedMs": 15234, "sinceLineMs": 8123, "timeoutMs": 300000,
+    "startedAt": "2026-12-19T15:20:00+08:00"
+  },
+  "recent": [
+    {"kind": "pull", "remote": "origin", "branch": "main",
+     "startedAt": "2026-12-19T15:10:00+08:00", "durationMs": 4211, "phase": "pull",
+     "ok": false, "status": 504, "category": "timeout", "brief": "…被中止前 git 的最后一行（脱敏 + 压成一行）…"}
+  ],
+  "cloneActive": false,
+  "cloneElapsedMs": 0
+}
+```
+
+- 一次都没跑过也 200：`active` 是 `null`、`recent` 是 `[]`（不是缺字段）。
+- `phase` 是当前这一步的名字（一开始就是操作种类，如 `push`），`log` 是最近的输出尾巴、**最多 12 条**（`line` = 最后一行），
+  `elapsedMs` / `sinceLineMs` = 已用 / 距今多久没新输出，`timeoutMs` = **这次生效的上限**（`0` = 不限，不是「没配」）。
+- `recent` 封顶 **20 条**（`remoteHistSize`），成功与失败都记，**也含克隆的结果**（`kind:"clone"`）；
+  `brief` 是脱敏后压成一行的输出尾巴，git 什么都没输出时是 `（无输出）`。
+- `cloneActive` 恒在；`cloneElapsedMs` 只在克隆真的在跑时出现。克隆的进度细节不在这份里 ——
+  **克隆现场在 `/api/git/clone-status`，远端操作现场在这里，两份状态、两个接口**，各自独立轮询。
+
+`GET /api/logs` 返回内存环形缓冲里的最近服务器日志（来源就是 std log 的输出：`[boot] [git] [http] [auth] [api] [frp]`
+这些标签行、以及 frpc 转发过来的行）：
+
+```json
+{
+  "lines": [{"seq": 42, "at": "2026-12-19 15:20:01.482", "text": "[git] push 开始：remote=origin 分支=main …"}],
+  "latest": 42,
+  "level": "info",
+  "kept": 400
+}
+```
+
+- `?since=<seq>`：只回 `seq` **大于**游标的行；下一次把响应里的 `latest` 带回去就是增量轮询。负数按 `0`（= 全部）。
+- `?limit=`：最多回多少行，**默认取环形缓冲大小 400**（`logRingSize`），**夹到 ≤ 500**；非正数或认不出按默认。
+  超限时保留**最新**的 N 行（截尾不截头）。
+- `kept` = 缓冲大小（**400** 行），`level` = 当前日志级别名（`quiet|error|info|debug`）。
+- `at` 用服务器**本地时间**，格式 `2006-01-02 15:04:05.000`，与 std log 行首时间戳同口径（一行不会出现两个时区）。
+- 每一行入库前过一次脱敏：URL 里的 `user:token@` 一律抹成 `***@`，令牌不会顺着这个接口漏出去。
+- 空缓冲也是 200：`{"lines":[],"latest":0,"level":"…","kept":400}`。
 
 ## frp 隧道状态接口 `GET /api/frp/status`
 

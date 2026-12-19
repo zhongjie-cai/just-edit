@@ -152,10 +152,13 @@ func handleFile(w http.ResponseWriter, r *http.Request) {
 	}
 	abs, err := resolve(rel)
 	if err != nil {
+		// 目录穿越尝试：值得一定留痕（不带凭据，只带路径与来源）。
+		logWarnf("[api] 拒绝越界路径 %q（来自 %s）：%v", redactCred(rel), clientIP(r), err)
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if inReservedDir(abs) {
+		logWarnf("[api] 拒绝写入保留目录 %q（来自 %s）", rel, clientIP(r))
 		writeErr(w, http.StatusBadRequest, "reserved path")
 		return
 	}
@@ -186,10 +189,12 @@ func handleFile(w http.ResponseWriter, r *http.Request) {
 	}
 	tmp := abs + ".tmp"
 	if err := os.WriteFile(tmp, body, 0o644); err != nil {
+		logErrorf("[api] 保存失败（写临时文件）%s：%v", rel, err)
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if err := os.Rename(tmp, abs); err != nil { // 原子替换，避免半截写入
+		logErrorf("[api] 保存失败（替换）%s：%v", rel, err)
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -198,6 +203,7 @@ func handleFile(w http.ResponseWriter, r *http.Request) {
 	if info != nil {
 		sz = info.Size()
 	}
+	logDebugf("[api] 已保存 %s（%d B）", rel, sz)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": rel, "saved_bytes": sz})
 }
 
@@ -267,19 +273,24 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		logErrorf("[api] 上传失败（建目录 %s）：%v", targetRel, err)
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	dst, err := os.Create(abs)
 	if err != nil {
+		logErrorf("[api] 上传失败（打开 %s）：%v", targetRel, err)
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	defer dst.Close()
 	n, err := io.Copy(dst, file)
 	if err != nil {
+		logErrorf("[api] 上传失败（写 %s，已写 %d B）：%v", targetRel, n, err)
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// 上传次数少、影响大（会盖掉稿件），所以记 info 级：谁、多大、是否覆盖。
+	logInfof("[api] 已上传 %s（%d B，覆盖=%v，来自 %s）", targetRel, n, overwrite, clientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": targetRel, "size": n})
 }

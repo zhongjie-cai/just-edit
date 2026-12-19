@@ -36,9 +36,15 @@ func keepGlobalsRestored(t *testing.T) {
 	oldRoot, oldGit, oldCred := rootDir, isGitRepo, gitCredStore
 	oldAuth := authEnabled
 	oldAuthUser, oldAuthPass := authUser, authPass
+	oldLevel, oldSlow := logLevel, logSlowAt
+	oldFlags, oldOut := log.Flags(), log.Writer()
 	t.Cleanup(func() {
 		rootDir, isGitRepo, gitCredStore = oldRoot, oldGit, oldCred
 		authEnabled, authUser, authPass = oldAuth, oldAuthUser, oldAuthPass
+		// main() 里的 setupLogging 会换掉全局 logger 的输出口与时间戳精度，还有级别门。
+		logLevel, logSlowAt = oldLevel, oldSlow
+		log.SetFlags(oldFlags)
+		log.SetOutput(oldOut)
 	})
 }
 
@@ -53,13 +59,22 @@ func clearStartupEnv(t *testing.T) {
 	t.Setenv(helperEnvHost, "")
 	t.Setenv(envLoginUser, "")
 	t.Setenv(envLoginPass, "")
+	t.Setenv(envLogLevel, "")
+	t.Setenv(envLogFile, "")
+	t.Setenv(envLogSlowMs, "")
+	t.Setenv(envGitRemoteTimeout, "")
+	t.Setenv(envGitLowSpeed, "")
 }
 
+// stubStartupBoilerplate 打桩 main() 开头那段「读参数 + 装日志」的固定动作。
+// visitCallback 为 true 时，flag.Visit 的桩会把真回调叫起来一次（覆盖 main 里那个闭包）。
 // stubStartupBoilerplate 打桩 main() 开头那段「读参数」的固定动作。
 // visitCallback 为 true 时，flag.Visit 的桩会把真回调叫起来一次（覆盖 main 里那个闭包）。
+//
+// 不桩 log.Printf：启动日志不止一条（config / 日志装配 / git 现场 / 时限），
+// 钉死条数只会让加一行日志就得改测试；这些用例也不看日志内容。
 func stubStartupBoilerplate(m gomocker.Mocker, visitCallback bool) {
-	m.Stub(log.Printf).Returns().Once()
-	m.Stub(flag.StringVar).Returns().Times(5)
+	m.Stub(flag.StringVar).Returns().Times(7) // root / addr / frpc-config / login / password / log-level / log-file
 	m.Stub(flag.Parse).Returns().Once()
 	if visitCallback {
 		m.Mock(flag.Visit).Expects(gomocker.Anything()).Returns().
@@ -254,6 +269,9 @@ func TestMain_happyPathDetectsGitRepoAndStopsOnSignal(t *testing.T) {
 	m.Stub(os.MkdirAll).Returns(nil).Once()
 	m.Stub(exec.LookPath).Returns(`C:\Program Files\Git\bin\git.exe`, nil).Once()
 	m.Mock(runGit).Expects("rev-parse", "--is-inside-work-tree").Returns("true\n", "", nil).Once()
+	// 启动自检（git 版本 / 目录属主 / 远端 / 时限）不是这个用例的关注点：桩成空操作。
+	m.Stub(logGitEnv).Returns().Once()
+	m.Stub(logGitLimits).Returns().Once()
 	m.Mock(startFrpc).Expects("").Returns().
 		SideEffects(gomocker.GeneralSideEffect(0, func() { startedFrpcWith = "called" })).Once()
 	// signal.Notify 是变参签名，Mock 的 Expects 要把三个信号逐个写出来才比得上；
@@ -465,4 +483,59 @@ func TestMain_ignoresErrServerClosed(t *testing.T) {
 	m.Mock(os.Exit).NotCalled()
 
 	main()
+}
+
+// 分支 8：setupLogging 失败 → log.Fatalf 收场（日志本身起不来就别往下走了）。
+// 桩掉 log.Fatalf 后 main() 会继续往下走，所以后半段照例全部打桩，不让它真干活。
+func TestMain_fatalWhenLoggingSetupFails(t *testing.T) {
+	keepGlobalsRestored(t)
+	clearStartupEnv(t)
+	rootDir = t.TempDir()
+	fatalCalled := 0
+
+	m := gomocker.NewMocker(t)
+	stubStartupBoilerplate(m, false)
+	m.Mock(isCredentialHelperCall).Expects(gomocker.Anything()).Returns(false).Once()
+	m.Mock(setupLogging).Expects(gomocker.Anything(), gomocker.Anything()).Returns("", errors.New("log boom")).Once()
+	m.Mock(log.Fatalf).Expects(gomocker.Anything(), gomocker.Anything(), gomocker.Anything(), gomocker.Anything()).Returns().
+		SideEffects(gomocker.GeneralSideEffect(0, func() { fatalCalled++ })).Once()
+	m.Stub(filepath.Abs).Returns(`C:\fake\root`, nil).Once()
+	m.Stub(os.MkdirAll).Returns(nil).Once()
+	m.Stub(exec.LookPath).Returns("", errors.New("git not found")).Once()
+	stubStartupTail(m, nil)
+
+	main()
+
+	if fatalCalled != 1 {
+		t.Fatalf("setupLogging 失败应触发一次 log.Fatalf, got %d", fatalCalled)
+	}
+}
+
+// 分支 9：凭据环境变量只给了一半（只有 user 没有 pass）→ 只警告，不预置凭据。
+func TestMain_warnsWhenCredentialEnvIsHalf(t *testing.T) {
+	keepGlobalsRestored(t)
+	clearStartupEnv(t)
+	t.Setenv(helperEnvUser, "half-user") // JUST_EDIT_GIT_PASS 不给
+	rootDir = t.TempDir()
+	isGitRepo = false
+	gitCredStore = nil
+
+	m := gomocker.NewMocker(t)
+	stubStartupBoilerplate(m, false)
+	m.Mock(isCredentialHelperCall).Expects(gomocker.Anything()).Returns(false).Once()
+	m.Stub(filepath.Abs).Returns(`C:\fake\root`, nil).Once()
+	m.Stub(os.MkdirAll).Returns(nil).Once()
+	m.Stub(exec.LookPath).Returns("", errors.New("git not found")).Once()
+	m.Stub(startFrpc).Returns().Once()
+	m.Stub(signal.Notify).Returns().Once()
+	m.Mock((*http.Server).ListenAndServe).Expects(gomocker.Anything()).Returns(nil).Once()
+
+	main()
+
+	credMu.Lock()
+	cred := gitCredStore
+	credMu.Unlock()
+	if cred != nil {
+		t.Fatalf("只给一半时不该预置凭据: %#v", cred)
+	}
 }

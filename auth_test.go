@@ -522,3 +522,23 @@ func TestAuth_Contract_ValidCredentialsRestoreNormalSemantics(t *testing.T) {
 		`{"type":"bogus","range":{"start":2,"end":4,"text":"正文"}}`).
 		needError(t, http.StatusBadRequest, "invalid type")
 }
+
+// ---------------- logNameSafe：空占位 / 控制字符折叠 / 限长 ----------------
+
+func TestLogNameSafe_EmptyControlCharsAndCap(t *testing.T) {
+	if got := logNameSafe(""); got != "（空）" {
+		t.Errorf("空用户名要用占位，实际 %q", got)
+	}
+	// 制表 / 换行 / DEL / SOH 全部折成空格：对端递来的长度与内容不许把一行日志变成两行。
+	if got := logNameSafe("na\tme\nwith\x7fctl\x01"); got != "na me with ctl " {
+		t.Errorf("控制字符要折成空格（防日志注入），实际 %q", got)
+	}
+	if got := logNameSafe(strings.Repeat("x", 100)); len(got) != 64 {
+		t.Errorf("纯 ASCII 应封顶 64 字节，实际 %d", len(got))
+	}
+	// 多字节按整个 rune 写：63 B 时还不满 64，再写进一个整个 rune（66 B）才收口 —— 不许截半字。
+	// 「很长的名字」5 字 × 3 B：4 组（60 B）+「很」「长」两字 = 66 B 收口。
+	if got, want := logNameSafe(strings.Repeat("很长的名字", 50)), strings.Repeat("很长的名字", 4)+"很长"; got != want {
+		t.Errorf("多字节截断要落在整个 rune 边界，实际 %q（%d B）", got, len(got))
+	}
+}

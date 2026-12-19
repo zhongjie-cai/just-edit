@@ -48,7 +48,7 @@ func main() {
 	// 唯一的例外是 -password：它的默认值刻意留空，否则 `just-edit -h` 会把环境变量里的口令打印出来。
 	envRootVal, envAddrVal, envFrpcVal := os.Getenv(envRoot), os.Getenv(envAddr), os.Getenv(envFrpcConfig)
 	envLoginUserVal, envLoginPassVal := os.Getenv(envLoginUser), os.Getenv(envLoginPass)
-	var addr, frpcConfig, loginUser, loginPass string
+	var addr, frpcConfig, loginUser, loginPass, logLevelVal, logFileVal string
 	flag.StringVar(&rootDir, "root", envOr(envRoot, "."), "稿件根目录：只允许读写该目录下的文件（也可用环境变量 "+envRoot+"）")
 	flag.StringVar(&addr, "addr", envOr(envAddr, ":8080"), "监听地址，如 :8080 或 0.0.0.0:8080（也可用环境变量 "+envAddr+"）")
 	flag.StringVar(&frpcConfig, "frpc-config", envOr(envFrpcConfig, ""),
@@ -57,10 +57,20 @@ func main() {
 		"登录用户名：与口令都非空才启用登录（也可用环境变量 "+envLoginUser+"）")
 	flag.StringVar(&loginPass, flagLoginPass, "",
 		"登录口令：留空则取环境变量 "+envLoginPass+"（口令写在命令行会进 shell 历史与进程列表，长期部署建议只用环境变量）")
+	flag.StringVar(&logLevelVal, flagLogLevel, envOr(envLogLevel, "info"),
+		"日志级别：quiet / error / info（默认）/ debug（也可用环境变量 "+envLogLevel+"；debug 会记下每条 git 命令与每个请求）")
+	flag.StringVar(&logFileVal, flagLogFile, envOr(envLogFile, ""),
+		"日志文件：非空时在 stderr 之外再追加写一份，超过 2 MiB 轮转成 .1（也可用环境变量 "+envLogFile+"；容器里可写在卷内，如 /opt/data/.just-edit/server.log）")
 	flag.Parse()
 
 	explicit := map[string]bool{}
 	flag.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+
+	// 日志最先装好：后面每一条启动日志都要走级别门、可选文件和内存环形缓冲（/api/logs 读它）。
+	logNote, err := setupLogging(logLevelVal, logFileVal)
+	if err != nil {
+		log.Fatalf("日志初始化失败：%v（只想用 docker logs 的话，把 -%s / %s 留空）", err, flagLogFile, envLogFile)
+	}
 
 	abs, err := filepath.Abs(rootDir)
 	if err != nil {
@@ -71,14 +81,17 @@ func main() {
 	if frpcShown == "" {
 		frpcShown = "(off)"
 	}
-	log.Printf("config: root=%s (%s), addr=%s (%s), frpcConfig=%s (%s)",
+	logInfof("[boot] 日志：%s（级别来自 %s，文件来自 %s）", logNote,
+		configSource(explicit[flagLogLevel], envLogLevel, os.Getenv(envLogLevel)),
+		configSource(explicit[flagLogFile], envLogFile, os.Getenv(envLogFile)))
+	logInfof("[boot] config: root=%s (%s), addr=%s (%s), frpcConfig=%s (%s)",
 		rootDir, configSource(explicit["root"], envRoot, envRootVal),
 		addr, configSource(explicit["addr"], envAddr, envAddrVal),
 		frpcShown, configSource(explicit["frpc-config"], envFrpcConfig, envFrpcVal))
 	// 登录：用户名与口令都非空才启用。来源仍是「参数 > 环境变量」，日志只写启用与否、用户名和来源，口令本身绝不进日志。
 	loginUser, loginPass = loginValues(loginUser, loginPass)
 	if setupLogin(loginUser, loginPass) {
-		log.Printf("login required (HTTP Basic, user=%s, 用户名来自 %s, 口令来自 %s)", authUser,
+		logInfof("[boot] login required (HTTP Basic, user=%s, 用户名来自 %s, 口令来自 %s)", authUser,
 			configSource(explicit[flagLoginUser], envLoginUser, envLoginUserVal),
 			configSource(explicit[flagLoginPass], envLoginPass, envLoginPassVal))
 	}
@@ -86,17 +99,24 @@ func main() {
 		log.Fatal(err)
 	}
 
-	if _, e := exec.LookPath("git"); e == nil {
+	if _, e := exec.LookPath("git"); e != nil {
+		// 这一行以前是空着的：git 不在 PATH 时 Git 菜单整个是死的，却一句日志都没有。
+		logWarnf("[boot] 没找到 git（PATH 里没有，%v）：Git 菜单全部不可用。镜像里要带 git（本仓库的镜像带的是 git + git-lfs）。", e)
+	} else {
 		if out, _, err := runGit("rev-parse", "--is-inside-work-tree"); err == nil {
 			isGitRepo = strings.TrimSpace(out) == "true"
 		}
+		logGitEnv()
+		logGitLimits()
 	}
 	// 允许用环境变量预置凭据（容器场景常用），同样只在内存里，不写盘。
 	if u, p := os.Getenv(helperEnvUser), os.Getenv(helperEnvPass); u != "" && p != "" {
 		credMu.Lock()
 		gitCredStore = &gitCred{Username: u, Password: p, Host: os.Getenv(helperEnvHost), SetAt: now(), FromEnv: true}
 		credMu.Unlock()
-		log.Printf("preloaded git credentials from environment (user=%s host=%s)", u, os.Getenv(helperEnvHost))
+		logInfof("[boot] preloaded git credentials from environment (user=%s host=%s)", u, os.Getenv(helperEnvHost))
+	} else if u != "" || p != "" {
+		logWarnf("[boot] 警告：%s / %s 只提供了其中一个，Git 凭据未预置（两个都要非空）", helperEnvUser, helperEnvPass)
 	}
 	// 提交身份（git commit 用的 user.name / user.email）也允许环境变量预置：
 	// 容器里没有 ~/.gitconfig，git 会直接报 "Author identity unknown"。
@@ -113,9 +133,9 @@ func main() {
 
 	srv := &http.Server{
 		Addr: addr,
-		// 顺序：先 CORS（含预检直接回 204），再登录检查，最后路由表。
+		// 顺序：访问日志（最外层，401 也要记）→ CORS（含预检直接回 204）→ 登录检查 → 路由表。
 		// 中间件本身在没配登录时是直通的（见 auth.go），所以默认行为跟以前完全一致。
-		Handler:           withCORS(withAuth(mux)),
+		Handler:           withAccessLog(withCORS(withAuth(mux))),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	// 退出兜底 1（所有平台）：Ctrl-C / SIGTERM（docker stop、systemd）/ SIGHUP（终端断开）时主动收 frpc。
@@ -125,15 +145,15 @@ func main() {
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	go func() {
 		s := <-sigCh
-		log.Printf("signal %s: stopping frpc and exiting", s)
+		logInfof("[boot] signal %s: stopping frpc and exiting", s)
 		stopFrpc(3 * time.Second)
 		os.Exit(0)
 	}()
 
-	log.Printf("just-edit v%s listening on http://%s (root: %s, gitRepo: %v)", version, displayAddr(addr), rootDir, isGitRepo)
+	logInfof("[boot] just-edit v%s listening on http://%s (root: %s, gitRepo: %v)", version, displayAddr(addr), rootDir, isGitRepo)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		// 端口被占之类的原因起不来时 frpc 已经在跑了，不收掉就是一条白送的孤儿隧道。
-		log.Printf("http server stopped: %v", err)
+		logErrorf("[boot] http server stopped: %v", err)
 		stopFrpc(3 * time.Second)
 		os.Exit(1)
 	}
@@ -170,7 +190,10 @@ func newMux(static fs.FS) *http.ServeMux {
 	mux.HandleFunc("/api/git/ls-remote", handleGitLsRemote)
 	mux.HandleFunc("/api/git/clone", handleGitClone)
 	mux.HandleFunc("/api/git/clone-status", handleGitCloneStatus)
+	mux.HandleFunc("/api/git/op-status", handleGitOpStatus)
 	mux.HandleFunc("/api/frp/status", handleFrpcStatus)
+	// 最近日志（内存环形缓冲）：NAS / 容器部署时不用进容器就能看服务器自己说了什么。
+	mux.HandleFunc("/api/logs", handleLogs)
 	// /api/ 子树的兜底：没注册过的 API 路径一律 JSON 404，
 	// 不让它们掉到下面的 "/" FileServer 上拿到 text/plain 的 "404 page not found"。
 	// 已注册的精确 pattern（/api/file、/api/annotations/add…）比它更具体，优先级不受影响。

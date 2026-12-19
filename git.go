@@ -20,7 +20,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -29,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -135,11 +135,11 @@ func loadGitIdentityFromEnv() {
 		return
 	}
 	if email == "" {
-		log.Printf("警告：只提供了 %s 没有 %s —— 提交归谁是由 email 决定的，name 可以留空（会自动用登录账户名或 email 前缀），email 不能省；本次未启用提交身份", envGitName, envGitEmail)
+		logInfof("警告：只提供了 %s 没有 %s —— 提交归谁是由 email 决定的，name 可以留空（会自动用登录账户名或 email 前缀），email 不能省；本次未启用提交身份", envGitName, envGitEmail)
 		return
 	}
 	if (name != "" && !safeIdentName(name)) || !safeIdentEmail(email) {
-		log.Printf("警告：提交身份含非法字符（%s / %s），未启用", envGitName, envGitEmail)
+		logInfof("警告：提交身份含非法字符（%s / %s），未启用", envGitName, envGitEmail)
 		return
 	}
 	setGitIdentity(name, email, true)
@@ -147,7 +147,7 @@ func loadGitIdentityFromEnv() {
 	if who == "" {
 		who = "（留空：用时自动补，优先登录账户名、其次 email 前缀）"
 	}
-	log.Printf("git commit identity loaded in memory (name=%s email=%s)", who, email)
+	logInfof("git commit identity loaded in memory (name=%s email=%s)", who, email)
 }
 
 // effectiveIdentityLocked 算出真正要交给 git 的身份；**调用方必须已持有 credMu 与 identMu**
@@ -219,9 +219,9 @@ func handleGitIdent(w http.ResponseWriter, r *http.Request) {
 	}
 	setGitIdentity(name, email, false)
 	if email == "" {
-		log.Printf("git commit identity cleared from memory")
+		logInfof("git commit identity cleared from memory")
 	} else {
-		log.Printf("git commit identity loaded in memory (name=%s email=%s)", name, email)
+		logInfof("git commit identity loaded in memory (name=%s email=%s)", name, email)
 	}
 	writeJSON(w, http.StatusOK, credPublic())
 }
@@ -439,11 +439,14 @@ func gitFailure(stderr, stdout string) (int, string) {
 // （最典型的就是 git commit 在干净工作区上的 "nothing to commit, working tree clean"），
 // 旧实现同样不给正文，这里只是把空文案补上，不减少任何字段。
 func respondGitFailure(w http.ResponseWriter, stderr, stdout, prefix string) {
-	safeErr, safeOut := capGitOut(stderr), capGitOut(stdout)
-	status, category := gitFailure(safeErr, safeOut)
+	status, category, safeErr, safeOut := classifyGit(stderr, stdout)
 	msg := safeErr
 	if msg == "" {
 		msg = safeOut
+	}
+	if msg == "" {
+		// git 一个字都没说（被信号杀掉、或结论只在 stdout 且为空）。空正文等于没线索，一定要补一句。
+		msg = "[git 没有输出任何信息] 退出细节见服务器日志里同一时刻的 [git] 行（Git 菜单 →「服务器日志 / 诊断…」）"
 	}
 	writeJSON(w, status, map[string]any{"error": prefix + msg, "category": category})
 }
@@ -494,7 +497,7 @@ func runGitAuth(useAuth bool, args ...string) (string, string, error) {
 	}
 	// 只在「可疑所有权」这一类上补救：按 git 自己给出的路径补一条白名单，重试一次。
 	if extra := dubiousOwnershipPath(eerr); extra != "" && extra != rootDir {
-		log.Printf("git 报「可疑所有权」（%s）：补一条 safe.directory 后重试一次；"+
+		logWarnf("[git] 报「可疑所有权」（%s）：补一条 safe.directory 后重试一次；"+
 			"这是容器里卷属主 uid 与镜像运行用户不一致的典型现象", extra)
 		return runGitCmd(useAuth, extra, args...)
 	}
@@ -506,14 +509,102 @@ func runGitCmd(useAuth bool, extraSafeDir string, args ...string) (string, strin
 	return gitExec(context.Background(), useAuth, extraSafeDir, nil, "", args...)
 }
 
+// stepSink 是「这一步 git 的现场」的接收端：克隆用 cloneProgress，远端操作用 gitOp。
+// 只有一个方法，两边都能接，gitExec 不必知道是谁在听。
+type stepSink interface {
+	step(phase, line string)
+}
+
+// isNetworkGitCommand 判断这条 git 命令会不会走网络。
+// 看的是**第一个真子命令**（跳过 `-c <值>` 与别的选项），所以
+// `git push`、`git -c credential.helper=… fetch origin` 会被认出来，
+// `git -c user.name=… commit -m …`、`git status` 不会 —— 网络看门狗只加在真需要它的命令上。
+func isNetworkGitCommand(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "-c" {
+			i++ // 它的值
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		switch a {
+		case "fetch", "pull", "push", "clone", "ls-remote", "fetch-pack", "send-pack", "upload-pack", "http-fetch", "http-push":
+			return true
+		}
+		return false
+	}
+	return false
+}
+
+// lowSpeedSecs / netSpeedArgs：「TCP 连上了但对端永远不说话」的看门狗。
+//
+// 这是 NAS 上「push 完全没响应」最典型的形态：到 GitHub 的连接建得起来，后续却不来字节，
+// 而 git/curl 默认**不设**低速限制，于是能一直等下去（实测：同一个不说话的对端，
+// 不加限制 60 秒还在等；加 `-c http.lowSpeedLimit=1024 -c http.lowSpeedTime=5` 就 5 秒回
+// `fatal: unable to access …: Operation too slow. Less than 1024 bytes/sec transferred the last 5 seconds`）。
+// JUST_EDIT_GIT_LOW_SPEED = 秒数（默认 30；0 = 关掉，只靠 JUST_EDIT_GIT_REMOTE_TIMEOUT 兜底）。
+func lowSpeedSecs() int {
+	const dflt = 30
+	raw := strings.TrimSpace(os.Getenv(envGitLowSpeed))
+	if raw == "" {
+		return dflt
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		logWarnf("[git] 警告：%s=%q 不是非负秒数，按默认 %d 秒处理", envGitLowSpeed, raw, dflt)
+		return dflt
+	}
+	return n
+}
+
+func netSpeedArgs() []string {
+	s := lowSpeedSecs()
+	if s <= 0 {
+		return nil
+	}
+	return []string{"-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=" + strconv.Itoa(s)}
+}
+
+// gitArgsForLog 把一条 git 命令折成日志里的一行：脱敏（URL 里的 user:token）、压掉换行、限长。
+// 提交信息也会出现在参数里 —— 这是故意的（「那次到底提交了什么」值得留下一行），
+// 但长度必须压住，不然一行日志能把环形缓冲挤没。
+func gitArgsForLog(full []string) string {
+	s := redactCred("git " + strings.Join(full, " "))
+	s = strings.NewReplacer("\r", " ", "\n", " ⏎ ", "\t", " ").Replace(s)
+	if len(s) > 300 {
+		s = s[:300] + "…（参数已截断）"
+	}
+	return s
+}
+
+// tailOneLine 取输出的尾部若干字节并压成一行，给日志用（响应里的正文另走 capGitOut，不经过这里）。
+func tailOneLine(s string, n int) string {
+	s = redactCred(strings.TrimSpace(s))
+	if s == "" {
+		return "（无输出）"
+	}
+	if len(s) > n {
+		s = "…" + s[len(s)-n:]
+	}
+	return strings.NewReplacer("\r", " ", "\n", " ⏎ ", "\t", " ").Replace(s)
+}
+
+// activeGitCmds 数着「现在有几条 git 命令在飞」。收尸（reapAdoptedZombies）只在它为 0 时做：
+// 否则可能抢走 exec 正在等的退出状态，把无关的那次命令变成一句假错误。
+var activeGitCmds atomic.Int32
+
 // gitExec 是所有 git 调用的落点：拼参数、设工作目录与环境、执行、返回 stdout / stderr / 错误。
-// safe.directory 白名单在最前，useAuth=true 时再插一次性凭据助手，把内存里的登录信息喂给 git。
+// safe.directory 白名单在最前，useAuth=true 时再插一次性凭据助手，把内存里的登录信息喂给 git，
+// 会走网络的命令最后再带上低速看门狗（netSpeedArgs）。
 // 所有 git 调用都设 GIT_TERMINAL_PROMPT=0，避免 git 卡在服务器终端的账号/密码提示上。
 //
-// prog != nil 时（只有克隆流程用）stderr 一边累积一边送进进度状态，phase 用来标「现在在第几步」；
-// ctx 带截止时间时，超时会被杀进程，返回的 err 里带 context.DeadlineExceeded。
-func gitExec(ctx context.Context, useAuth bool, extraSafeDir string, prog *cloneProgress, phase string, args ...string) (string, string, error) {
-	full := append(safeDirArgs(extraSafeDir), args...)
+// prog != nil 时 stderr（以及 stdout）一边累积一边送进现场状态，phase 用来标「现在在第几步」；
+// ctx 带截止时间时，**整组进程**会被杀掉（git 还会另起 git-remote-http / git-lfs），
+// 返回的 err 里带 context.DeadlineExceeded。
+func gitExec(ctx context.Context, useAuth bool, extraSafeDir string, prog stepSink, phase string, args ...string) (string, string, error) {
+	cfg := safeDirArgs(extraSafeDir)
 	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	if useAuth {
 		credMu.Lock()
@@ -524,8 +615,7 @@ func gitExec(ctx context.Context, useAuth bool, extraSafeDir string, prog *clone
 				// 两条 -c：先用空值 credential.helper= 清空机器上已配好的助手（如 Git Credential
 				// Manager），否则它会抢先应答，用户在网页里填的凭据就被绕过；再把助手设成本
 				// 可执行文件的路径（正斜杠形式：含 / 的值 git 直接当路径执行，不查 git-credential-*）。
-				cred := []string{"-c", "credential.helper=", "-c", "credential.helper=" + helper}
-				full = append(append(safeDirArgs(extraSafeDir), cred...), args...)
+				cfg = append(cfg, "-c", "credential.helper=", "-c", "credential.helper="+helper)
 				env = append(env,
 					helperEnvUser+"="+c.Username,
 					helperEnvPass+"="+c.Password,
@@ -534,13 +624,52 @@ func gitExec(ctx context.Context, useAuth bool, extraSafeDir string, prog *clone
 			}
 		}
 	}
+	net := isNetworkGitCommand(args)
+	if net {
+		cfg = append(cfg, netSpeedArgs()...)
+	}
+	// 远端操作的护栏挂在「命令」这一层：调用方（以及现有测试的打桩点）仍旧只是 runGitAuth，
+	// 但只要有一次进行中的远端操作，网络命令就自动享有它的截止时间与现场状态。
+	if prog == nil && net {
+		if op := remoteOps.peekActive(); op != nil {
+			prog = op
+			if d, ok := op.guardDeadline(); ok {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithDeadline(ctx, d)
+				defer cancel()
+			}
+		}
+	}
+	full := append(cfg, args...)
+
 	cmd := exec.CommandContext(ctx, "git", full...)
 	cmd.Dir = rootDir
 	cmd.Env = env
+	if attr := childSysAttr(); attr != nil {
+		cmd.SysProcAttr = attr
+	}
+	// 到点杀**整组**：只杀 git 本身会在容器里留下永远不退出、还在占着连接的 git-remote-http。
+	// 杀之前先记下孙进程（childPIDs）：git 一死它们就被过继给本进程（PID 1），
+	// 没人 wait 就会以 Z 状态僵尸在 ps 里 —— 实测就是 [git] 与 [git-remote-http] 两行。
+	// 用带缓冲的通道把名单交给主 goroutine（Cancel 跑在另一个 goroutine 里，直接共享变量会被 race 检测器盯上）。
+	orphanCh := make(chan []int, 1)
+	cmd.Cancel = func() error {
+		// Process 可能还是 nil（打桩 Run 的用例里根本没 Start）：不设防就会 panic。
+		if p := cmd.Process; p != nil {
+			select {
+			case orphanCh <- descendantPIDs(p.Pid):
+			default:
+			}
+		}
+		logWarnf("[git] 到达时限，终止进程：%s", killChildTree(cmd.Process))
+		return nil
+	}
+	cmd.WaitDelay = 3 * time.Second
+
 	var stdout bytes.Buffer
 	sw := &progressWriter{prog: prog, phase: phase}
 	cmd.Stderr = sw
-	// 克隆流程里 stdout 也喂给进度状态（只转进度、不进 stderr 那份文本）：
+	// 克隆流程里 stdout 也喂给现场状态（只转进度、不进 stderr 那份文本）：
 	// 「Initialized empty Git repository…」「Switched to a new branch…」这类每一步的说明
 	// 在不同 git 版本 / 平台上会走 stdout 或 stderr，两路都收，界面才不管什么平台都能看到叙事。
 	if prog != nil {
@@ -548,8 +677,65 @@ func gitExec(ctx context.Context, useAuth bool, extraSafeDir string, prog *clone
 	} else {
 		cmd.Stdout = &stdout
 	}
+
+	what := gitArgsForLog(full)
+	started := now()
+	logDebugf("[git] 开始：%s（目录 %s，凭据 %v，低速看门狗 %s）",
+		what, rootDir, useAuth, lowSpeedNote())
+	activeGitCmds.Add(1)
 	err := cmd.Run()
+	activeGitCmds.Add(-1)
+	reapTick()
+	// 孙进程常常比 git 晚一点点才死（curl 断开 → helper 才退），当场扫一次会漏。
+	time.AfterFunc(400*time.Millisecond, reapTick)
+	time.AfterFunc(2*time.Second, reapTick)
+	if n := reapPIDs(collectOrphans(orphanCh)); n > 0 {
+		logInfof("[git] 顺带收掉了 %d 个被过继给本进程的 git 孙进程（不然它们会僵尸在 ps 里）", n)
+	}
+	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		// 把「是我们到点杀的」明确出来：exec 只回一句 `signal: killed''，
+		// 上层没法区分我们自己杀的与被 OOM / 外部杀掉的情况。
+		err = fmt.Errorf("到达时限被中止（%v）: %w", err, context.DeadlineExceeded)
+	}
+	d := now().Sub(started)
+	switch {
+	case err != nil:
+		logWarnf("[git] 失败：%s 用时 %s：%v；git 输出尾部：%s",
+			what, fmtDurGo(d), err, tailOneLine(sw.buf.String(), 400))
+	case net:
+		// 远端操作的成败一定留痕（info）：这是「那次 push 到底成没成」最硬的一条证据。
+		logInfof("[git] 完成：%s 用时 %s（stdout %d B，stderr %d B）", what, fmtDurGo(d), stdout.Len(), sw.buf.Len())
+	default:
+		logDebugf("[git] 完成：%s 用时 %s（stdout %d B，stderr %d B）", what, fmtDurGo(d), stdout.Len(), sw.buf.Len())
+	}
 	return stdout.String(), sw.buf.String(), err
+}
+
+// reapTick 在一条 git 结束后顺手收掉挂在我们名下的僵尸进程（容器里本进程就是 PID 1，
+// git 的孙进程会被过继过来，没人 wait 就永远留在 ps 里 —— 实测一次普通 push 会留一个 [git]）。
+func reapTick() {
+	if n := reapAdoptedZombies(frpcPID()); n > 0 {
+		logInfof("[git] 收掉了 %d 个挂在本进程名下的僵尸进程", n)
+	}
+}
+
+// collectOrphans 取 Cancel 交出来的孙进程名单（没有就 nil）。
+func collectOrphans(ch chan []int) []int {
+	select {
+	case pids := <-ch:
+		return pids
+	default:
+		return nil
+	}
+}
+
+// lowSpeedNote 给日志用的看门狗描述。
+func lowSpeedNote() string {
+	s := lowSpeedSecs()
+	if s <= 0 {
+		return "关闭"
+	}
+	return fmt.Sprintf("低于 1024 B/s 且 %d s 就断", s)
 }
 
 // ---------------- 克隆进度：状态存内存，前端轮询 ----------------
@@ -645,6 +831,23 @@ func (p *cloneProgress) finish(errMsg string) {
 	p.updated = now()
 }
 
+// activeSince 在克隆进行中时返回它的开始时刻（给「已经跑了多久」与单飞守卫用）。
+func (p *cloneProgress) activeSince() (time.Time, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.active {
+		return time.Time{}, false
+	}
+	return p.started, true
+}
+
+// lastPhase 返回这次克隆最后走到的那一步（克隆结束后也要能回答「它停在哪一步」）。
+func (p *cloneProgress) lastPhase() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.phase
+}
+
 // snapshot 是给 /api/git/clone-status 的响应：只描述现场，不含地址里的凭据信息。
 func (p *cloneProgress) snapshot() map[string]any {
 	p.mu.Lock()
@@ -704,7 +907,7 @@ func progressPercent(line string) int {
 // 响应里的 stdout / stderr 两份文本必须继续各归各，不然错误分类会看到混在一起的东西。
 type progressWriter struct {
 	buf   bytes.Buffer
-	prog  *cloneProgress
+	prog  stepSink
 	phase string
 	quiet bool
 }
@@ -730,19 +933,7 @@ func (w *progressWriter) Write(b []byte) (int, error) {
 // JUST_EDIT_GIT_CLONE_TIMEOUT 支持 "10m" / "90s" / "1h30m" 这类写法，也支持裸秒数 "600"；
 // 0 或负数 = 不限制。默认 10 分钟。
 func cloneTimeout() time.Duration {
-	const dflt = 10 * time.Minute
-	raw := strings.TrimSpace(os.Getenv(envGitCloneTimeout))
-	if raw == "" {
-		return dflt
-	}
-	if d, err := time.ParseDuration(raw); err == nil {
-		return d
-	}
-	if secs, err := strconv.Atoi(raw); err == nil {
-		return time.Duration(secs) * time.Second
-	}
-	log.Printf("警告：%s=%q 认不出是时长（可用 10m / 90s / 600 这样的秒数），按默认 %s 处理", envGitCloneTimeout, raw, dflt)
-	return dflt
+	return durFromEnv(envGitCloneTimeout, 10*time.Minute)
 }
 
 // cloneTimeoutError 统一的超时文案：说清「整次克隆」的上限、怎么调，并把
@@ -809,20 +1000,459 @@ func safeRemoteName(s string) bool {
 	return true
 }
 
+// classifyGit 把一次 git 失败折成 (状态码, category, 已脱敏的 stderr, 已脱敏的 stdout)。
+// 脱敏 + 截断一定发生在分类之前（见文件头那条顺序硬要求）。
+func classifyGit(stderr, stdout string) (int, string, string, string) {
+	safeErr, safeOut := capGitOut(stderr), capGitOut(stdout)
+	status, category := gitFailure(safeErr, safeOut)
+	return status, category, safeErr, safeOut
+}
+
 // respondGitResult 统一返回远端操作（fetch / pull / push）的输出。
 // 失败时正文仍是「stderr + 换行 + stdout」那一整段（脱敏 + 截断后），只是状态码按
 // gitFailure 分类，并多带一个 category；成功形状 {ok,output} 一字未改。
 func respondGitResult(w http.ResponseWriter, out, eerr string, err error) {
 	if err != nil {
-		safeErr, safeOut := capGitOut(eerr), capGitOut(out) // 脱敏 + 截断先于分类与写入
-		status, category := gitFailure(safeErr, safeOut)
+		status, category, safeErr, safeOut := classifyGit(eerr, out) // 脱敏 + 截断先于分类与写入
+		msg := capGitOut(safeErr + "\n" + safeOut)
+		if msg == "" {
+			// 「错误：（空）」是最没用的错误响应：git 被信号杀掉时就是这样。补一句进程结果。
+			msg = "[git 没有输出任何信息] 进程结果：" + capGitOut(err.Error())
+		}
 		writeJSON(w, status, map[string]any{
-			"error":    capGitOut(safeErr + "\n" + safeOut),
+			"error":    msg,
 			"category": category,
 		})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": capGitOut(out + "\n" + eerr)})
+}
+
+// ---------------- 远端操作（fetch / pull / push / ls-remote）：现场、单飞、硬超时 ----------------
+//
+// 这一节解决的是「点了推送，页面什么都没发生，服务器日志也什么都没有」。三层护栏：
+//   单飞   同一时刻只允许一个 Git 操作（两个 push 真会互相打架，也会把现场数字搅混）；
+//   硬超时 JUST_EDIT_GIT_REMOTE_TIMEOUT（默认 5 分钟）到点**杀整组进程**并回 504，
+//          说清上限是多少、怎么调 —— 而不是让浏览器一直吊着（容器里还会留下不退的 git-remote-http）；
+//   现场   GET /api/git/op-status 给出「哪条命令、哪一步、最后一行输出、多久没新东西、已用/上限」，
+//          外加最近 20 次的结果，所以「刚才那次 push 到底成没成」在网页上就能查到。
+
+// envGitRemoteTimeout 限制一次远端操作的总时长。写法与克隆那一份同口径
+// （10m / 90s / 1h30m / 裸秒数 600；0 或负数 = 不限制）。默认 5 分钟。
+const envGitRemoteTimeout = "JUST_EDIT_GIT_REMOTE_TIMEOUT"
+
+// envGitLowSpeed 是「TCP 连上了但对端不说话」的看门狗秒数（见 netSpeedArgs 的注释）。
+// 0 = 关闭（这时只有 JUST_EDIT_GIT_REMOTE_TIMEOUT 兜底）。默认 30 秒。
+const envGitLowSpeed = "JUST_EDIT_GIT_LOW_SPEED"
+
+// durFromEnv 解析时长型环境变量：10m / 90s / 1h30m 这类 Go 写法，或裸秒数 600；
+// 0 或负数 = 不限制；认不出就按 dflt 并警告一行。
+func durFromEnv(key string, dflt time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return dflt
+	}
+	if d, err := time.ParseDuration(raw); err == nil {
+		return d
+	}
+	if secs, err := strconv.Atoi(raw); err == nil {
+		return time.Duration(secs) * time.Second
+	}
+	logWarnf("[git] 警告：%s=%q 认不出是时长（可用 10m / 90s / 600 这样的秒数），按默认 %s 处理", key, raw, dflt)
+	return dflt
+}
+
+func remoteTimeout() time.Duration { return durFromEnv(envGitRemoteTimeout, 5*time.Minute) }
+
+const remoteHistSize = 20
+
+// gitOp 是一次远端操作的现场。
+type gitOp struct {
+	seq       int
+	kind      string // push / fetch / pull / ls-remote
+	remote    string
+	branch    string
+	phase     string
+	line      string
+	log       []string
+	started   time.Time
+	updated   time.Time
+	timeoutMs int64
+	// deadline 是这次操作的截止点（零值 = 不限）。gitExec 会照它给命令加截止时间，
+	// 所以护栏挂在命令层，调用方不必（也不该）自己管 context。
+	deadline time.Time
+}
+
+// step 让 *gitOp 满足 stepSink：gitExec 把 git 的每一行输出送到这里。
+func (o *gitOp) step(phase, line string) { remoteOps.step(o.seq, phase, line) }
+
+// guardDeadline 在跟踪器的锁内给出截止点（操作已经不活跃、或不限时 → ok=false）。
+// 不加锁读 deadline 会被 race 检测器盯上：另一头的 progressWriter 在 I/O goroutine 里写现场。
+func (o *gitOp) guardDeadline() (time.Time, bool) {
+	remoteOps.mu.Lock()
+	defer remoteOps.mu.Unlock()
+	if remoteOps.active != o || o.deadline.IsZero() {
+		return time.Time{}, false
+	}
+	return o.deadline, true
+}
+
+type opTracker struct {
+	mu     sync.Mutex
+	active *gitOp
+	hist   []map[string]any // 最近 remoteHistSize 次的结果（不含凭据、不含地址）
+	seq    int
+}
+
+var remoteOps = &opTracker{}
+
+// start 占位开始一次远端操作；已经有操作在跑就不启动（返回 false）。
+func (t *opTracker) start(kind, remote, branch string, timeout time.Duration) (*gitOp, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.active != nil {
+		return nil, false
+	}
+	// 克隆也算一次 Git 操作：它跟 fetch/pull/push 一起跑会抢 index.lock，也会把界面上的现场数字搅混。
+	// 这里先挡住，handler 层的 activeGitWork 负责把「是谁在跑」说清楚。
+	if _, cloning := cloneProg.activeSince(); cloning {
+		return nil, false
+	}
+	t.seq++
+	op := &gitOp{seq: t.seq, kind: kind, remote: remote, branch: branch, phase: kind, started: now(), updated: now()}
+	if timeout > 0 {
+		op.timeoutMs = timeout.Milliseconds()
+		op.deadline = op.started.Add(timeout)
+	}
+	t.active = op
+	return op, true
+}
+
+// peekActive 返回正在进行的那次操作（没有就 nil）。gitExec 用它给网络命令挂上截止时间与现场。
+func (t *opTracker) peekActive() *gitOp {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.active
+}
+
+// step 更新现场。seq 对不上（这次操作已经收尾）就什么都不做，避免把上一轮的尾巴写进新一轮。
+func (t *opTracker) step(seq int, phase, line string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.active == nil || t.active.seq != seq {
+		return
+	}
+	if phase != "" {
+		t.active.phase = phase
+	}
+	if line != "" {
+		t.active.line = line
+		t.active.log = append(t.active.log, line)
+		if len(t.active.log) > 12 {
+			t.active.log = t.active.log[len(t.active.log)-12:]
+		}
+	}
+	t.active.updated = now()
+}
+
+// finish 收尾一次操作，并把结果记进历史。
+func (t *opTracker) finish(seq int, ok bool, status int, category, brief string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.active == nil || t.active.seq != seq {
+		return
+	}
+	op := t.active
+	t.active = nil
+	t.appendHistLocked(op.kind, op.remote, op.branch, op.started, now().Sub(op.started), op.phase, ok, status, category, brief)
+}
+
+// record 给「不走 remoteGitRun」的操作（克隆）也补一条历史。
+// phase 由调用方给（克隆那套自己记着最后走到哪一步），界面上要能回答「它停在哪一步」。
+func (t *opTracker) record(kind, remote, branch string, started time.Time, phase string, ok bool, status int, category, brief string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.appendHistLocked(kind, remote, branch, started, now().Sub(started), phase, ok, status, category, brief)
+}
+
+func (t *opTracker) appendHistLocked(kind, remote, branch string, started time.Time, dur time.Duration, phase string, ok bool, status int, category, brief string) {
+	// brief 一定来自已经脱敏的文本（capGitOut / tailOneLine），历史里绝不该出现令牌。
+	t.hist = append(t.hist, map[string]any{
+		"kind":       kind,
+		"remote":     remote,
+		"branch":     branch,
+		"startedAt":  started.Format(time.RFC3339),
+		"durationMs": dur.Milliseconds(),
+		"phase":      phase,
+		"ok":         ok,
+		"status":     status,
+		"category":   category,
+		"brief":      brief,
+	})
+	if len(t.hist) > remoteHistSize {
+		t.hist = t.hist[len(t.hist)-remoteHistSize:]
+	}
+}
+
+// activeBrief 返回正在进行的那次操作（种类 + 已用时长）。
+func (t *opTracker) activeBrief() (string, time.Duration, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.active == nil {
+		return "", 0, false
+	}
+	return t.active.kind, now().Sub(t.active.started), true
+}
+
+// activeGitWork 把「克隆」与「远端操作」两本账合到一处看：同一时刻只允许一个 Git 操作，
+// 不然两边的现场数字会互相搅混，git 自己也可能因为 index.lock 打架。
+func activeGitWork() (string, time.Duration, bool) {
+	if k, d, ok := remoteOps.activeBrief(); ok {
+		return k, d, true
+	}
+	if st, ok := cloneProg.activeSince(); ok {
+		return "clone", now().Sub(st), true
+	}
+	return "", 0, false
+}
+
+// snapshot 是给 /api/git/op-status 的响应：只描述现场与最近结果，不含地址与凭据。
+func (t *opTracker) snapshot() map[string]any {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := map[string]any{"active": nil, "recent": append([]map[string]any{}, t.hist...)}
+	if a := t.active; a != nil {
+		out["active"] = map[string]any{
+			"kind":        a.kind,
+			"remote":      a.remote,
+			"branch":      a.branch,
+			"phase":       a.phase,
+			"line":        a.line,
+			"log":         append([]string{}, a.log...),
+			"elapsedMs":   now().Sub(a.started).Milliseconds(),
+			"sinceLineMs": now().Sub(a.updated).Milliseconds(),
+			"timeoutMs":   a.timeoutMs,
+			"startedAt":   a.started.Format(time.RFC3339),
+		}
+	}
+	return out
+}
+
+var errGitBusy = errors.New("已有一个 Git 操作在跑")
+
+// gitRunResult 是一次远端操作的完整结论。
+// status == 0 表示「按 git 输出的分类表办」；非 0 表示这里已经定好了（busy / timeout）。
+type gitRunResult struct {
+	out      string
+	eerr     string
+	err      error
+	status   int
+	msg      string
+	category string
+}
+
+// remoteGitRun 执行一条会走网络的 git 命令，加上单飞、硬超时与现场状态三层护栏。
+func remoteGitRun(kind, remote, branch string, args ...string) gitRunResult {
+	to := remoteTimeout()
+	op, ok := remoteOps.start(kind, remote, branch, to)
+	if !ok {
+		k, d, _ := activeGitWork()
+		logInfof("[git] 拒绝 %s：已有操作在跑（%s，已用 %s）", kind, k, fmtDurGo(d))
+		return gitRunResult{
+			err:      errGitBusy,
+			status:   http.StatusConflict,
+			category: "busy",
+			msg: fmt.Sprintf("已经有一个%s在跑（已用 %s）。同一时刻只允许一个 —— "+
+				"两个远端操作会互相抢 index.lock，也会把进度搅混。等它结束再试，或看 /api/git/op-status 它到哪一步了。",
+				opName(k), fmtDurGo(d)),
+		}
+	}
+	// 一开始就把「哪个远端、带没带凭据、上限多久」写下来：卡住的请求在现场上也得有痕迹。
+	logInfof("[git] %s 开始：remote=%s 分支=%s 上限=%s 凭据=%s",
+		kind, remoteBrief(remote), orDash(branch), timeoutNote(to), credBrief())
+	// 执行仍旧走 runGitAuth：截止时间与现场状态由 gitExec 照「当前有没有活动操作」自动挂上，
+	// 这一层不必管 context，既有的打桩点也保持原样。
+	out, eerr, err := runGitAuth(true, args...)
+	if err == nil {
+		remoteOps.finish(op.seq, true, http.StatusOK, "", "")
+		logInfof("[git] %s 成功：remote=%s 用时 %s", kind, remoteBrief(remote), fmtDurGo(now().Sub(op.started)))
+		return gitRunResult{out: out, eerr: eerr}
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		msg := fmt.Sprintf("%s 跑满了 %s 上限（%s），已中止。远端可能是到不了，也可能只是慢。",
+			kind, fmtDurGo(to), envGitRemoteTimeout)
+		if tailTxt := capGitOut(eerr); tailTxt != "" {
+			msg += "\n被中止前 git 的最后输出：\n" + tailTxt
+		}
+		msg += fmt.Sprintf("\n要更久就调上限（%s=30m）；怀疑是容器到不了这个 host，就在 Git 菜单点「服务器日志 / 诊断」，"+
+			"看 [git] 那几行里的「目标=」是什么。", envGitRemoteTimeout)
+		logWarnf("[git] %s 超时中止：上限 %s，remote=%s", kind, fmtDurGo(to), remote)
+		remoteOps.finish(op.seq, false, http.StatusGatewayTimeout, "timeout", tailOneLine(eerr, 300))
+		return gitRunResult{out: out, eerr: eerr, err: err, status: http.StatusGatewayTimeout, category: "timeout", msg: msg}
+	}
+	status, category, _, _ := classifyGit(eerr, out)
+	logWarnf("[git] %s 失败（分类 %s / 状态 %d）：remote=%s；git 输出尾部：%s",
+		kind, category, status, remoteBrief(remote), tailOneLine(eerr, 300))
+	remoteOps.finish(op.seq, false, status, category, tailOneLine(eerr, 300))
+	return gitRunResult{out: out, eerr: eerr, err: err}
+}
+
+// respondRemoteResult 出响应：成功形状 {ok,output} 与既有契约一字不差；busy 409 / 超时 504
+// 用 remoteGitRun 写好的正文；其余仍走分类表，正文组成也不变。
+func respondRemoteResult(w http.ResponseWriter, res gitRunResult) {
+	if res.err == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": capGitOut(res.out + "\n" + res.eerr)})
+		return
+	}
+	if res.status != 0 {
+		writeJSON(w, res.status, map[string]any{"error": res.msg, "category": res.category})
+		return
+	}
+	respondGitResult(w, res.out, res.eerr, res.err)
+}
+
+// remoteBrief 只是把「没填远端名」显示得清楚些（fetch 不带远端名 = 所有远端）。
+// 刻意不在每次远端操作前调 `git remote get-url` 去换 host：那要多起一个进程，
+// 而远端地址界面本来就查得到（/api/git/remotes），git 失败时也会自己把它打出来。
+func remoteBrief(s string) string {
+	if s == "" {
+		return "(全部远端)"
+	}
+	return s
+}
+
+// hostOfGitURL 从 git 远端 URL 里只取 scheme://host：账号 / 令牌一律不带出来。
+func hostOfGitURL(u string) string {
+	u = strings.TrimSpace(redactCred(u))
+	if u == "" {
+		return "（空）"
+	}
+	scheme, rest, ok := strings.Cut(u, "://")
+	if !ok {
+		return "非 http(s) 远端"
+	}
+	if at := strings.LastIndex(rest, "@"); at >= 0 {
+		rest = rest[at+1:]
+	}
+	host, _, _ := strings.Cut(rest, "/")
+	if host == "" {
+		return "（无 host）"
+	}
+	return scheme + "://" + host
+}
+
+// logGitEnv 在启动时把 Git 侧的现场写清楚：git 版本、运行用户与稿件目录属主、分支与远端 host。
+// 「Git 菜单是死的」「push 没响应」这类问题，第一手证据就是这几行 —— 容器部署时人不在终端旁边，
+// 不该要求他去 docker exec 里敲 ps。
+func logGitEnv() {
+	ver, _, _ := runGit("--version")
+	ownerDesc, ownerUID, _ := dirOwner(rootDir)
+	logInfof("[boot] git：%s；运行用户 uid=%d gid=%d；稿件目录 %s 属主 %s",
+		strings.TrimSpace(ver), os.Getuid(), os.Getgid(), rootDir, ownerDesc)
+	if ownerUID >= 0 && os.Getuid() >= 0 && ownerUID != os.Getuid() {
+		logInfof("[boot] 提示：稿件目录属主 uid=%d 与本进程 uid=%d 不一致 —— 这正是 git 报 "+
+			"「detected dubious ownership」的原因。本程序已为每条命令自动加 safe.directory 白名单，不需要手工配置。",
+			ownerUID, os.Getuid())
+	}
+	if !isGitRepo {
+		logInfof("[boot] git 现场：%s 不是 Git 仓库（Git 菜单里只有「克隆」与凭据 / 身份可用）", rootDir)
+		return
+	}
+	br, _, _ := runGit("rev-parse", "--abbrev-ref", "HEAD")
+	logInfof("[boot] git 现场：分支=%s 远端=[%s]", strings.TrimSpace(br), remoteSummary())
+}
+
+// remoteSummary 把远端列成 "origin→https://github.com" 这样的短串（只到 host，不带凭据）。
+func remoteSummary() string {
+	out, _, err := runGit("remote", "-v")
+	if err != nil {
+		return "（读不到）"
+	}
+	parts := []string{}
+	seen := map[string]bool{}
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if strings.Contains(line, "(push)") {
+			continue
+		}
+		f := strings.Fields(line)
+		if len(f) < 2 || seen[f[0]] {
+			continue
+		}
+		seen[f[0]] = true
+		parts = append(parts, f[0]+"→"+hostOfGitURL(f[1]))
+	}
+	if len(parts) == 0 {
+		return "无远端"
+	}
+	return strings.Join(parts, ", ")
+}
+
+// logGitLimits 把三类时限写成一行（当前生效值 + 对应的环境变量名）。
+func logGitLimits() {
+	note := "关闭（只靠远端操作超时兜底）"
+	if ls := lowSpeedSecs(); ls > 0 {
+		note = fmt.Sprintf("低于 1024 B/s 且 %d s 就断（%s）", ls, envGitLowSpeed)
+	}
+	logInfof("[boot] git 时限：克隆 %s（%s）｜远端操作 %s（%s）｜低速看门狗 %s",
+		timeoutNote(cloneTimeout()), envGitCloneTimeout, timeoutNote(remoteTimeout()), envGitRemoteTimeout, note)
+}
+
+// credBrief 只说有没有凭据、用户名与限定的 host —— 绝不碰口令 / 令牌。
+func credBrief() string {
+	credMu.Lock()
+	defer credMu.Unlock()
+	if gitCredStore == nil {
+		return "无"
+	}
+	return fmt.Sprintf("有（user=%s host=%s）", gitCredStore.Username, orDash(gitCredStore.Host))
+}
+
+// opName 把操作种类说成中文：busy 提示里「已经有一个克隆在跑」比「有一个 clone 在跑」好读。
+func opName(k string) string {
+	switch k {
+	case "clone":
+		return "克隆"
+	case "push":
+		return "推送 (push)"
+	case "pull":
+		return "拉取 (pull)"
+	case "fetch":
+		return "抓取 (fetch)"
+	case "ls-remote":
+		return "远端探测 (ls-remote)"
+	}
+	return "Git 操作（" + k + "）"
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "(当前分支)"
+	}
+	return s
+}
+
+func timeoutNote(to time.Duration) string {
+	if to <= 0 {
+		return "不限"
+	}
+	return fmtDurGo(to)
+}
+
+// GET /api/git/op-status  远端操作的现场 + 最近结果（克隆的现场另在 /api/git/clone-status）。
+// 只读、无参数；不含地址与凭据。
+func handleGitOpStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "GET only")
+		return
+	}
+	snap := remoteOps.snapshot()
+	if st, ok := cloneProg.activeSince(); ok {
+		snap["cloneActive"] = true
+		snap["cloneElapsedMs"] = now().Sub(st).Milliseconds()
+	} else {
+		snap["cloneActive"] = false
+	}
+	writeJSON(w, http.StatusOK, snap)
 }
 
 func safeBranchName(s string) bool {
@@ -1090,7 +1720,7 @@ func handleGitCredSet(w http.ResponseWriter, r *http.Request) {
 	credMu.Lock()
 	gitCredStore = &gitCred{Username: req.Username, Password: req.Password, Host: req.Host, SetAt: now()}
 	credMu.Unlock()
-	log.Printf("git credentials loaded in memory (user=%s host=%s)", req.Username, req.Host)
+	logInfof("git credentials loaded in memory (user=%s host=%s)", req.Username, req.Host)
 	writeJSON(w, http.StatusOK, credPublic())
 }
 
@@ -1108,7 +1738,7 @@ func handleGitCredClear(w http.ResponseWriter, r *http.Request) {
 	if fromEnv {
 		msg = "已在本次运行中清除；若要彻底移除，请取消环境变量 " + helperEnvUser + " / " + helperEnvPass
 	}
-	log.Printf("git credentials cleared from memory")
+	logInfof("git credentials cleared from memory")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "note": msg})
 }
 
@@ -1161,15 +1791,16 @@ func handleGitFetch(w http.ResponseWriter, r *http.Request) {
 	if req.Prune {
 		args = append(args, "--prune")
 	}
-	if remote := strings.TrimSpace(req.Remote); remote != "" {
-		if !safeRemoteName(remote) {
+	remote := ""
+	if rn := strings.TrimSpace(req.Remote); rn != "" {
+		if !safeRemoteName(rn) {
 			writeErr(w, http.StatusBadRequest, "远端名不合法（允许 中英文/数字/_-.）")
 			return
 		}
+		remote = rn
 		args = append(args, remote)
 	}
-	out, eerr, err := runGitAuth(true, args...)
-	respondGitResult(w, out, eerr, err)
+	respondRemoteResult(w, remoteGitRun("fetch", remote, "", args...))
 }
 
 // POST /api/git/pull  {remote, branch, rebase}
@@ -1201,15 +1832,16 @@ func handleGitPull(w http.ResponseWriter, r *http.Request) {
 		args = append(args, "--rebase")
 	}
 	args = append(args, remote)
-	if branch := strings.TrimSpace(req.Branch); branch != "" {
-		if !safeBranchName(branch) {
+	branch := ""
+	if b := strings.TrimSpace(req.Branch); b != "" {
+		if !safeBranchName(b) {
 			writeErr(w, http.StatusBadRequest, "分支名不合法")
 			return
 		}
+		branch = b
 		args = append(args, branch)
 	}
-	out, eerr, err := runGitAuth(true, args...)
-	respondGitResult(w, out, eerr, err)
+	respondRemoteResult(w, remoteGitRun("pull", remote, branch, args...))
 }
 
 // POST /api/git/push  {remote, branch, setUpstream}
@@ -1241,15 +1873,16 @@ func handleGitPush(w http.ResponseWriter, r *http.Request) {
 		args = append(args, "--set-upstream")
 	}
 	args = append(args, remote)
-	if branch := strings.TrimSpace(req.Branch); branch != "" {
-		if !safeBranchName(branch) {
+	branch := ""
+	if b := strings.TrimSpace(req.Branch); b != "" {
+		if !safeBranchName(b) {
 			writeErr(w, http.StatusBadRequest, "分支名不合法")
 			return
 		}
+		branch = b
 		args = append(args, branch)
 	}
-	out, eerr, err := runGitAuth(true, args...)
-	respondGitResult(w, out, eerr, err)
+	respondRemoteResult(w, remoteGitRun("push", remote, branch, args...))
 }
 
 // POST /api/git/ls-remote  {remote}  验证凭据是否可用（相当于一次"登录测试"）
@@ -1274,14 +1907,18 @@ func handleGitLsRemote(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "远端名不合法（允许 中英文/数字/_-.）")
 		return
 	}
-	out, eerr, err := runGitAuth(true, "ls-remote", "--heads", remote)
-	if err != nil {
+	res := remoteGitRun("ls-remote", remote, "", "ls-remote", "--heads", remote)
+	if res.err != nil {
+		if res.status != 0 { // busy / timeout：正文与 category 由 remoteGitRun 定好了
+			writeJSON(w, res.status, map[string]any{"error": res.msg, "category": res.category})
+			return
+		}
 		// 正文只取 stderr：stdout 的噪声不外泄（脱敏 + 截断在 respondGitFailure 里完成）。
-		respondGitFailure(w, eerr, "", "")
+		respondGitFailure(w, res.eerr, "", "")
 		return
 	}
 	branches := []string{}
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+	for _, line := range strings.Split(strings.TrimSpace(res.out), "\n") {
 		parts := strings.Fields(line)
 		if len(parts) == 2 {
 			branches = append(branches, strings.TrimPrefix(parts[1], "refs/heads/"))
@@ -1335,7 +1972,7 @@ func safeCloneURL(raw string) string {
 // 继续 fetch / 切分支 / 拉取，把 .git 删掉只会让现场更难查。
 func undoGitInit() string {
 	if err := os.RemoveAll(filepath.Join(rootDir, ".git")); err != nil {
-		log.Printf("撤销 git init 失败（%s）：%v", rootDir, err)
+		logInfof("撤销 git init 失败（%s）：%v", rootDir, err)
 		return "（注意：撤销 .git 失败，请手工检查该目录）"
 	}
 	return "（已撤销：删除刚创建的 .git，目录回到克隆前）"
@@ -1487,7 +2124,7 @@ func cloneIntoRoot(url, remote, branch string) cloneOutcome {
 		return fail(gitStatusForFailure(eerr, out), "检出 "+name+" 失败（目录里可能已有同名文件；.git 保留，可在 Git 菜单里继续处理）：", capGitOut(eerr))
 	}
 	isGitRepo = true
-	log.Printf("git clone: %s → %s（分支 %s，remote=%s）", url, rootDir, name, remote)
+	logInfof("git clone: %s → %s（分支 %s，remote=%s）", url, rootDir, name, remote)
 	return res
 }
 
@@ -1539,16 +2176,27 @@ func handleGitClone(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "当前目录下已经有一个 .git（可能上次操作中断，或在外部 git init 过），本接口不会覆盖它")
 		return
 	}
-	// 一次只允许一个克隆：进度状态是共享的，两个并发克隆会让界面显示出一锅粥的数字。
+	// 一次只允许一个 Git 操作：克隆的进度状态是共享的，两个并发操作会让界面显示出一锅粥的数字，
+	// git 自己也会为了 index.lock 打架。
+	if k, d, busy := activeGitWork(); busy {
+		writeErr(w, http.StatusConflict, fmt.Sprintf("已经有一个%s在跑（已用 %s），等它结束再克隆（现场见 /api/git/clone-status 与 /api/git/op-status）", opName(k), fmtDurGo(d)))
+		return
+	}
 	if !cloneProg.begin(cloneTimeout().Milliseconds()) {
 		writeErr(w, http.StatusConflict, "已经有一个克隆在跑（看 /api/git/clone-status），等它结束再试")
 		return
 	}
+	cloneStart := now()
 	res := cloneIntoRoot(url, remote, branch)
+	clonePhase := cloneProg.lastPhase() // 结束前取最后一步：界面上要能回答「它停在哪一步」
 	if res.ok() {
 		cloneProg.finish("")
+		remoteOps.record("clone", remote, res.branch, cloneStart, clonePhase, true, http.StatusOK, "", "")
 	} else {
 		cloneProg.finish(strings.TrimSpace(res.msg + " " + res.failure))
+		_, cat := gitFailure(capGitOut(res.failure), capGitOut(res.output))
+		remoteOps.record("clone", remote, res.branch, cloneStart, clonePhase, false, res.status, cat, tailOneLine(res.msg+" "+res.failure, 300))
+		logWarnf("[git] 克隆失败（%s / %d）：%s", cat, res.status, tailOneLine(res.msg+" "+res.failure, 400))
 	}
 	if !res.ok() {
 		if res.failure == "" {

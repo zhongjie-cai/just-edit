@@ -19,7 +19,6 @@ package main
 import (
 	"crypto/subtle"
 	"encoding/base64"
-	"log"
 	"net/http"
 	"os"
 	"strings"
@@ -65,7 +64,7 @@ func setupLogin(user, pass string) bool {
 	authUser, authPass = u, p
 	authEnabled = u != "" && p != ""
 	if (u == "") != (p == "") {
-		log.Printf("警告：登录用户名与口令只提供了其中一个（参数 -%s / -%s，或环境变量 %s / %s），登录未开启（需要两个都非空）",
+		logInfof("警告：登录用户名与口令只提供了其中一个（参数 -%s / -%s，或环境变量 %s / %s），登录未开启（需要两个都非空）",
 			flagLoginUser, flagLoginPass, envLoginUser, envLoginPass)
 	}
 	return authEnabled
@@ -145,8 +144,34 @@ func withAuth(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		// 登录失败一定留痕：只记来源、方法与路径，绝不记 Authorization 里的口令。
+		// （访问日志会把同一个请求标成非 2xx，这里补的是「谁在试」。）
+		who := "没带凭据"
+		if ok {
+			who = "用户名 " + logNameSafe(user)
+		}
+		logWarnf("[auth] 登录被拒：%s %s（来自 %s，%s）", r.Method, redactCred(r.URL.Path), clientIP(r), who)
 		requireLogin(w, r)
 	})
+}
+
+// logNameSafe 把用户名压成能安全写进日志的一小段：去掉控制字符（防日志注入）、限长。
+// 用户名本身不算秘密，但它的长度与内容来自对端，不能原样拼进日志。
+func logNameSafe(s string) string {
+	if s == "" {
+		return "（空）"
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			r = ' '
+		}
+		b.WriteRune(r)
+		if b.Len() >= 64 {
+			break
+		}
+	}
+	return b.String()
 }
 
 // handleAuthStatus 是前端开机第一问：这台服务器要不要登录。
