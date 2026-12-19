@@ -47,7 +47,7 @@ node e2e/run.cjs
 5. `Page.navigate` + 等 `Page.loadEventFired`，然后进「就绪」阶段（不算用例）：
    **等登录遮罩出现 → 页内装 fetch 凭据包装器 → 往 `#loginUser` / `#loginPass` 写值并对 `form#loginForm` 派发 `submit` → 轮询等遮罩 hidden、`#fileSelect` 填上、`#docTitle` 变成 `ch01.md`**。
    凭据只活在 `app.js` 的内存里（不写 storage），所以 `Page.reload` 之后必须重新登录一遍：`reloadApp()` = `reloadBare()` + `loginThroughUI()`，`loginThroughUI` 顺带重装包装器（刷新把它一起清了）。失败信息会带上当时的页内登录状态。
-6. 全程监听 `Runtime.exceptionThrown` 与 `Runtime.consoleAPICalled`（`type=error|warning`）：**出现即所在用例失败**，用例 18 再断言累计为 0。
+6. 全程监听 `Runtime.exceptionThrown` 与 `Runtime.consoleAPICalled`（`type=error|warning`）：**出现即所在用例失败**，用例 19 再断言累计为 0。
 7. 收尾：关掉 Network 观察 → 断开 WS → `Browser.close` → 需要时 `taskkill /T /F` 杀进程树 → 杀掉 just-edit 进程（用例 16 换口令重启后的那个 PID）→ 删临时目录（带重试）。
 
 
@@ -119,11 +119,12 @@ catch 顶成「加载失败: login required」；等下一次 frpc 轮询（6 �
   且服务器内存里没留下身份；填好保存 → `cred-status` 里 `identitySet:true` + name / email 正确；
   重开对话框会回填；**只给 email** 保存 → `name` 自动回退成刚登录的账户名（`nameSource:"account"`），再重开时回填的
   就是补出来的那一份；两个都留空保存 → 身份被清除 |
-| 18 | 全程 console error/warning 与未捕获异常累计为 0（400 / 401 / 405 / 409 / 502 这些响应只进浏览器网络日志，不产生 console 条目） |
+| 18 | Git 远端操作进度 + 「服务器日志 / 诊断」面板：这条钉的是**远端操作有现场 + 诊断面板读的是真日志**。前半走真接口——菜单里有 `data-act="git-diag"` 这一项（在「推送 (push)…」之后），点开后面板三块齐全（`#dgActive` / `#dgRecent` / `#dgLog`，宽版 `modal-wide`）：没操作时第一块写「没有正在进行的 Git 操作」；用例 17 那次失败克隆进了 recent 表（种类「克隆」· 最后一步「抓取远端」· `origin` · `fmtDur` 用时 · 「失败（network）」）；日志区读的是 `/api/logs` 的真行，行首只有一个服务器本地时间戳（不会出现 `at` 与正文自带戳拼成「一行两个时间戳」）、自动滚到底；每 2 秒按 `since=<上次 latest>&limit=500` **增量**刷（Network 侧看游标只前进），`#dgAuto` 取消后不再打 `/api/logs`、这一屏停在原地，勾回来立刻补一轮；**关掉模态后轮询必须停**（`openModal` 的 `onClose`）。后半用页内 `fetch` 桩把一次 504 timeout 的 push 压成 2.5 秒（夹具目录不是仓库、真 push 走不到 `remoteGitRun`，5 分钟上限也不能真等；桩只拦 `/api/git/{remotes,status,op-status,push}`，其余放行）：点「推送」后按钮变「推送中…」并 disabled、`#opProg` 显示「正在推送 (push) ｜ 已用 1 分 20 秒 ｜ 上限 5 分 0 秒」+ `当前步骤：push` + git 最新一行 + 「已经 9 秒 没有新输出」的点破 + 输出尾巴只留 8 行；POST 回来后再读一次现场，显示「本轮推送 (push) ｜ 停在：push ｜ 已用 5 秒 ｜ 上限 5 分 0 秒 ｜ 失败（timeout）」与 git 原话，错误行按 `category` 追加「调大 `JUST_EDIT_GIT_REMOTE_TIMEOUT` / 确认容器能否访问该 host」那句指引，同一行标题镜像进 `#status`；桩自己计数断 `/api/git/push` 只发一次、`op-status` 至少「基准 + 轮询 + 收尾」三发、收尾后不再多打 |
+| 19 | 全程 console error/warning 与未捕获异常累计为 0（400 / 401 / 405 / 409 / 502 这些响应只进浏览器网络日志，不产生 console 条目） |
 
 ## JS 覆盖率（顺带产出）
 
-跑完 18 条用例后会多出一张表：`static/js` 每个文件在**这轮真实操作**下被执行到的行占比，
+跑完 19 条用例后会多出一张表：`static/js` 每个文件在**这轮真实操作**下被执行到的行占比，
 数据来自 CDP 的 `Profiler.startPreciseCoverage` / `takePreciseCoverage`（不是 Coverage 域，
 无头 page target 不认 `Coverage.enable`）。要点：
 
@@ -133,9 +134,11 @@ catch 顶成「加载失败: login required」；等下一次 frpc 轮询（6 �
   `coverage-js-browser.json`（已 gitignore）。
 - 若同目录下有 `coverage-js.json`（先跑 `build.ps1 -Target jstest` 就会生成），表里会多一列「合计」，
   算法是任一层执行到过即算覆盖（合并后 `markdown.js` 与 `annotations.js` 都是 100%）。
-- 下限写在 `run.cjs` 顶部的 `JS_COV_FLOORS`（本机实测 app.js **70.01%** / annotations.js 93.58% / markdown.js 97.08%，
-  下限取 **64 / 90 / 95**：登录遮罩、登录表单、带空格用户名、auth-status 问询、Blob 导出、`requireLoginNow`、
+- 下限写在 `run.cjs` 顶部的 `JS_COV_FLOORS`（本机实测 app.js **81.62%** / annotations.js 93.58% / markdown.js 97.66%，
+  下限取 **76 / 90 / 95**：登录遮罩、登录表单、带空格用户名、auth-status 问询、Blob 导出、`requireLoginNow`、
   下载名两条退路、Git 克隆的菜单条件与失败回滚这些以前点不到的路径把 app.js 抬到 76.87%（下限随之 64 → 70），
+  远端操作的现场渲染（`opView` / `runGitOp` 的基准 + 轮询 + 收尾补读）与「服务器日志 / 诊断」面板
+  再抬到 81.62%（下限随之 72 → 76）；
   下限跟着抬才仍然有「用例被删掉就变红」的效力；
   annotations / markdown 的浏览器层没变化，不动）。不达标整条命令退出码非 0，CI 的 `e2e` job 会因此变红。
 - app.js 剩下没覆盖的三百七十行是 git 各弹窗、上传、frp 状态面板、上一个/下一个稿件这些没点到的路径，

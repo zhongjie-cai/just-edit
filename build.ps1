@@ -104,7 +104,7 @@ if (Want 'jstest') {
   }
   $env:NODE_V8_COVERAGE = 'coverage-js-raw'
   try {
-    Step 'node' @('--test', '--experimental-test-coverage', 'jsunit/markdown.test.cjs', 'jsunit/annotations.test.cjs')
+    Step 'node' @('--test', '--experimental-test-coverage', 'jsunit/markdown.test.cjs', 'jsunit/annotations.test.cjs', 'jsunit/app-gitops.test.cjs')
     if (-not $DryRun) { Step 'node' @('jsunit/coverage.cjs', 'coverage-js-raw', '--write') }
   } finally {
     Remove-Item Env:NODE_V8_COVERAGE -ErrorAction SilentlyContinue

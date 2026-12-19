@@ -289,7 +289,7 @@ button { cursor: pointer; }
 .modal-foot button:hover { border-color: var(--accent); color: var(--accent); }
 .modal-ok { background: var(--accent); color: var(--accent-ink); border-color: var(--accent) !important; }
 .modal-ok:hover { color: var(--accent-ink); opacity: .92; }
-.modal-msg { color: var(--danger); font-size: 13px; margin-top: 6px; min-height: 18px; }
+.modal-msg { color: var(--danger); font-size: 13px; margin-top: 6px; min-height: 18px; white-space: pre-wrap; }
 .modal-body .btn-line { font-size: 13px; padding: 6px 12px; min-height: 32px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--ink); cursor: pointer; }
 .modal-body .btn-line:hover { border-color: var(--accent); color: var(--accent); }
 .modal-body .ann-quote { margin-bottom: 8px; }
@@ -378,3 +378,48 @@ pre.git-out {
   background: var(--panel-2); color: var(--ink); border: 1px solid var(--line); border-radius: 6px;
   padding: 10px 12px; margin: 0; max-height: 340px; overflow: auto;
 }
+
+/* 远端操作（push / fetch / pull / 测试登录）的进度区：
+   整块复用上面 gc-* 的配色与字号（那里是为克隆建的），只是不画百分比条 ——
+   这几种操作 git 不给百分比，画一条假在动的进度条比不画更误导人。 */
+
+/* 诊断面板：现场 + recent 表 + 日志尾巴。宽度另给一档：
+   recent 表有六列，520px 会把 git 原话挤成一列竖字，等于没有这一列。 */
+.modal-wide { width: 880px; }
+.diag-sec {
+  display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap;
+  font-size: 13px; font-weight: 600; color: var(--ink); margin: 14px 0 6px;
+}
+.diag-meta { font-size: 11px; font-weight: 400; color: var(--muted); font-variant-numeric: tabular-nums; }
+/* 复选框写在标题行里：.modal-body label 的 display:block 特异性更高，
+   所以这里也得带上 .modal-body 前缀，否则这个 label 会自己占一行、还多 12px 下边距。 */
+.modal-body label.diag-auto {
+  display: inline-flex; align-items: center; gap: 5px; margin: 0; padding: 3px 2px; cursor: pointer;
+  font-size: 12px; font-weight: 400; color: var(--ink-soft);
+}
+/* 原生复选框只有 13px，NAS 上拿手指点不中；整条 label 也是点击区（包着 input），
+   input 本身再抬到 15px，肉眼也看得清它勾没勾。 */
+.modal-body label.diag-auto input[type=checkbox] { width: 15px; height: 15px; margin: 0; cursor: pointer; }
+.diag-recent { max-height: 250px; overflow: auto; }
+/* 七列在手机上会被压成一列竖字。给个下限：窄屏时这一块自己横向滚，
+   而不是把「git 最后说了什么」挤没了 —— 那一列才是排查时最要的。 */
+/* table-layout:fixed 是必要的：默认 auto 布局会把整列宽度让给最长的那格（git 原话里一条长 URL），
+   结果实测把「操作」「用时」挤成一个字宽、中文竖排。这里写死前六列，剩下的宽度全给最后一列。 */
+.diag-table { font-size: 12px; min-width: 690px; table-layout: fixed; }
+.diag-table th, .diag-table td { padding: 4px 7px; vertical-align: top; word-break: break-word; }
+.diag-table th:nth-child(1) { width: 74px; }   /* 时间 */
+.diag-table th:nth-child(2) { width: 62px; }   /* 操作 */
+.diag-table th:nth-child(3) { width: 92px; }   /* 最后一步 */
+.diag-table th:nth-child(4) { width: 132px; }  /* 远端 / 分支 */
+.diag-table th:nth-child(5) { width: 68px; }   /* 用时 */
+.diag-table th:nth-child(6) { width: 110px; }  /* 结果（含分类） */
+.diag-at, .diag-dur, .diag-phase { white-space: nowrap; color: var(--muted); font-variant-numeric: tabular-nums; }
+.diag-brief { word-break: break-word; color: var(--ink-soft); }
+/* 成功 / 失败用 --ok 与 --danger：两套主题下这两个色都是按「能压过底色」挑的，不再另调 */
+.diag-ok { color: var(--ok); white-space: nowrap; }
+.diag-bad { color: var(--danger); white-space: nowrap; }
+.diag-empty {
+  font-size: 12px; color: var(--muted); padding: 8px 10px;
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px;
+}
+pre.diag-log { max-height: 320px; }

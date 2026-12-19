@@ -253,7 +253,11 @@
         throw e;
       }
       if (!res.ok) return res.json().catch(function () { return {}; }).then(function (b) {
-        throw new Error((b && b.error) || ('HTTP ' + res.status));
+        var err = new Error((b && b.error) || ('HTTP ' + res.status));
+        // category 也带上：git 远端操作的正文往往是 git 原话，光看它不知道该干什么，
+        // 要按分类补一句「下一步怎么办」（见 gitHint）。
+        if (b && b.category) err.category = b.category;
+        throw err;
       });
       return res;
     });
@@ -821,7 +825,9 @@
   function mval(root, sel) { var el = root.querySelector(sel); return el ? el.value : ''; }
   function msg(root, sel, text) { var el = root.querySelector(sel); if (el) el.textContent = text; }
 
-  function openModal(title, bodyHtml, onOk, okText) {
+  // onClose：模态关掉时要停掉的东西（诊断面板的日志轮询就是靠它收尾）。
+  // 不传就跟以前一样，什么也不多做。
+  function openModal(title, bodyHtml, onOk, okText, onClose) {
     var root = $('modalRoot');
     root.innerHTML =
       '<div class="modal-mask"><div class="modal">' +
@@ -831,7 +837,11 @@
       '<button class="modal-ok" type="button">' + esc(okText || '确定') + '</button></div>' +
       '</div></div>';
     var mask = root.querySelector('.modal-mask');
-    function close() { root.innerHTML = ''; }
+    function close() {
+      // 先跑 onClose 再拆 DOM：回调里要读的就是这几个节点（比如停定时器前看一眼复选框）。
+      if (onClose) onClose();
+      root.innerHTML = '';
+    }
     root.querySelector('.modal-x').onclick = close;
     root.querySelector('.modal-cancel').onclick = close;
     mask.addEventListener('click', function (e) { if (e.target === mask) close(); });
@@ -1009,6 +1019,7 @@
         '<div class="modal-row"><label class="grow">测试远端<select id="gaRemote">' + remoteOptions(remotes) + '</select></label>' +
         '<button type="button" id="gaTest">测试登录</button>' +
         '<button type="button" id="gaClear">清除凭据</button></div>' +
+        opProgHtml() +
         '<div id="gaMsg" class="modal-msg"></div>';
       openModal('Git 登录（凭据）', html, function (root, close) {
         var user = mval(root, '#gaUser').trim();
@@ -1030,19 +1041,23 @@
       if (test) test.onclick = function () {
         var remote = mval(document, '#gaRemote');
         if (!remote) { msg(document, '#gaMsg', '没有可测试的远端（该仓库未配置 git remote）'); return; }
-        test.disabled = true; test.textContent = '测试中…';
+        test.disabled = true; test.textContent = '探测中…';
         msg(document, '#gaMsg', '');
-        api('/api/git/ls-remote', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ remote: remote })
-        }).then(function (r) { return r.json(); }).then(function (d) {
-          var list = d.branches || [];
-          var note = document.getElementById('gaNote');
-          if (note) note.innerHTML = '登录成功：远端 <b>' + esc(remote) + '</b> 上有 ' + list.length + ' 个分支：' +
-            esc(list.slice(0, 8).join(', ')) + (list.length > 8 ? ' …' : '');
-          setStatus('凭据可用（' + remote + '）');
-        }).catch(function (e) { msg(document, '#gaMsg', '登录失败：' + e.message); })
-          .then(function () { test.disabled = false; test.textContent = '测试登录'; });
+        resetOpProgress(document);
+        // 走同一套进度轮询：ls-remote 也是走网络的 git 命令，凭据不对 / 网络不通时
+        // 「转圈 + 一句失败」和推送一样定位不了问题。
+        runGitOp('ls-remote', '/api/git/ls-remote', { remote: remote }).then(function (r) {
+          if (r.ok) {
+            var list = r.body.branches || [];
+            var note = document.getElementById('gaNote');
+            if (note) note.innerHTML = '登录成功：远端 <b>' + esc(remote) + '</b> 上有 ' + list.length + ' 个分支：' +
+              esc(list.slice(0, 8).join(', ')) + (list.length > 8 ? ' …' : '');
+            setStatus('凭据可用（' + remote + '）');
+          } else {
+            msg(document, '#gaMsg', '登录失败：' + gitErrText(r));
+          }
+          test.disabled = false; test.textContent = '测试登录';
+        });
       };
 
       var clear = document.getElementById('gaClear');
@@ -1221,20 +1236,196 @@
     pollCloneStatus(); // 打开时先取一次：上一轮失败留下的现场能看到，也顺手校准 attempt 基准
   }
 
+  // ---------- 远端操作（push / fetch / pull / 测试登录）的进度 ----------
+  // 后端每跑一条走网络的 git 命令，都会把现场（哪条命令、哪一步、最后一行输出、多久没新东西、
+  // 已用/上限）记在 GET /api/git/op-status 上，这里每 800ms 取一次，跟克隆那套同一个路子。
+  // 为什么非做不可：容器里点「推送」之后，请求可以闷着跑满 5 分钟再回 504，
+  // 界面上一路只有「正在推送…」四个字 —— 用户既不知道卡在哪一步，也不知道还要不要等下去。
+  var OP_POLL_MS = 800;
+  var SILENT_MS = 8000; // 超过这个数没有新输出就明说：八成是网络到不了远端
+  var opPoll = null;    // setInterval 句柄
+  var opBase = 0;       // 发起前 recent.length 的基准：用它认出「recent 里那条是不是我刚点的这次」
+  var opKind = '';      // 本轮发起的操作种类（push / fetch / pull / ls-remote）
+  var opCapMs = 0;      // 轮询时看到过的上限：recent 条目里没有这个字段，收尾显示时要借用
+
+  var OP_LABEL = { push: '推送', fetch: '抓取', pull: '拉取', 'ls-remote': '探测远端', clone: '克隆' };
+
+  function stopOpPoll() {
+    if (opPoll) { clearInterval(opPoll); opPoll = null; }
+  }
+
+  // opView：把一份 op-status 快照折成界面上要显示的那几行；返回 null 表示「这份快照里没有本轮的东西」，
+  // 界面上一个字都不改。这道闸是关键：上一轮失败留下的现场会一直躺在 recent 里，
+  // 不认基准与种类的话，本轮哪怕在服务端校验阶段就被 400 拒了（一次 git 都没跑），
+  // 界面上也会把上一轮的输出当本轮显示出来 —— 那比什么都不显示更糟。
+  function opView(snap, base, kind, capMs) {
+    if (!snap || !kind) return null;
+    var label = OP_LABEL[kind] || kind;
+    var a = snap.active;
+    if (a && a.kind === kind) {
+      var head = '正在' + label + ' (' + kind + ')' + ' ｜ 已用 ' + fmtDur(a.elapsedMs) +
+        (a.timeoutMs ? ' ｜ 上限 ' + fmtDur(a.timeoutMs) : ' ｜ 不限时');
+      var line = a.line || '（git 还没输出）';
+      // 光有「已用 3 分」看不出是在动还是卡住，所以「多久没新东西」单独说一句
+      if (a.sinceLineMs > SILENT_MS) {
+        line += '（已经 ' + fmtDur(a.sinceLineMs) + ' 没有新输出 —— 很可能是网络到不了远端）';
+      }
+      return {
+        running: true, head: head, capMs: a.timeoutMs || 0,
+        step: '当前步骤：' + (a.phase || kind), line: line,
+        log: (a.log || []).slice(-8).join('\n')
+      };
+    }
+    // 已经结束的那次：只认本轮基准之后、种类相符的条目（别人的克隆不算本轮）
+    var recent = snap.recent || [];
+    var mine = null;
+    for (var i = recent.length - 1; i >= base; i--) {
+      if (recent[i] && recent[i].kind === kind) { mine = recent[i]; break; }
+    }
+    if (!mine) return null;
+    // phase 由后端写进历史条目（克隆那次也有）：现场（active）收了之后，「停在哪一步」就只剩这一份。
+    // 标题行里只在失败那次带「停在：」—— 成功的那次没必要问停在哪，说了反而像出过事。
+    return {
+      running: false,
+      head: '本轮' + label + ' (' + kind + ')' +
+        (!mine.ok && mine.phase ? ' ｜ 停在：' + mine.phase : '') +
+        ' ｜ 已用 ' + fmtDur(mine.durationMs) +
+        (capMs ? ' ｜ 上限 ' + fmtDur(capMs) : '') +
+        (mine.ok ? ' ｜ 成功' : ' ｜ 失败' + (mine.category ? '（' + mine.category + '）' : '')),
+      capMs: 0,
+      // brief 是 git 最后那一行：一两秒就失败的操作，「停在哪一步 + git 说了什么」全靠这两样
+      step: '最后步骤：' + (mine.phase || mine.kind || kind),
+      line: mine.brief || '（git 没有输出）', log: ''
+    };
+  }
+
+  function renderOpProgress(snap) {
+    var v = opView(snap, opBase, opKind, opCapMs);
+    if (!v) return;
+    if (v.capMs) opCapMs = v.capMs; // 上限只有现场里有，记下来给收尾那次用
+    setStatus(v.head); // 对话框被关掉也继续镜像：关掉不等于不想看进度，往往只是想先干点别的
+    var box = document.getElementById('opProg');
+    if (!box) return; // 对话框已关：只留状态栏那份
+    box.hidden = false;
+    var set = function (id, text) { var n = document.getElementById(id); if (n) n.textContent = text; };
+    set('opHead', v.head);
+    set('opStep', v.step);
+    set('opLine', v.line);
+    var log = document.getElementById('opLog');
+    if (log) {
+      log.textContent = v.log;
+      log.hidden = !v.log;
+      if (v.log) log.scrollTop = log.scrollHeight;
+    }
+  }
+
+  function pollOpStatus() {
+    return api('/api/git/op-status').then(function (r) { return r.json(); })
+      .then(renderOpProgress)
+      .catch(function () { /* 轮询本身失败不打扰用户：POST 那条才是结论 */ });
+  }
+
+  // 进度区：复用对话框里 gc-prog / gc-head / gc-line / gc-log 那套配色与字号，
+  // 只是没有百分比条 —— 后端对 push / fetch / pull 拿不到 git 的百分比，画一条假进度比不画更坏。
+  function opProgHtml() {
+    return '<div id="opProg" class="gc-prog" hidden>' +
+      '<div class="gc-head" id="opHead"></div>' +
+      '<div class="gc-prog-head"><span id="opStep"></span></div>' +
+      '<div class="gc-line" id="opLine"></div>' +
+      '<pre class="gc-log" id="opLog" hidden></pre>' +
+      '</div>';
+  }
+
+  function resetOpProgress(root) {
+    var box = root.querySelector('#opProg');
+    if (!box) return;
+    box.hidden = true;
+    ['opHead', 'opStep', 'opLine'].forEach(function (id) {
+      var n = root.querySelector('#' + id);
+      if (n) n.textContent = '';
+    });
+    var log = root.querySelector('#opLog');
+    if (log) { log.textContent = ''; log.hidden = true; }
+  }
+
+  // category → 一句「下一步怎么办」。后端已经把 git 的原话分类好了，但用户要的不是原话，
+  // 是「我该改哪个设置 / 该先做什么」。没见过的分类不给提示（宁可不多说，也别瞎指路）。
+  var GIT_HINT = {
+    timeout: '跑满了上限被中止：多半是容器到不了这个远端（GitHub 在部分网络下会这样）。' +
+      '可以调大服务器环境变量 JUST_EDIT_GIT_REMOTE_TIMEOUT（如 30m），或先确认容器能否访问该 host。',
+    busy: '已经有另一个 Git 操作在跑，等它结束再试。',
+    auth: '凭据不对或没配对这个 host：先「Git 登录」，注意 GitHub 已不支持密码，要用 token。',
+    network: '连不上远端或中途断开：检查容器网络 / DNS / 代理。',
+    conflict: '远端拒绝或本地有冲突：通常需要先 fetch/pull 再推。',
+    'ref-missing': '远端上没有这个分支或引用：核对分支名（留空 = 当前分支），必要时先推一次建立它。',
+    identity: '服务器里没有提交身份：点 Git 菜单里的「提交身份…」填 user.name / user.email。'
+  };
+
+  function gitHint(category) { return GIT_HINT[category] || ''; }
+
+  // 失败文案：正文 + 分类指引（分两行，.modal-msg 允许换行）
+  function gitErrText(f) {
+    var t = (f && f.message) || '请求失败';
+    var hint = gitHint(f && f.category);
+    return hint ? t + '\n→ ' + hint : t;
+  }
+
+  // 一次远端操作的完整跑法：记 recent 基准 → 挂轮询 → POST → 收尾再读一次现场。
+  // 收尾那次读不能省：一两秒就失败的操作落不进 800ms 的轮询周期，
+  // 可「停在哪一步、git 说了什么」恰恰是这种失败里用户唯一能拿来自救的信息。
+  // 返回 { ok, body } 或 { ok:false, message, category }，调用方只管显示，不必碰定时器。
+  function runGitOp(kind, url, body) {
+    opKind = kind;
+    opCapMs = 0;
+    var settle = function () { stopOpPoll(); return pollOpStatus(); };
+    return api('/api/git/op-status').then(function (r) { return r.json(); }).then(function (s0) {
+      opBase = ((s0 && s0.recent) || []).length;
+      opPoll = setInterval(pollOpStatus, OP_POLL_MS);
+      return api(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    }).then(function (r) { return r.json(); })
+      .then(function (d) {
+        return settle().then(function () { return { ok: true, body: d || {} }; });
+      })
+      .catch(function (e) {
+        return settle().then(function () {
+          return { ok: false, message: (e && e.message) || String(e), category: (e && e.category) || '' };
+        });
+      });
+  }
+
+  // 进行中把确定按钮按下去：既防连点两次（后端会回 409 busy，但那条文案对用户是噪声），
+  // 也让「点了没动静」变成「按钮写着推送中…」—— 本次报障的一半就是「完全没反应」。
+  function armOpButton(root, text) {
+    var ok = root.querySelector('.modal-ok');
+    if (!ok) return null;
+    ok.disabled = true;
+    ok.textContent = text;
+    return ok;
+  }
+
   function openFetch() {
     loadGitRemotes(function (remotes) {
       if (!remotes.length) { setStatus('该仓库没有配置远端 (git remote)'); return; }
       var html = credHintHtml() +
         '<label>远端<select id="ftRemote">' + remoteOptions(remotes) + '</select></label>' +
         '<label class="chk"><input type="checkbox" id="ftPrune"> 同时清理已删除的远端分支 (--prune)</label>' +
+        opProgHtml() +
         '<div id="ftMsg" class="modal-msg"></div>';
       openModal('抓取 (git fetch)', html, function (root, close) {
         var body = { remote: mval(root, '#ftRemote'), prune: root.querySelector('#ftPrune').checked };
-        setStatus('正在抓取…');
-        api('/api/git/fetch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
-          .then(function (r) { return r.json(); })
-          .then(function (d) { close(); setStatus('已抓取'); showGitResult('git fetch 输出', d.output); })
-          .catch(function (e) { msg(root, '#ftMsg', e.message); });
+        var ok = armOpButton(root, '抓取中…');
+        msg(root, '#ftMsg', '');
+        resetOpProgress(root);
+        runGitOp('fetch', '/api/git/fetch', body).then(function (r) {
+          if (r.ok) {
+            close();
+            setStatus('已抓取');
+            showGitResult('git fetch 输出', r.body.output);
+            return;
+          }
+          msg(root, '#ftMsg', gitErrText(r));
+          if (ok) { ok.disabled = false; ok.textContent = '抓取'; }
+        });
       }, '抓取');
     });
   }
@@ -1247,19 +1438,25 @@
         '<label>分支（留空 = 该远端的默认分支）<input type="text" id="plBranch" placeholder="如 main"></label>' +
         '<label class="chk"><input type="checkbox" id="plRebase"> 以 rebase 方式拉取 (git pull --rebase)</label>' +
         '<div class="modal-note">拉取会改写稿件文件；若编辑器里有未保存内容，请先保存。</div>' +
+        opProgHtml() +
         '<div id="plMsg" class="modal-msg"></div>';
       openModal('拉取 (git pull)', html, function (root, close) {
         if (state.dirty && !confirm('当前稿件有未保存改动，拉取后会被覆盖，继续？')) return;
         var body = { remote: mval(root, '#plRemote'), branch: mval(root, '#plBranch').trim(), rebase: root.querySelector('#plRebase').checked };
-        setStatus('正在拉取…');
-        api('/api/git/pull', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
-          .then(function (r) { return r.json(); })
-          .then(function (d) {
-            close(); setStatus('已拉取');
-            showGitResult('git pull 输出', d.output);
+        var ok = armOpButton(root, '拉取中…');
+        msg(root, '#plMsg', '');
+        resetOpProgress(root);
+        runGitOp('pull', '/api/git/pull', body).then(function (r) {
+          if (r.ok) {
+            close();
+            setStatus('已拉取');
+            showGitResult('git pull 输出', r.body.output);
             loadFileList().then(function () { if (state.path) loadFile(state.path); });
-          })
-          .catch(function (e) { msg(root, '#plMsg', e.message); });
+            return;
+          }
+          msg(root, '#plMsg', gitErrText(r));
+          if (ok) { ok.disabled = false; ok.textContent = '拉取'; }
+        });
       }, '拉取');
     });
   }
@@ -1276,16 +1473,173 @@
         '<label>远端<select id="psRemote">' + remoteOptions(remotes) + '</select></label>' +
         '<label>分支（留空 = 当前分支）<input type="text" id="psBranch" placeholder="' + esc(st.branch || '当前分支') + '"></label>' +
         '<label class="chk"><input type="checkbox" id="psUp"> 建立上游跟踪 (--set-upstream)</label>' +
+        opProgHtml() +
         '<div id="psMsg" class="modal-msg"></div>';
       openModal('推送 (git push)', html, function (root, close) {
         var body = { remote: mval(root, '#psRemote'), branch: mval(root, '#psBranch').trim(), setUpstream: root.querySelector('#psUp').checked };
-        setStatus('正在推送…');
-        api('/api/git/push', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
-          .then(function (r) { return r.json(); })
-          .then(function (d) { close(); setStatus('已推送'); showGitResult('git push 输出', d.output); })
-          .catch(function (e) { msg(root, '#psMsg', e.message); });
+        var ok = armOpButton(root, '推送中…');
+        msg(root, '#psMsg', '');
+        resetOpProgress(root);
+        runGitOp('push', '/api/git/push', body).then(function (r) {
+          if (r.ok) {
+            close();
+            setStatus('已推送');
+            showGitResult('git push 输出', r.body.output);
+            return;
+          }
+          msg(root, '#psMsg', gitErrText(r));
+          if (ok) { ok.disabled = false; ok.textContent = '推送'; }
+        });
       }, '推送');
     }).catch(function (e) { setStatus(e.message); });
+  }
+
+  // ---------- 服务器日志 / 诊断 ----------
+  // 「点了推送页面没反应」这类问题，光看界面回答不了：得看到服务器那侧有没有操作在跑、
+  // 上一次远端操作停在哪一步、以及日志里 [git] 那几行。三块放一个模态里 ——
+  // 不用进容器，也不用 docker logs。
+  var DG_POLL_MS = 2000; // 日志增量刷新的节奏；服务端把 /api/logs 算「轮询路径」，不会为它写访问日志，所以这么刷不脏日志
+  var DG_FIRST = 200;    // 打开时先取最近这么多行
+  var DG_STEP = 500;     // 之后按游标增量取（服务端 limit 的上限也是 500）
+  var DG_KEEP = 400;     // 界面上最多留这么多行，再多就从头上裁掉
+  var diagPoll = null;   // 刷新定时器
+  var diagSince = 0;     // /api/logs 的游标：只要 seq 比它新的行
+  var diagLines = [];    // 已经显示在 <pre> 里的行
+
+  function stopDiagPoll() { if (diagPoll) { clearInterval(diagPoll); diagPoll = null; } }
+
+  function clipText(s, n) {
+    s = String(s == null ? '' : s);
+    return s.length > n ? s.slice(0, n) + '…' : s;
+  }
+
+  // fmtAt：后端给的是 RFC3339（UTC），界面按本机时区显示 时:分:秒 —— 要跟 docker logs 对齐时，
+  // 容器与浏览器常常不在一个时区，这里刻意只显示时分秒，把「差几小时」这种干扰挡在门外。
+  function fmtAt(iso) {
+    if (iso == null || iso === '') return ''; // new Date(null) 是 1970 年，会显示成莫名其妙的一个时刻
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return String(iso); // 认不出来就原样给出去，别把信息抹成空白
+    var p2 = function (n) { return (n < 10 ? '0' : '') + n; };
+    return p2(d.getHours()) + ':' + p2(d.getMinutes()) + ':' + p2(d.getSeconds());
+  }
+
+  // 当前在跑的那次操作（含克隆，它的现场另在 clone-status，但 op-status 会带 cloneActive）。
+  function diagActiveText(snap) {
+    var a = snap && snap.active;
+    if (a) {
+      var label = OP_LABEL[a.kind] || a.kind || '操作';
+      var t = '正在' + label + ' (' + (a.kind || '?') + ')：远端 ' + (a.remote || '—') +
+        (a.branch ? ' 分支 ' + a.branch : '') +
+        ' ｜ 步骤 ' + (a.phase || a.kind || '?') +
+        ' ｜ 已用 ' + fmtDur(a.elapsedMs) +
+        (a.timeoutMs ? ' ｜ 上限 ' + fmtDur(a.timeoutMs) : ' ｜ 不限时') +
+        ' ｜ ' + (a.line || '（git 还没输出）');
+      if (a.sinceLineMs > SILENT_MS) {
+        t += '（已经 ' + fmtDur(a.sinceLineMs) + ' 没有新输出 —— 很可能是网络到不了远端）';
+      }
+      return t;
+    }
+    if (snap && snap.cloneActive) return '正在克隆（已用 ' + fmtDur(snap.cloneElapsedMs) + '）';
+    return '没有正在进行的 Git 操作';
+  }
+
+  // recent 是时间正序（最新在末尾），界面上倒过来：排查时要先看到刚发生的那一次。
+  // 这里拼 HTML，所有字段一律 esc()：brief 是 git 的原话，什么都有可能。
+  function diagRecentHtml(recent) {
+    var list = (recent || []).slice().reverse();
+    if (!list.length) {
+      return '<div class="diag-empty">还没有 Git 远端操作记录：跑一次推送 / 抓取 / 拉取 / 测试登录，这里就有了。</div>';
+    }
+    var rows = list.map(function (m) {
+      var who = esc((m && m.remote) || '—') + (m && m.branch ? ' / ' + esc(m.branch) : '');
+      var res = (m && m.ok) ? '成功' : '失败' + (m && m.category ? '（' + esc(m.category) + '）' : '');
+      return '<tr>' +
+        '<td class="diag-at">' + esc(fmtAt(m && m.startedAt)) + '</td>' +
+        '<td>' + esc(OP_LABEL[(m && m.kind) || ''] || (m && m.kind) || '?') + '</td>' +
+        '<td class="diag-phase">' + esc((m && m.phase) || '—') + '</td>' +
+        '<td>' + who + '</td>' +
+        '<td class="diag-dur">' + esc(fmtDur(m && m.durationMs)) + '</td>' +
+        '<td class="' + (m && m.ok ? 'diag-ok' : 'diag-bad') + '">' + res + '</td>' +
+        '<td class="diag-brief">' + esc(clipText(m && m.brief, 160)) + '</td>' +
+        '</tr>';
+    }).join('');
+    return '<table class="git-table diag-table"><thead><tr>' +
+      '<th>时间</th><th>操作</th><th>最后一步</th><th>远端 / 分支</th><th>用时</th><th>结果</th>' +
+      '<th>git 最后说了什么</th>' +
+      '</tr></thead><tbody>' + rows + '</tbody></table>';
+  }
+
+  // 一轮日志行怎么显示：text 里往往已经带着 std log 自己的时间戳
+  // （形如 "2026/12/19 14:49:23.193101 [git] …"，而且与 docker logs 里那一份一字不差）。
+  // 再把 ring 的 at 拼在前面会变成「一行两个时间戳、还差一个时区」，用户只会先问「哪个才是真的」。
+  // 所以：行首已有时间戳就原样显示（能直接对 docker logs），没有才补 at。
+  function logRowText(at, text) {
+    at = at == null ? '' : String(at);
+    text = text == null ? '' : String(text);
+    if (!at) return text;
+    if (/^\d{4}[\/-]\d{2}[\/-]\d{2}[ T]\d{2}:\d{2}(:\d{2})?([.,]\d+)?\s/.test(text)) return text;
+    return at + '  ' + text;
+  }
+
+  // 一轮刷新：现场 + recent + 日志增量。读不到就保持上一屏 ——
+  // 诊断面板自己出毛病时，把已有的信息擦掉是最坏的结果。
+  function refreshDiag() {
+    if (!document.getElementById('dgRecent')) { stopDiagPoll(); return; } // 模态已被顶掉 / 关掉：定时器顺手停
+    var auto = document.getElementById('dgAuto');
+    if (auto && !auto.checked) return; // 暂停自动刷新：让这一屏停在原地，方便逐行看
+    api('/api/git/op-status').then(function (r) { return r.json(); }).then(function (snap) {
+      var a = document.getElementById('dgActive');
+      if (a) a.textContent = diagActiveText(snap);
+      var t = document.getElementById('dgRecent');
+      if (t) t.innerHTML = diagRecentHtml(snap && snap.recent);
+      var rm = document.getElementById('dgRecentMeta');
+      if (rm) rm.textContent = '最多 20 次 · 最新在最上';
+    }).catch(function () {});
+    var url = '/api/logs?since=' + diagSince + '&limit=' + (diagLines.length ? DG_STEP : DG_FIRST);
+    api(url).then(function (r) { return r.json(); }).then(function (d) {
+      var lines = (d && d.lines) || [];
+      for (var i = 0; i < lines.length; i++) {
+        diagLines.push(logRowText(lines[i] && lines[i].at, lines[i] && lines[i].text));
+      }
+      if (diagLines.length > DG_KEEP) diagLines = diagLines.slice(diagLines.length - DG_KEEP);
+      if (d && typeof d.latest === 'number') diagSince = d.latest; // 游标推进到 latest：下一轮只拿新增的
+      var pre = document.getElementById('dgLog');
+      if (pre) {
+        pre.textContent = diagLines.join('\n') || '（日志为空：日志级别可能比 info 还高，或者还没有请求进来过）';
+        pre.scrollTop = pre.scrollHeight; // 日志往下长，停在底部才看得到最新一行
+      }
+      var m = document.getElementById('dgLogMeta');
+      if (m) {
+        m.textContent = '级别 ' + ((d && d.level) || '?') + ' · 服务器留最近 ' + ((d && d.kept) || '?') +
+          ' 行 · 这里显示 ' + diagLines.length + ' 行 · 时间戳与 docker logs 同口径（服务器本地时间）';
+      }
+    }).catch(function () {});
+  }
+
+  function openDiag() {
+    stopDiagPoll(); // 上一轮的定时器（比如面板还开着又从菜单点了一次）先停掉，别叠着刷
+    diagSince = 0;
+    diagLines = [];
+    var html =
+      '<div class="modal-note">服务器这侧看到了什么：<b>不用进容器、不用 docker logs</b>。' +
+      '推送 / 拉取没反应时，先看第一块有没有操作在跑，再看第二块上一次是什么分类，' +
+      '最后在第三块找 <code>[git]</code> 开头的行（里面写了目标 host、带没带凭据、上限多久）。</div>' +
+      '<div class="diag-sec">当前在跑的 Git 操作</div>' +
+      '<div class="gc-prog" id="dgActive">（正在读取…）</div>' +
+      '<div class="diag-sec">最近 Git 远端操作<span class="diag-meta" id="dgRecentMeta"></span></div>' +
+      '<div class="diag-recent" id="dgRecent"></div>' +
+      '<div class="diag-sec">服务器最近日志' +
+      '<label class="chk diag-auto"><input type="checkbox" id="dgAuto" checked> 自动刷新</label>' +
+      '<span class="diag-meta" id="dgLogMeta"></span></div>' +
+      '<pre class="git-out diag-log" id="dgLog">（正在读取…）</pre>';
+    // onClose：关掉模态必须停掉日志轮询，否则界面没了它还在背后每 2 秒打一次接口。
+    openModal('服务器日志 / 诊断', html, null, '关闭', stopDiagPoll);
+    var wide = document.querySelector('.modal');
+    if (wide) wide.classList.add('modal-wide'); // 默认 520px 装不下 recent 表，会把 brief 挤成一列竖字
+    var auto = document.getElementById('dgAuto');
+    if (auto) auto.onchange = function () { refreshDiag(); }; // 勾回来立刻补一轮，不用干等下一个 2 秒
+    refreshDiag();
+    diagPoll = setInterval(refreshDiag, DG_POLL_MS);
   }
 
   function dispatch(act) {
@@ -1306,6 +1660,7 @@
       case 'git-fetch': openFetch(); break;
       case 'git-pull': openPull(); break;
       case 'git-push': openPush(); break;
+      case 'git-diag': openDiag(); break;
     }
   }
 
@@ -1519,6 +1874,23 @@
       if (first) loadFile(first.value);
     });
   }
+
+  // 挂在 window 上的只读把手：jsunit 那一层（jsunit/app-gitops.test.cjs）只测这几个不碰 DOM 的纯函数。
+  // 判定「这份现场算不算本轮」「这个分类该补哪句指引」「recent 表怎么拼」都在这儿，
+  // 它们最容易写错，也最容易在改文案时被改坏；要真 DOM 才能验的行为一概交给 e2e 的真浏览器。
+  window.JE = {
+    fmtDur: fmtDur,
+    opView: opView,          // 一次 op-status 快照 → 界面上要显示的那几行（null = 与本轮无关）
+    gitHint: gitHint,        // category → 一句「下一步怎么办」
+    gitErrText: gitErrText,  // 失败正文 + 指引
+    clipText: clipText,
+    fmtAt: fmtAt,
+    diagActiveText: diagActiveText,  // 诊断面板第一块
+    diagRecentHtml: diagRecentHtml,  // 诊断面板第二块（已按字段 esc）
+    logRowText: logRowText,          // 诊断面板第三块：一行日志怎么落进 <pre>
+    labels: OP_LABEL,
+    silentMs: SILENT_MS
+  };
 
   document.addEventListener('DOMContentLoaded', init);
 })();

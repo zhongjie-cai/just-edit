@@ -4,7 +4,7 @@
 // 零第三方依赖：只用 Node 内置模块 + Node >= 21 的内置 WebSocket，直接说 Chrome DevTools Protocol。
 // 流程：go build 出被测二进制 → 起 just-edit（临时稿件目录 + 空闲端口 + 开启登录的两个环境变量）
 // → 起 headless Chrome/Edge → 连 page target 的 CDP → 在「就绪」阶段走真实登录表单解锁界面
-// → 跑 17 个用例（每条独立 PASS/FAIL；其中一条会在中途把服务按原端口换口令重启）→ 收尾杀进程、删临时目录。
+// → 跑 19 个用例（每条独立 PASS/FAIL；其中一条会在中途把服务按原端口换口令重启）→ 收尾杀进程、删临时目录。
 //
 // 任何一条 FAIL 就退出码非 0。等待一律「轮询条件 + 超时」，超时给明确失败信息。
 
@@ -81,15 +81,18 @@ let netOn = false;
 let serverStopping = false; // 用例 16 主动重启服务时，别把「进程退出」记成提前退出
 
 // JS_COV_FLOORS：浏览器层的行覆盖率下限（口径与 jsunit/coverage.cjs 一致：只统计有内容的行）。
-// 本机实测（登录整链 + 凭据轮换 + 导出下载名两条退路 + Git 克隆菜单/失败回滚/克隆进度轮询 + 提交身份，18 条）：
-//   app.js 78.29%、annotations.js 93.58%、markdown.js 97.08%。
-// 下限按「实测往下留 4~7 个点」取：app.js 64 → 70 → 72（上一轮加克隆对话框与撤销、这一轮加
-// 进度区渲染 / 状态轮询 / attempt 校准这些以前点不到的路径；下限跟着抬才有「用例被删就变红」的效力）；
+// 本机实测（登录整链 + 凭据轮换 + 导出下载名两条退路 + Git 克隆菜单/失败回滚/克隆进度轮询 + 提交身份 +
+// 远端操作进度区与「服务器日志 / 诊断」面板，19 条）：
+//   app.js 81.62%、annotations.js 93.58%、markdown.js 97.66%。
+// 下限按「实测往下留 4~7 个点」取：app.js 64 → 70 → 72 → 76（这一轮加了远端操作的现场渲染、
+// op-status 轮询 / 收尾补读（含「停在第几步」）、以及诊断面板的三块（现场 / recent 表含最后一步 / 日志增量）
+// 与复选框暂停恢复、关窗停轮询，全都是以前点不到的路径；
+// 下限跟着抬才有「用例被删就变红」的效力）；
 // annotations.js / markdown.js 维持 90 / 95（这两份的浏览器层没变化，抬太高会让 Linux CI / Edge 的抖动变红）。
 // app.js 剩下约三百行是 提交/分支/上传/frp 状态面板/上一个下一个稿件 这些没被点到的路径。
 // 想抬数字就往 run.cjs 里加用例；确认是有意少点了哪块，就同步改这里并写清原因。
 const JS_COV_FLOORS = {
-  'app.js': 72,
+  'app.js': 76,
   'annotations.js': 90,
   'markdown.js': 95
 };
@@ -374,6 +377,10 @@ async function stopRequestHeaderProbe() {
 // 按 URL 精确取观察到的请求（含查询串时传完整 URL）
 function netRequests(url) {
   return netReq.filter(function (x) { return x.url === url; });
+}
+// 按 URL 片段取：轮询类接口的查询串每轮都不同（/api/logs?since=…），精确匹配没法用
+function netRequestsLike(sub) {
+  return netReq.filter(function (x) { return String(x.url).indexOf(sub) >= 0; });
 }
 
 // 页内 fetch 读标注（同源，走真实接口；凭据由 installFetchAuthWrapper 装的包装器补上）
@@ -1999,7 +2006,185 @@ testCase(17, 'Git 克隆：只在「已配账户 + 当前目录不是仓库」�
     '稿件根目录里没有 .git 残留、夹具一份不少；清除凭据后菜单项收起。（失败提示原文：' + clip(fmt(mNet), 200) + '）');
 });
 
-testCase(18, '全程零 console 错误 / 零未捕获异常', async function () {
+testCase(18, 'Git 远端操作进度 + 「服务器日志 / 诊断」面板：点推送不再没反应，服务器侧的事网页上能查', async function () {
+  // 这条对着真实报障写：NAS 的容器里点「推送」后页面完全没反应，也没有任何日志可查。
+  // 前半走真接口（诊断面板读的必须是服务器里的真日志、真 recent，含用例 17 那次失败克隆）；
+  // 后半用页内 fetch 桩把「一次跑满 5 分钟的 push」压成 2.5 秒：真等 5 分钟不现实，
+  // 而这条路上界面对每个接口的反应都必须一字不差。桩只拦 Git 远端那几个接口，其余原样放行。
+
+  // ---------- 1) 菜单里要有这一项（放在「推送 (push)…」之后） ----------
+  const diagBtn = await js(
+    "var b = document.querySelector('#ddGitMenu button[data-act=\"git-diag\"]');" +
+    "return b ? (b.textContent + '||' + (b.getAttribute('title') || '')) : '';");
+  assert(/服务器日志 \/ 诊断…/.test(diagBtn), 'Git 菜单里应有「服务器日志 / 诊断…」：' + fmt(diagBtn));
+  assert(diagBtn.indexOf('docker logs') >= 0, '这一项的 title 要说明它解决什么：' + clip(diagBtn, 220));
+
+  await startRequestHeaderProbe();
+
+  // ---------- 2) 面板三块都在，且读的是服务器现场 ----------
+  await js("document.querySelector('#ddGit').click();" +
+    "document.querySelector('#ddGitMenu button[data-act=\"git-diag\"]').click();");
+  await jsWait("return !!document.querySelector('#dgActive') && !!document.querySelector('#dgRecent') && !!document.querySelector('#dgLog');",
+    6000, '诊断面板的三块都建出来了');
+  const modalText = await js("return document.querySelector('.modal').innerText;");
+  assert(modalText.indexOf('当前在跑的 Git 操作') >= 0, '面板里要有「当前在跑的 Git 操作」这块：' + clip(modalText, 200));
+  assert(modalText.indexOf('最近 Git 远端操作') >= 0, '面板里要有「最近 Git 远端操作」这块：' + clip(modalText, 200));
+  assert(modalText.indexOf('服务器最近日志') >= 0, '面板里要有「服务器最近日志」这块：' + clip(modalText, 200));
+  assert(/modal-wide/.test(await js("return document.querySelector('.modal').className;")),
+    '诊断面板要走宽版：recent 表七列，520px 会把 git 原话挤成一列竖字');
+
+  assertEq(await js("return document.querySelector('#dgActive').textContent;"), '没有正在进行的 Git 操作',
+    '这会儿没操作在跑，第一块该这么说');
+  const recentTxt = await js("return document.querySelector('#dgRecent').textContent;");
+  assert(recentTxt.indexOf('克隆') >= 0 && recentTxt.indexOf('origin') >= 0 && recentTxt.indexOf('失败（network）') >= 0,
+    '用例 17 那次失败克隆应进 recent 表（种类 / 远端 / 结果 + 分类）：' + clip(recentTxt, 400));
+  assert(/\d+ 秒/.test(recentTxt), 'recent 表里要有用时（fmtDur）：' + clip(recentTxt, 400));
+  const recentHtml = await js("return document.querySelector('#dgRecent').innerHTML;");
+  assert(/^<table/.test(recentHtml), 'recent 应是表格：' + clip(recentHtml, 120));
+  assert(recentHtml.indexOf('<th>最后一步</th>') >= 0, 'recent 表要有「最后一步」这一列：' + clip(recentHtml, 260));
+  assert(/diag-phase">[^—]/.test(recentHtml),
+    '那一列要填后端给的 phase（用例 17 那次克隆停在「抓取远端」），不能是 — 占位：' + clip(recentHtml, 260));
+  const logTxt = await js("return document.querySelector('#dgLog').textContent;");
+  assert(logTxt.indexOf('[git]') >= 0, '日志区里应能看到 [git] 那几行：' + clip(logTxt, 200));
+  assert(/^\d{4}[\/-]\d{2}[\/-]\d{2}[ T]\d{2}:\d{2}:\d{2}/.test(logTxt),
+    '每行行首该有一个服务器时间戳（正文自带时就按原样显示，与 docker logs 一字不差）：' + clip(logTxt, 160));
+  const dblStamp = await js(
+    "return document.querySelector('#dgLog').textContent.split('\\n')" +
+    ".filter(function (l) { return /^\\d{4}[\\/-]\\d{2}[\\/-]\\d{2}.{0,40}\\d{4}[\\/-]\\d{2}[\\/-]\\d{2}/.test(l); }).length;");
+  assertEq(dblStamp, 0, '不该出现「一行两个时间戳」：ring 的 at 与正文自带的戳拼一起会让人分不清哪个是真的');
+  assert(Math.abs(await js("var p = document.querySelector('#dgLog'); return p.scrollHeight - p.clientHeight - p.scrollTop;")) <= 6,
+    '日志区要自动滚到底，不然最新一行看不见');
+  assertEq(await js("var c = document.querySelector('#dgAuto'); return c.type + '|' + c.checked;"), 'checkbox|true',
+    '自动刷新默认开着');
+
+  // ---------- 3) 日志按游标增量刷、复选框能暂停、关掉模态必须停轮询 ----------
+  const urls = function () {
+    return netRequestsLike('/api/logs').map(function (x) { return String(x.url).replace(appUrl(), ''); });
+  };
+  assert(/^api\/logs\?since=0&limit=200$/.test(urls()[0]), '打开时先取最近 200 行：' + fmt(urls()));
+  await sleep(2600);
+  const cursors = urls().map(function (u) { return Number((u.match(/since=(\d+)/) || [0, -1])[1]); });
+  assert(cursors.length >= 2, '自动刷新应每 2 秒打一次 /api/logs：' + fmt(urls()));
+  assert(cursors[cursors.length - 1] > 0, '刷新要带上一轮的 latest 当游标（增量取，不是每轮整份重取）：' + fmt(urls()));
+  assert(cursors.every(function (v, i) { return i === 0 || v >= cursors[i - 1]; }), '游标只该往前推：' + fmt(cursors));
+  assert(/since=\d+&limit=500$/.test(urls()[urls().length - 1]), '增量那一轮把上限抬到 500：' + fmt(urls().slice(-1)));
+
+  await js("var c = document.querySelector('#dgAuto'); c.checked = false; c.dispatchEvent(new Event('change')); return 1;");
+  const paused = urls().length;
+  await sleep(2400);
+  assertEq(urls().length, paused, '取消自动刷新后就不该再打 /api/logs');
+  const frozen = await js("return document.querySelector('#dgLog').textContent.length;");
+  await sleep(1000);
+  assertEq(await js("return document.querySelector('#dgLog').textContent.length;"), frozen, '暂停时这一屏该停在原地，方便逐行看');
+  await js("var c = document.querySelector('#dgAuto'); c.checked = true; c.dispatchEvent(new Event('change')); return 1;");
+  await sleep(400);
+  assert(urls().length > paused, '重新勾上要马上恢复刷新（不等下一个 2 秒）');
+
+  await js("document.querySelector('.modal-x').click(); return 1;");
+  await jsWait("return !document.querySelector('.modal-mask');", 4000, '关掉诊断面板');
+  const closedAt = urls().length;
+  await sleep(2600);
+  assertEq(urls().length, closedAt, '关掉模态后必须停掉日志轮询（openModal 的 onClose），否则界面背后一直打接口');
+
+  // ---------- 4) 一次「跑满上限」的 push：界面上必须有现场 ----------
+  const stub = [
+    'window.__jeGitReal = window.fetch;',
+    'window.__jeGitStub = { mode: "idle", calls: { op: 0, push: 0 } };',
+    'var send = function (body, status) {',
+    '  return new Promise(function (resolve) { setTimeout(resolve, 0); }).then(function () {',
+    '    return new Response(JSON.stringify(body), { status: status || 200, headers: { "Content-Type": "application/json" } });',
+    '  });',
+    '};',
+    'window.fetch = function (u, o) {',
+    '  var url = String(u); var s = window.__jeGitStub;',
+    '  if (url.indexOf("/api/git/remotes") >= 0) return send({ remotes: [{ name: "origin", url: "https://example.invalid/books.git" }] });',
+    '  if (url.indexOf("/api/git/status") >= 0) return send({ isRepo: true, branch: "main", changes: [], recent: "" });',
+    '  if (url.indexOf("/api/git/op-status") >= 0) {',
+    '    s.calls.op++;',
+    '    if (s.mode === "running") {',
+    '      return send({ active: { kind: "push", remote: "origin", branch: "", phase: "push",',
+    '        line: "Writing objects: 40% (5/12)",',
+    '        log: ["L1","L2","L3","L4","L5","L6","L7","L8","L9","L10","L11","L12"],',
+    '        elapsedMs: 80000, sinceLineMs: 9000, timeoutMs: 300000, startedAt: "2026-12-19T05:40:00Z" },',
+    '        recent: [], cloneActive: false, cloneElapsedMs: 0 });',
+    '    }',
+    '    if (s.mode === "done") {',
+    '      return send({ active: null, cloneActive: false, cloneElapsedMs: 0, recent: [',
+    '        { kind: "push", remote: "origin", branch: "", startedAt: "2026-12-19T05:40:00Z",',
+    '          durationMs: 5000, phase: "push", ok: false, status: 504, category: "timeout",',
+    '          brief: "fatal: the remote end hung up unexpectedly" } ] });',
+    '    }',
+    '    return send({ active: null, recent: [], cloneActive: false, cloneElapsedMs: 0 });',
+    '  }',
+    '  if (url.indexOf("/api/git/push") >= 0) {',
+    '    s.calls.push++; s.mode = "running";',
+    '    return new Promise(function (resolve) { setTimeout(resolve, 2500); }).then(function () {',
+    '      s.mode = "done";',
+    '      return send({ error: "push 跑满了 5 分 0 秒上限（JUST_EDIT_GIT_REMOTE_TIMEOUT），已中止。远端可能是到不了，也可能只是慢。", category: "timeout" }, 504);',
+    '    });',
+    '  }',
+    '  return window.__jeGitReal(u, o);',
+    '};'
+  ].join('\n');
+  await js(stub);
+
+  await js("document.querySelector('#ddGit').click(); document.querySelector('#ddGitMenu button[data-act=\"git-push\"]').click();");
+  await jsWait("return !!document.querySelector('#psRemote') && !!document.querySelector('#opProg');", 6000, '推送对话框（带进度区）');
+  assertEq(await js("var b = document.querySelector('#opProg'); return !!b.hidden;"), true, '还没点确定之前，进度区该藏着');
+  const during = await js("var b = document.querySelector('.modal-ok'); b.click(); return { text: b.textContent, disabled: b.disabled };");
+  assert(/推送中…/.test(during.text) && during.disabled, '点确定后按钮应变「推送中…」并禁用（本次报障一半就是「点了没反应」）：' + fmt(during));
+
+  const read = "var g = function (id) { var n = document.querySelector('#' + id); return n ? n.textContent : ''; };" +
+    "return { hidden: document.querySelector('#opProg').hidden, head: g('opHead'), step: g('opStep')," +
+    " line: g('opLine'), log: g('opLog'), logLines: g('opLog').split('\\n').length };";
+
+  // 进行中：轮询把现场画出来（标题 / 哪一步 / git 最新一行 / 多久没新东西 / 输出尾巴）
+  await jsWait("var t = document.querySelector('#opHead'); return !!t && t.textContent.indexOf('正在推送') === 0;", 6000,
+    '进度区出现「正在推送 (push) …」');
+  const live = await js(read);
+  assertEq(live.hidden, false, '进度区应当显示出来');
+  assert(/^正在推送 \(push\) ｜ 已用 1 分 20 秒 ｜ 上限 5 分 0 秒$/.test(live.head), '标题行不对：' + fmt(live.head));
+  assertEq(live.step, '当前步骤：push', '要说明现在停在哪一步');
+  assert(live.line.indexOf('Writing objects: 40%') >= 0 && live.line.indexOf('已经 9 秒 没有新输出') >= 0,
+    'git 最新一行 + 「多久没新东西」都得在：' + fmt(live.line));
+  assertEq(live.logLines, 8, '输出尾巴只留最近 8 行：' + fmt(live.log));
+
+  // POST 回 504 之后：收尾那次读必须补上「本轮停在哪、git 说了什么」
+  await jsWait("var t = document.querySelector('#opHead'); return !!t && t.textContent.indexOf('本轮推送') === 0;", 8000,
+    '收尾再读一次 op-status');
+  const after = await js(read);
+  assert(/^本轮推送 \(push\) ｜ 停在：push ｜ 已用 5 秒 ｜ 上限 5 分 0 秒 ｜ 失败（timeout）$/.test(after.head),
+    '本轮结论不对（失败那次要带上停在第几步）：' + fmt(after.head));
+  assertEq(after.step, '最后步骤：push', '结束后也要说明停在哪一步');
+  assert(after.line.indexOf('fatal: the remote end hung up') >= 0, 'git 最后那一行必须留着：' + fmt(after.line));
+  const errTxt = await js("return document.querySelector('#psMsg').textContent;");
+  assert(errTxt.indexOf('跑满了 5 分 0 秒') >= 0, '正文该是服务端那句超时说明：' + clip(errTxt, 300));
+  assert(errTxt.indexOf('JUST_EDIT_GIT_REMOTE_TIMEOUT') >= 0 && errTxt.indexOf('容器到不了') >= 0,
+    '按 category 追加的中文指引要在（用户看完知道该改哪个环境变量）：' + clip(errTxt, 400));
+  assertEq(await js("var b = document.querySelector('.modal-ok'); return b.textContent + '|' + b.disabled;"), '推送|false',
+    '失败后按钮要恢复可点');
+  assert(/本轮推送 \(push\) ｜ 停在：push ｜ 已用 5 秒/.test(await js("return document.querySelector('#status').textContent;")),
+    '关掉对话框也要继续：状态栏镜像了现场');
+
+  const calls = await js("return window.__jeGitStub.calls;");
+  assertEq(calls.push, 1, '只该发一次 /api/git/push：' + fmt(calls));
+  assert(calls.op >= 3, 'op-status 至少要有「基准 + 轮询 + 收尾」三发：' + fmt(calls));
+  await js("document.querySelector('.modal-x').click(); return 1;");
+  const atClose = await js("return window.__jeGitStub.calls.op;");
+  await sleep(1800);
+  assertEq(await js("return window.__jeGitStub.calls.op;"), atClose, 'POST 收尾后轮询就该停掉，不能一直打到下一个操作');
+  await js("window.fetch = window.__jeGitReal; delete window.__jeGitReal; delete window.__jeGitStub; return 1;");
+  await stopRequestHeaderProbe();
+
+  observations.push('远端操作进度 + 诊断面板实况：菜单里有「服务器日志 / 诊断…」；面板三块（现场 / recent 表 / 日志）都来自真接口，' +
+    '用例 17 那次失败克隆进了 recent 表（克隆 · 最后一步「抓取远端」· origin · 失败（network）· fmtDur 用时），日志区带服务器本地时间戳并滚到底，' +
+    '每 2 秒按 since 游标增量刷、复选框能暂停/恢复、关掉模态后轮询停掉；' +
+    '推送进行中按钮变「推送中…」并禁用、进度区显示「正在推送 (push) ｜ 已用 ｜ 上限」+ 当前步骤 + git 最新一行 + 9 秒没新输出的点破 + 最近 8 行；' +
+    '504 回来后收尾再读一次，显示「本轮推送 (push) ｜ 停在：push ｜ 已用 5 秒 ｜ 上限 5 分 0 秒 ｜ 失败（timeout）」与 git 原话，' +
+    '错误行按 category 追加「调大 JUST_EDIT_GIT_REMOTE_TIMEOUT / 确认容器能否访问该 host」那句指引，状态栏同步。');
+});
+
+testCase(19, '全程零 console 错误 / 零未捕获异常', async function () {
   const bad = problems.filter(function (p) { return p.kind === 'exception'; });
   const logs = problems.filter(function (p) { return p.kind !== 'exception'; });
   assertEq(logs.length, 0, 'console error/warning 不为 0：' + clip(fmt(logs), 600));

@@ -102,7 +102,7 @@ if want jstest; then
   # NODE_V8_COVERAGE 让每个测试进程把 V8 精确覆盖率落盘，coverage.cjs 再按行聚合并卡下限。
   command -v node >/dev/null 2>&1 || { echo '没找到 node 命令（jstest 需要 Node ≥ 20）' >&2; exit 1; }
   export NODE_V8_COVERAGE=coverage-js-raw
-  step node --test --experimental-test-coverage jsunit/markdown.test.cjs jsunit/annotations.test.cjs
+  step node --test --experimental-test-coverage jsunit/markdown.test.cjs jsunit/annotations.test.cjs jsunit/app-gitops.test.cjs
   if [ "$DRY" = 0 ]; then step node jsunit/coverage.cjs coverage-js-raw --write; fi
   unset NODE_V8_COVERAGE
 fi

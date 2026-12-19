@@ -5,7 +5,7 @@
 跑法：
 
 ```powershell
-node --test jsunit/markdown.test.cjs jsunit/annotations.test.cjs   # 直接跑
+node --test jsunit/markdown.test.cjs jsunit/annotations.test.cjs jsunit/app-gitops.test.cjs   # 直接跑
 .\build.ps1 -Target jstest                                         # 走构建脚本（等价）
 ```
 
@@ -19,7 +19,7 @@ node --test "jsunit/*.test.cjs"   # Node ≥ 22 支持 glob 写法
 ```powershell
 # 一步到位（build.ps1 / build.sh 的 jstest 目标就是这么做的）
 $env:NODE_V8_COVERAGE = 'coverage-js-raw'
-node --test --experimental-test-coverage jsunit/markdown.test.cjs jsunit/annotations.test.cjs
+node --test --experimental-test-coverage jsunit/markdown.test.cjs jsunit/annotations.test.cjs jsunit/app-gitops.test.cjs
 node jsunit/coverage.cjs coverage-js-raw --write     # 聚合 + 下限检查，低于下限退出码非 0
 ```
 
@@ -44,6 +44,17 @@ node jsunit/coverage.cjs coverage-js-raw --write     # 聚合 + 下限检查，�
 - `static/js/annotations.js` 里不依赖 DOM 的部分：`annIdFromEvent` 的命中判定（向上找 `.ann` 祖先、
   不越过容器）、`textLength` 的 **UTF-16 码元**计数口径（这就是标注偏移的定义本身，
   服务端契约也按这个口径存）、`renderAnnotations` 对畸形 `range` 的容忍。
+- `static/js/app.js` 里不依赖 DOM 的部分（`app-gitops.test.cjs`）：app.js 在文件末尾把这几个纯函数
+  挂到 `window.JE`（`opView` / `gitHint` / `gitErrText` / `diagActiveText` / `diagRecentHtml` /
+  `logRowText` / `fmtDur` / `fmtAt` / `clipText`）。最要紧的是 `opView`：把 `GET /api/git/op-status`
+  的快照折算成对话框里那几行时，「这份现场算不算我刚点的这一次」要看发起前记下的 `recent.length`
+  基准 + 操作种类（`kind`）——判错一次，界面就会拿上一轮失败留下的现场冒充本轮，比什么都不显示更坑。
+  远端操作失败时按 `category` 追加的那句中文指引、「本轮… ｜ 停在：第几步」这类文案，
+  以及诊断面板三块的文案（recent 表逐字段 `esc()`、日志行「正文自带时间戳就不再拼一份」）也钉在这里。
+
+顺带一提：装了 `app.js` 之后，`coverage.cjs` 的表里会多出 `app.js` 一行（这一层只碰得到它的纯函数，
+百分之二十几）；**它的下限不在这里**，写在 `e2e/run.cjs` 顶部的 `JS_COV_FLOORS`（浏览器层实测），
+`coverage.cjs` 的 `FLOORS` 里刻意不给 app.js 设线。
 
 ## 为什么不引 jsdom / Playwright
 
@@ -52,7 +63,7 @@ node jsunit/coverage.cjs coverage-js-raw --write     # 聚合 + 下限检查，�
 - 假 DOM（jsdom）用来测选区与 `Range.surroundContents` 等于自证 —— 浏览器对 Selection、
   TreeWalker、代理对的真实行为它复现不了。需要真 DOM 的行为全部在 `e2e/` 里用真浏览器跑。
 - Playwright / Puppeteer 要 npm 包 + 下载浏览器内核，而 `e2e/` 已经用 Node 内置的 `WebSocket`
-  直连 Chrome DevTools Protocol 覆盖了同一批场景（15 条），没有引入依赖的必要。
+  直连 Chrome DevTools Protocol 覆盖了同一批场景（19 条），没有引入依赖的必要。
 
 ## 怎么加用例
 
@@ -70,5 +81,13 @@ test('规则名', function () {
 ```
 
 `loadGlobals(name)` 用 `node:vm` 把 `static/js/<name>` 执行在一个只含 `window` 的空上下文里，
-所以脚本只能测到它不碰 DOM 的部分。要测的行为一旦涉及 `document` / `Selection` / `getBoundingClientRect`，
-就挪到 `e2e/run.cjs` 里去，别在这里造假 DOM。
+所以脚本只能测到它不碰 DOM 的部分。要测的行为一旦涉及 `document` / `Selection` / `getBoundingClientRect`，就挪到 `e2e/run.cjs` 里去，别在这里造假 DOM。
+
+第二个参数 `loadGlobals(name, stubs)` 是给「脚本自己最后一行碰了一下 DOM」用的（`app-gitops.test.cjs`）：
+`app.js` 那个 IIFE 收尾就有 `document.addEventListener('DOMContentLoaded', init)`，不给一个空壳它连装都装不完，
+`window.JE` 也就挂不上来。所以那里传的是 `{ window: { MD: MD }, document: { addEventListener: function () {} } }`：
+
+- `window` 里预置 `MD`：浏览器里 `markdown.js` 先于 `app.js` 加载，`app.js` 的 `esc()` 走的就是
+  `window.MD.escapeHtml`，按同样顺序装，「recent 表会不会把 git 原话当 HTML 插进去」才测得到真话；
+- `document` 只有 `addEventListener` 一个空函数，没有任何节点、没有任何行为。
+  **别拿这个口子去测带 DOM 的逻辑** —— 那正是「在这里造假 DOM」，一律归 `e2e/`。
