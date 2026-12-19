@@ -3,7 +3,7 @@
 [![CI](https://github.com/zhongjie-cai/just-edit/actions/workflows/ci.yaml/badge.svg)](https://github.com/zhongjie-cai/just-edit/actions/workflows/ci.yaml)
 [![Coverage Status](https://coveralls.io/repos/github/zhongjie-cai/just-edit/badge.svg?branch=main)](https://coveralls.io/github/zhongjie-cai/just-edit?branch=main)
 ![Go 覆盖率](https://img.shields.io/badge/Go%20coverage-100.0%25-brightgreen)
-![JS 覆盖率](https://img.shields.io/badge/JS%20coverage-81.9%25-yellowgreen)
+![JS 覆盖率](https://img.shields.io/badge/JS%20coverage-85.2%25-green)
 
 面向长篇书稿的 Web 在线编辑与审阅工具。单二进制 Go HTTP 服务（仅用标准库，零第三方依赖），
 前端静态资源通过 `//go:embed static` 打进二进制，**运行时不需要携带 `static/`**。
@@ -61,6 +61,13 @@
   `frpc -c <配置>`，并在后台验证有没有连上 frps；顶栏常驻状态徽标，`GET /api/frp/status`
   持续给出连线状态与最近日志；just-edit 退出时会把 frpc 一起收掉（Linux 上连 `kill -9` 也收，
   见下文「frp 隧道（可选）」）。
+- 服务器日志与 Git 现场：服务把「自己刚才干了什么」写清楚 —— 每条 git 命令、每次远端操作的开始 / 结束与用时、
+  慢请求、登录被拒各记一行（URL 里的 `user:token@` 一律脱敏成 `***@`）。最近 400 行留在内存里，
+  网页上 Git 菜单 →「服务器日志 / 诊断…」就能看到，不用进容器、不用 `docker logs`；
+  正在跑的远端操作另有现场（第几步、git 最后一行输出、多久没新东西、已用 / 上限）与最近 20 次操作的结论
+  （成功与否、状态码、分类、用时）。级别用 `-log-level` / `JUST_EDIT_LOG_LEVEL`（默认 info）、
+  要不要额外写一份文件用 `-log-file` / `JUST_EDIT_LOG_FILE`，见「运行」；
+  「点了推送没反应」怎么查见「Git 使用」末尾那一节。
 
 ## 环境要求
 
@@ -90,6 +97,8 @@ go build -o just-edit .
 | `-frpc-config` | `JUST_EDIT_FRPC_CONFIG` | 空      | frpc 配置文件路径；留空 = 不启用 frp 隧道          |
 | `-login`       | `JUST_EDIT_LOGIN_USER`  | 空      | 登录用户名                                         |
 | `-password`    | `JUST_EDIT_LOGIN_PASS`  | 空      | 登录口令；与用户名**都非空**才启用登录，见「登录」 |
+| `-log-level`   | `JUST_EDIT_LOG_LEVEL`   | `info`  | 日志级别：`quiet` / `error` / `info`（默认）/ `debug`；`debug` 会记下每条 git 命令与每个 HTTP 请求（含前端轮询） |
+| `-log-file`    | `JUST_EDIT_LOG_FILE`    | 空      | 非空时在 stderr 之外**再追加写一份**日志文件，超过 2 MiB 轮转成 `<文件>.1`；留空 = 只写 stderr（容器里就是 `docker logs`） |
 
 ```bash
 # 只用环境变量
@@ -102,12 +111,22 @@ JUST_EDIT_ROOT=/srv/books ./just-edit -addr :9090
 ./just-edit -root /srv/books -login 编辑 -password 'p@ss 词'
 ```
 
-环境变量为空或只有空白视为"未设置"，于是落到默认值。启动日志的第一行会写清每项配置的来源，便于排查：
+环境变量为空或只有空白视为"未设置"，于是落到默认值。启动日志的 `[boot]` 行会写清每项配置的来源与当前生效值，便于排查：
 
 ```
-config: root=/srv/books (env JUST_EDIT_ROOT), addr=:9090 (flag), frpcConfig=/etc/frp/frpc.toml (flag)
-login required (HTTP Basic, user=编辑, 用户名来自 flag, 口令来自 env JUST_EDIT_LOGIN_PASS)
+[boot] 日志：级别 info，写到 stderr，最近 400 行可通过 /api/logs 回看，慢请求阈值 1s
+[boot] config: root=/srv/books (env JUST_EDIT_ROOT), addr=:9090 (flag), frpcConfig=(off) (default)
+[boot] login required (HTTP Basic, user=编辑, 用户名来自 flag, 口令来自 env JUST_EDIT_LOGIN_PASS)
+[boot] git：git version 2.45.2；运行用户 uid=0 gid=0；稿件目录 /srv/books 属主 uid=1023 gid=100
+[boot] 提示：稿件目录属主 uid=1023 与本进程 uid=0 不一致 —— 这正是 git 报「detected dubious ownership」的原因。…
+[boot] git 现场：分支=main 远端=[origin→https://github.com]
+[boot] git 时限：克隆 10 分 0 秒（JUST_EDIT_GIT_CLONE_TIMEOUT）｜远端操作 5 分 0 秒（JUST_EDIT_GIT_REMOTE_TIMEOUT）｜低速看门狗 低于 1024 B/s 且 30 s 就断（JUST_EDIT_GIT_LOW_SPEED）
+[boot] just-edit v1.2.0 listening on http://localhost:9090 (root: /srv/books, gitRepo: true)
 ```
+
+Git 那几行是**启动自检**：git 版本、运行用户 uid/gid 与稿件目录属主（两者不一致时顺带说明 dubious ownership 已自动处理，见「容器 / NAS 上要用 git」）、
+当前分支与远端 host（只到 host，不带凭据），以及三类时限的当前生效值。`git` 不在 PATH 里时会明确记一行警告 ——
+以前这里是静默的：Git 菜单整个是死的，日志里却一个字都没有。
 
 启动时还会自动创建 `<root>/.just-edit/`（标注落盘目录），并打印版本、根目录与 `gitRepo` 探测结果。
 
@@ -118,6 +137,18 @@ login required (HTTP Basic, user=编辑, 用户名来自 flag, 口令来自 env 
 Git 菜单 →「提交身份…」里填，见「Git 使用」。
   克隆还有个上限时长 `JUST_EDIT_GIT_CLONE_TIMEOUT`（默认 10 分钟；`10m` / `90s` / 裸秒数 `600` 都认，`0` = 不限），见「Git 使用」。
 还有一个 `JUST_EDIT_FRPC_BIN`：`frpc` 不在 PATH 里时用它显式指定可执行文件路径，见「frp 隧道（可选）」。
+
+下面三个**只有环境变量、没有对应命令行参数**（口径不变：环境变量 > 默认值），它们是「远端操作别再没反应」这套护栏的旋钮：
+
+| 环境变量                       | 默认值       | 说明                                                                                                                                                    |
+| ------------------------------ | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `JUST_EDIT_GIT_REMOTE_TIMEOUT` | `5m`         | 一次远端操作（`fetch` / `pull` / `push` / `ls-remote`）的**总**上限；写法同克隆那份（`10m` / `90s` / `1h30m` / 裸秒数 `600`，`0` 或负数 = 不限）。到点**按进程组杀掉整组**（git 连它带起来的 `git-remote-http` / `git-lfs` 一起收），回 `504 / category=timeout`，正文写明上限是多少、怎么调 |
+| `JUST_EDIT_GIT_LOW_SPEED`      | `30`（秒）   | git 自己的低速看门狗：只给**会走网络**的命令（`push` / `fetch` / `pull` / `ls-remote` / `clone`）加 `-c http.lowSpeedLimit=1024 -c http.lowSpeedTime=N`，`0` = 关闭（这时只剩上面的总时限兜底）。专治「TCP 连上了但对端不说话」，实测对照与它的分类见「push 点了没反应怎么排查」。`commit` / `status` 这类本地命令不带这组参数，也就不受它影响 |
+| `JUST_EDIT_LOG_SLOW_MS`        | `1000`       | 超过这个毫秒数的请求一定记一行访问日志（轮询类接口也不例外）                                                                                            |
+
+日志本身去哪看：最近 400 行始终留在内存环形缓冲里，`GET /api/logs?since=<seq>&limit=<n>` 按序号取增量；
+正在跑的远端操作与最近 20 次的结论走 `GET /api/git/op-status`。网页上对应 Git 菜单 →「服务器日志 / 诊断…」，
+命令行与排查步骤见「Git 使用」末尾那一节，接口字段见 [API.md](API.md)。
 
 ## 容器部署
 
@@ -149,6 +180,14 @@ docker run -d --name just-edit -p 9090:9090 \
 docker run -d --name just-edit -p 8080:8080 \
   -e JUST_EDIT_GIT_USER=octocat -e JUST_EDIT_GIT_PASS=ghp_xxxxx -e JUST_EDIT_GIT_HOST=github.com \
   -e JUST_EDIT_GIT_EMAIL=octocat@example.com \
+  -v /srv/books:/opt/data just-edit:1.2.0
+
+# NAS / 容器上建议再带两样：日志额外写一份到卷里（超过 2 MiB 轮转成 .1，docker logs 之外还能翻历史），
+# 以及把一次远端操作的上限放宽（克隆大仓库、或出口慢时 5 分钟不够用）
+docker run -d --name just-edit -p 8080:8080 \
+  -e JUST_EDIT_GIT_EMAIL=octocat@example.com \
+  -e JUST_EDIT_LOG_FILE=/opt/data/.just-edit/server.log \
+  -e JUST_EDIT_GIT_REMOTE_TIMEOUT=30m \
   -v /srv/books:/opt/data just-edit:1.2.0
 
 # 顺带把 frp 隧道也带进容器：frpc 配置只读挂进来（镜像里已带 frpc）
@@ -249,6 +288,14 @@ JUST_EDIT_LOGIN_USER=编辑 JUST_EDIT_LOGIN_PASS='p@ss 词' ./just-edit -root /s
 - 所有 git 调用都设 `GIT_TERMINAL_PROMPT=0`，git 不会卡在服务器终端的用户名 / 密码提示上；缺凭据时直接报错给前端。
   带凭据执行时会临时清空机器上已配的 credential helper（如 Git Credential Manager），改用本程序自带的一次性助手。
 - 远端 URL 里内嵌的 `user:token@` 在 `/api/git/remotes` 与 git 输出里都会被改写成 `***@`，防止令牌被显示或复制。
+- 日志与现场是**只读的诊断口**，不是后门：`GET /api/logs`（内存里最近 400 行）与 `GET /api/git/op-status`
+  （正在跑的远端操作 + 最近 20 次的结论）都落在 `/api/*` 下，启用登录后同样要登录才读得到；
+  两者都不含仓库地址与凭据，写进环形缓冲的每一行还要再过一次脱敏（`://user:token@` → `://***@`）作为兜底。
+- 日志里会带上**完整的 git 命令行**，包括 `commit -m` 的提交信息（超 300 字节截断）—— 这是故意留的现场，
+  「那次到底提交了什么」值得有一行证据；命令行里的账号 / 令牌会被改写成 `***@`。登录被拒只记来源 IP、方法、路径与用户名，**口令绝不进日志**。
+- 同一时刻只允许**一个** Git 操作：远端操作撞上正在跑的克隆或另一条远端操作，直接回 `409 / category=busy`
+  （克隆那侧同样是 409，只是正文不带 `category`）。这不是怕并发慢，而是两个远端操作会互相抢 `index.lock`，
+  也会把界面上的进度数字搅混（见「Git 使用」）。
 - frp：`frpc` 的配置文件由你自己放在 `-root` 之外，服务只按路径读它；`/api/frp/status` 与日志里的
   `token=` / `secretKey=` / `password=` 一律脱敏成 `***`，也不会调用 frpc 的 `/api/config`。
   但要注意 **隧道本身会把服务暴露出去**：`/api/*` 没有鉴权，用 frp 发布前请确认 frps 侧有访问控制
@@ -279,7 +326,64 @@ JUST_EDIT_LOGIN_USER=编辑 JUST_EDIT_LOGIN_PASS='p@ss 词' ./just-edit -root /s
   ② 部署时用环境变量：`JUST_EDIT_GIT_EMAIL` 必需，`JUST_EDIT_GIT_NAME` 可省（见「容器部署」）。
   name 留空时按「登录账户名 → email 的 @ 前缀」自动补；**email 不会替你猜**（猜错要改写历史才能修）。
   没设身份又去提交时，服务端不会丢给你一行天书，而是先给一段中文指引再附 git 的原话（`400 / identity`）。
+- **远端操作同样有护栏（推送不再是「点了没反应」）**：`fetch` / `pull` / `push` / `ls-remote` 共用三层保护 ——
+  ① **单飞**：同一时刻只允许一个 Git 操作（克隆也算），撞上直接回 `409 / category=busy`，正文会说是谁在跑、已经跑了多久；
+  ② **硬超时** `JUST_EDIT_GIT_REMOTE_TIMEOUT`（默认 5 分钟）：到点按**进程组** SIGKILL，把 git 连它带起来的
+  `git-remote-http` / `git-lfs` 一起收掉，回 `504 / category=timeout`，正文写明上限是多少、怎么调；
+  ③ **低速看门狗** `JUST_EDIT_GIT_LOW_SPEED`（默认 30 秒，`0` = 关闭）：让 git 自己识别「连上了但不说话」，
+  回的是 git 原话（分类 `network` / 状态 `502`）。
+  每次远端操作的成败都会记 `[git]` 日志行（开始：远端 / 分支 / 上限 / 有没有凭据；完成或失败：用时 + 输出尾部，全部脱敏），
+  现场与最近 20 次结论走 `GET /api/git/op-status`（没在跑时 `active` 就是 `null`，`cloneActive` / `cloneElapsedMs`
+  单独标出有没有克隆在跑）；克隆的 `GET /api/git/clone-status` 一字未改。
 - 建议把 `.just-edit/` 加入 `.gitignore`，避免标注文件混入稿件提交。
+
+### push 点了没反应怎么排查（NAS / 容器）
+
+先记住一件事：**这通常不是权限问题**。NAS 容器里最典型的形态是「到远端的 TCP 建得起来，但对端不吐字节」——
+git / curl 默认**不设**低速限制，所以它可以一直等（实测 60 秒还在等），浏览器与反向代理先放弃连接，
+而服务器日志一行都不打，容器里还留着 `git`、`git remote-http`、`git-remote-http` 三个不退的进程。
+现在缺的三样都补上了：护栏（上限 + 低速看门狗 + 单飞）、现场（正在跑的那次到哪一步）、日志（每条 git 命令与每个请求）。
+
+起手点在网页：Git 菜单 →「服务器日志 / 诊断…」。三块内容对应三个问题：
+**现场** = 是哪条命令、卡在哪一步、git 最后一行说了什么、多久没有新输出、已用与上限各多久；
+**recent 表** = 最近 20 次操作各自的结果（`category` / 状态码 / 用时 / 输出尾巴）；
+**日志** = `[git]`、`[http]`、`[boot]` 这些带标签的行。
+
+访问日志的口径也值得知道，否则会被「怎么没有这一行」绕住：轮询类接口（`/healthz`、`/api/auth-status`、
+`/api/frp/status`、`/api/git/clone-status`、`/api/git/op-status`、`/api/logs`）在**又快又正常**时不记，
+免得每台开着的页面每几秒一条、把有用的行冲走；但只要慢（超过 `JUST_EDIT_LOG_SLOW_MS`，默认 1 秒）或状态码非 2xx 就一定记。
+`/api/git/{clone,fetch,pull,push,ls-remote}` 一定记**两条**：「开始」一条、「结束」一条 ——
+只记结束那条的话，卡住的请求在日志里是完全隐形的，而这正是以前查不到现场的原因。
+
+不进容器、不开 `docker logs` 也能查（启用登录时带 `-u`；`/api/logs` 与 `/api/git/op-status` 都在 `/api/*` 里，要登录）：
+
+```bash
+curl -s -u '编辑:口令' localhost:8080/api/git/op-status               # 现场 + 最近 20 次结论（有 jq 就接 `| jq`）
+curl -s -u '编辑:口令' 'localhost:8080/api/logs?limit=200'            # 最近日志；带 &since=<seq> 只取新增的
+docker logs just-edit 2>&1 | grep -E '\[git\]|\[http\]|\[auth\]'     # 宿主机上看同一批行
+```
+
+看 `[git]` 行里的「上限=」与「remote=」，再对 recent 表里那一次的 `category`：
+
+| category  | 状态 | 说明什么                                                             | 下一步                                                     |
+| --------- | ---- | -------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `timeout` | 504  | 跑满了 `JUST_EDIT_GIT_REMOTE_TIMEOUT`，进程组已被整组杀掉            | 远端只是慢就调大上限（`-e JUST_EDIT_GIT_REMOTE_TIMEOUT=30m`）；host 根本到不了就去查容器网络 |
+| `network` | 502  | git 自己报了连不上 / 不说话（含低速看门狗那句 `Operation too slow`） | 在容器里复现一次：`docker exec just-edit git ls-remote <地址>`；DNS、出网、代理都算这一类 |
+| `busy`    | 409  | 前一个 Git 操作还在跑（很可能就是上次卡住的那次）                    | 看现场里的 `kind` / `phase` / `elapsedMs` 决定等不等；那条操作跑满上限会自己被中止，进程不会一直挂着 |
+| `auth`    | 401  | 凭据不对或过期                                                       | 网页 Git 菜单重新登录一次账户                              |
+| `conflict`| 409  | 远端拒收（`non-fast-forward`、被 reject 等）                         | 先 `fetch` / `pull` 再推                                   |
+
+顺带一条对外行为变化：被信号杀掉的 git 常常一个字都没输出，以前错误响应的正文就是空字符串（界面上是一条空白提示）；
+现在会补一句进程结果（`[git 没有输出任何信息] 进程结果：…`），正文不再为空。除此之外，成功响应仍是 `{ok,output}`，
+其余分类与状态码都没变（见 [API.md](API.md)）。
+
+要更细的现场就开 debug：`-e JUST_EDIT_LOG_LEVEL=debug` 会把**每条 git 命令**与**每个 HTTP 请求**（含前端轮询）都记一行；
+想留住历史再给一个落在卷里的文件：`-e JUST_EDIT_LOG_FILE=/opt/data/.just-edit/server.log`（超过 2 MiB 自动轮转成 `.1`）。
+
+一条实测对照，能说明「上限」与「看门狗」为什么要分开配：同一个「连上但不说话」的远端，不设低速限制 60 秒还在等；
+把 `JUST_EDIT_GIT_LOW_SPEED` 设成 `5`，5 秒就回
+`fatal: unable to access …: Operation too slow. Less than 1024 bytes/sec transferred the last 5 seconds`。
+所以默认 30 秒的看门狗负责**快速失败**，5 分钟的 `JUST_EDIT_GIT_REMOTE_TIMEOUT` 负责**兜底并确保进程不留存**。
 
 ## frp 隧道（可选）
 

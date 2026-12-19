@@ -54,9 +54,22 @@ Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本�
 
 测试分五层：Go 单元层（每个 `.go` 一份同名 `_test.go`）、API 契约层（`api_test.go` / `api_helpers_test.go`）、
 跨模块集成层（`integration_test.go`）、前端 JS 自测层（`jsunit/`）、浏览器端到端层（`e2e/`）。
-Go 三层合计 **435 个 Test**：Windows 与 Linux 两侧整包语句覆盖率都是
-**100.0%**（两侧的差异分支靠参数化处理，见本节末尾「平台分界」）。
-JS 自测层 **23 个 test**（纯字符串进、纯字符串出的规则），e2e 层 **18 条用例**（真浏览器点真界面）。
+Go 三层合计 **500 个 Test**（Windows 侧实测跑 500 条；Linux 侧 507 条 —— `frpc_guard_linux_test.go` 的 3 条与
+`frpc_guard_other_test.go` 的 2 条按 build tag 互斥，`childproc_unix_test.go` 那一组也只在非 Windows 侧跑，见本节末尾
+「平台分界」）：Windows 与 Linux 两侧整包语句覆盖率都是 **100.0%**（两侧的差异分支靠参数化处理，
+`gitExec` 里「按进程组杀」与「只 Kill 直接子进程」两路在两侧各钉一次）。
+JS 自测层 **46 个 test**（`markdown` 17 + `annotations` 6 + `app-gitops` 23：纯字符串进、纯字符串出的规则），
+e2e 层 **19 条用例**（真浏览器点真界面）。
+用例总数就数 `-v` 输出里顶层的 `--- PASS/FAIL/SKIP`（缩进的子测试不计）：
+
+```powershell
+go test -count=1 -gcflags=all=-l -v ./... | Select-String '^--- (PASS|FAIL|SKIP)' | Measure-Object
+```
+
+```bash
+go test -count=1 -gcflags=all=-l -v ./... | grep -c '^--- \(PASS\|FAIL\|SKIP\)'
+```
+
 跑法（脚本已固化关键参数）：
 
 ```powershell
@@ -107,7 +120,14 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
   `annotations_test.go` 里连写 200 次钉死它。不这么做的话「别处改过一次 → 409」那条契约用例会在
   Windows CI 上偶发红（真红过一次，这条就是这么发现的）。
 - **平台分界（两侧都要跑才算完整）**：`frpc_guard_other.go` 与它的测试带 `//go:build !linux`；
-  `frpc_guard_linux.go`（PDEATHSIG 那套）与它的测试带 `//go:build linux`，只在 Linux 编译。Linux 侧这样跑：
+  `frpc_guard_linux.go`（PDEATHSIG 那套）与它的测试带 `//go:build linux`，只在 Linux 编译。
+  子进程那半边也一样分：`childproc_unix.go` 带 `//go:build !windows`（`Setpgid` + 按进程组 `kill(-pgid)`、
+  经 `/proc` 枚举孙进程、容器里 PID 1 才需要的收尸 `reapAdoptedZombies`、`dirOwner` 读 uid/gid），
+  `childproc_windows.go` 带 `//go:build windows` —— 那边没有 POSIX 进程组，`childSysAttr` 返回 nil、
+  超时只 `Kill` 直接子进程，枚举与收尸都是空实现。「一次普通 push 会在 `ps` 里留一个 `Z [git]`」只在 Linux 出现，
+  所以 Linux 侧不是可选项。两个坑记着：收尸只在 `activeGitCmds == 0` 时做（否则会抢走 `exec` 正在等的退出状态，
+  把无关的那次命令变成一句假错误），而 `reapPIDs` 只 wait **点名**的 pid，不用 `Wait4(-1)`，道理相同。
+  Linux 侧这样跑：
 
   ```bash
   docker run --rm -v "$PWD":/src -v je-modcache:/go/pkg/mod -w /src mcr.microsoft.com/devcontainers/go:1.27 \
@@ -126,9 +146,9 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
 
 - 分三层：每个 `.go` 一份同名 `_test.go` 是**单元层**（逐 handler / 逐函数打分支），
   `api_test.go` + `api_helpers_test.go` 是**API 契约层**（锁的就是 [API.md](API.md) 那套对外形状）——用 `httptest.NewServer(withCORS(withAuth(newMux(...))))`
-  （与 `main.go` 同一条中间件链）起真服务打真路由表，锁「方法 × 状态码 × JSON 字段集合 × 错误语义」，
+  （与 `main.go` 的链只差最外层的 `withAccessLog`：它只写日志、不改响应，所以契约层不挂它，它的行为在 `logging_test.go` 里单独锁）起真服务打真路由表，锁「方法 × 状态码 × JSON 字段集合 × 错误语义」，
   并核对路由表与 `main.go` 源码不漂移
-  （28 条接口 + `/` 兜底 + `/api/` 未知接口兜底，多一条或少一条都失败）；
+  （30 条接口 + `/` 兜底 + `/api/` 未知接口兜底，多一条或少一条都失败）；
   `integration_test.go` 是**跨模块场景层**，把「稿件文件 / 标注 / 导出 / 上传 / git / 登录」串成真实流程，
   核三处视图一致（响应 == 磁盘 == 再读一次）、并发写靠 `savedAt` 水位挡住、
   以及「一个模块失败不污染另一个模块的数据」——每个坏路径用例都对整个稿件根做前后快照比对，
@@ -136,6 +156,15 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
 - **登录这条契约单独锁**（`auth_test.go`）：单元层覆盖配置读取（两个环境变量都非空才启用、只配一个会警告并关闭、
   用户名 trim 而口令不 trim、UTF-8 凭据）、`Authorization` 各种畸形写法、定长时间比较、豁免路径与 401 形状；
   契约层用同一份 `apiPathsWant` 清单逐条断言「不带凭据 → 401 + `WWW-Authenticate`」「带对凭据 → 不再是 401」，
+- **日志与远端操作的现场单独锁**（`logging_test.go` / `git_op_test.go`）：前者钉级别门（`quiet` / `error` / `info` / `debug`
+  各出哪些行、认不出的级别退回 info 并警告）、内存环形缓冲（按行切、只留最近 400 行、每行入库前先过 `redactCred`、
+  `?since=<seq>` 增量与 `limit` 夹到 500）、可选日志文件与 2 MiB 轮转、`/api/logs` 的字段集合，
+  以及访问日志中间件「什么一定记、什么可以不记」（轮询类正常快速时不记；慢的与非 2xx 一定记；长时间操作记「开始」与「结束」两条）；
+  后者钉 `JUST_EDIT_GIT_REMOTE_TIMEOUT` / `JUST_EDIT_GIT_LOW_SPEED` 的解析口径（`10m` / `90s` / 裸秒数 / `0` 与负数 / 认不出的写法回默认并警告）、
+  哪些命令算「会走网络」从而带低速参数、单飞（`409 / category=busy`，克隆与远端操作互斥）、
+  硬超时（`504 / category=timeout`、正文带上限与环境变量名）、`/api/git/op-status` 的形状与守卫，
+  以及「git 失败但 stderr / stdout 全空」时正文也必须给一句结论。
+  这批用例里真起本地 git 的只有三条：`TestGitExec_GuardFillsOpStatusFromRealGitOutput`（`file://` 远端、不联网）、`git_boot_test.go` 里那组读真仓库的启动自检，以及 `TestGitExec_RealHangGetsKillsWithPlatformNote` —— 后者在 127.0.0.1 上开一个「只接受连接、一个字节都不回」的监听，把现场那一幕搬进测试（不碰外网；Windows 侧因此不用 `t.TempDir`，见 `childproc_windows.go` 的注释）。其余一律打桩。
 - **git 的命令行形状本身是契约**：`runGitCmd` 给每条 git 命令前置 `-c safe.directory=<rootDir>`
   （容器 / NAS 卷属主与镜像运行用户的 uid 不一致时，git 2.35.2+ 会拒绝干活），测试直接断被执行程序的 `Args`；
   「可疑所有权」文案里 git 点名的**别的**路径会补一条白名单并重试一次 —— 重试用例打桩 `runGitCmd`，
@@ -178,7 +207,7 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
   加本机无头 Chrome / Chromium / Edge，用 Node 内置的 `WebSocket` 直接说 Chrome DevTools Protocol 点真实界面，
   零 npm 依赖、只连 127.0.0.1。**整套用例默认就开着登录跑**：服务带 `JUST_EDIT_LOGIN_USER` / `JUST_EDIT_LOGIN_PASS`
   （中文用户名 + 带空格的口令）起来，启动阶段先在真实表单里登录一次，所以每条用例都走带凭据的路径。
-  18 条用例覆盖：首屏（遮罩 → 登录 → 列表填充）、加载稿件、选区标注条
+  19 条用例覆盖：首屏（遮罩 → 登录 → 列表填充）、加载稿件、选区标注条
   （出现 / 五个按钮文案 / 位于选区下方且不相交 / 换选区贴着新选区跟随 / `pointerdown` 不塌选区 /
   背景 alpha 与 `--menu-alpha` 一致 + 模糊）、点按钮落标注并同步顶栏类型、落盘与重载后还原、
   卡片「修改」（`created_at` 不变 `updated_at` 变）、标记解决与删除、编辑模式下不出标注条 + 保存写回磁盘
@@ -196,6 +225,10 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
   同时 Node 侧核对稿件根目录：没有 `.git` 残留、目录条目与用例开始前一字不差；清除凭据后菜单项又收起；
   克隆**进度**也被断言：被 400 挡下时进度区仍藏着，失败后进度区留着「本轮克隆：抓取远端 ｜ 已用 N 秒 ｜ 上限 10 分 0 秒」
   + 当前步骤 + git 原话 + 输出尾巴，Network 里能看到 `/api/git/clone-status` 被轮询过）、
+  Git 远端操作的现场与「服务器日志 / 诊断」面板（菜单里那一项的文案与 title；面板三块「当前在跑的 Git 操作 /
+  最近 Git 远端操作 / 服务器最近日志」都读真接口，recent 表里能看到上一条用例那次失败克隆（种类 / 远端 / 分类 / 用时）；
+  日志区按 `?since=` 游标增量刷、自动滚到底、自动刷新可停、关掉模态必须停轮询；一次「跑满上限」的 push 用页内
+  `fetch` 桩压成几秒（真等 5 分钟不现实），断言界面上「上限」「504」「timeout」的写法一字不差）、
   最后一条是全程零 console 错误。
   跑法：`.\build.ps1 -Target e2e` / `./build.sh e2e`；需要 Node ≥ 21 与本机浏览器，
   `JE_E2E_BROWSER` 可强制指定浏览器可执行文件。已知抖动：无头页起手是未聚焦态，第一次程序化 `addRange`
@@ -210,29 +243,40 @@ just-edit/                 全部 .go 都在同一个 package main，按职责�
   API.md                   接口参考：每条 REST 接口的入参 / 响应形状 / 下载头 / 状态码与错误语义
   DESIGN.md                设计与取舍：标注交互与定位、Markdown 渲染与链接分类、主题配色、Git 凭据流转、frp 实现
   DEVELOP.md               这份：测试五层、覆盖率怎么生成怎么卡线、徽章守护、构建脚本目标、目录结构
-  main.go                  启动：参数/环境变量、go:embed 静态资源、路由表、CORS / 登录中间件、退出时的信号处理
+  main.go                  启动：参数/环境变量、日志装配（级别 / 文件 / 环形缓冲）、go:embed 静态资源、路由表、
+                           withAccessLog(withCORS(withAuth(mux))) 这条中间件链、退出时的信号处理
   auth.go                  登录：-login / -password 与两个环境变量的优先级、HTTP Basic 中间件、/api/auth-status
   documents.go             稿件文件：数据模型（Range / Annotation）、目录列表、读 / 写 / 上传
   annotations.go           审阅标注：.just-edit/ 持久化读写、增删改查接口、导出 JSON / Markdown
-  git.go                   Git：内存态凭据 + 自充一次性 credential helper + 状态 / 分支 / 提交 / 远端接口
+  git.go                   Git：内存态凭据 + 自充一次性 credential helper + 状态 / 分支 / 提交 / 远端接口；
+                           远端操作（fetch/pull/push/ls-remote）的三层护栏 —— 单飞（409 busy）、
+                           硬超时（504 timeout，到点按进程组杀整组）、低速看门狗，外加 GET /api/git/op-status 现场
+  logging.go               日志基础设施：级别门（quiet/error/info/debug）、内存环形缓冲（最近 400 行，逐行脱敏）、
+                           可选日志文件（超 2 MiB 轮转成 .1）、访问日志中间件、GET /api/logs
+  childproc_unix.go        非 Windows（`//go:build !windows`）：Setpgid + 按进程组 SIGKILL、经 /proc 枚举孙进程、
+                           容器 PID 1 的收尸（reapAdoptedZombies / reapPIDs）、目录属主 uid/gid（dirOwner）
+  childproc_windows.go     Windows（`//go:build windows`）：没有 POSIX 进程组 → 只 Kill 直接子进程；
+                           枚举与收尸是空实现，dirOwner 不报 uid/gid
   frpc.go                  frp 隧道监督：拉起 frpc、接管日志与连线判定、/api/frp/status、退出时收子进程
   frpc_guard_linux.go      Linux：带 PDEATHSIG 启动 frpc（fork 在永不退出的锁定线程上）
   frpc_guard_other.go      非 Linux：普通启动，退出只靠 SIGINT/SIGTERM/SIGHUP
   util.go                  小工具：JSON 响应、resolve() 路径解析（防穿越）、环境变量读取、地址显示
   *_test.go                单元层：每个 .go 一份同名测试（util / main / documents / annotations / git /
-                           git_http / git_clone / frpc / frpc_guard_other / frpc_guard_linux / auth）；
-                           git_clone_test.go 单独一份是因为克隆有「四步流程 + 回滚现场 + 超时（504）+ 进度状态与 `clone-status` 接口」
-  这组自己的用例；
+                           git_http / git_clone / git_op / logging / frpc / frpc_guard_other / frpc_guard_linux / auth）。
+                           git_clone_test.go 与 git_op_test.go 没有同名的 .go，它们各锁一组行为：克隆 = 「四步流程 + 回滚现场 + 超时（504）+ 进度状态与
+                           `clone-status` 接口」；git_op_test.go = 「单飞（409 busy，克隆与远端操作互斥）+
+                           硬超时（504 timeout）+ `op-status` 现场形状 + 低速看门狗只加在会走网络的命令上」。
                            契约层：api_test.go +
-                           api_helpers_test.go 用真 HTTP 打真路由表（挂的就是线上那条
-                           withCORS(withAuth(mux)) 链）；集成层：integration_test.go 跨模块场景。
+                           api_helpers_test.go 用真 HTTP 打真路由表（挂 withCORS(withAuth(mux)) 链；生产链
+                           最外层还多一层 withAccessLog，它只写日志、不改响应，所以契约层不挂它，
+                           那部分用例在 logging_test.go 里）；集成层：integration_test.go 跨模块场景。
                            全部用 gomocker v2 打桩，见「测试与覆盖率」
   scripts/                   仓库自己的小工具（只用 Node 内置模块）：check-badges.cjs 核对覆盖率徽章、
                              cover2lcov.cjs 把 Go profile 与 JS 合并结果转成 LCOV 交给 Coveralls
   jsunit/                    前端 JS 自测：load.cjs（用 node:vm 把浏览器脚本装进空 window）、
-                             markdown.test.cjs / annotations.test.cjs（node --test，零 npm 依赖）、
+                             markdown.test.cjs / annotations.test.cjs / app-gitops.test.cjs（node --test，零 npm 依赖）、
                              coverage.cjs（把 NODE_V8_COVERAGE 聚合成行覆盖率并卡下限）、README.md（怎么跑、怎么写新测试）
-  e2e/                       浏览器端到端：run.cjs（入口 + 18 条用例，走 CDP）、cdp.cjs（CDP 客户端与
+  e2e/                       浏览器端到端：run.cjs（入口 + 19 条用例，走 CDP）、cdp.cjs（CDP 客户端与
                              端口 / 进程工具）、fixtures.cjs（夹具稿件）、README.md（怎么跑、怎么加用例）
   .github/workflows/       ci.yaml：ubuntu + windows 跑 gofmt / vet / node --check / node --test jsunit /
                            go test -gcflags=all=-l（卡整包覆盖率 = 100.0%），外加一个 e2e job 跑无头浏览器端到端
