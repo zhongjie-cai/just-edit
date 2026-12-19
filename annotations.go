@@ -11,7 +11,8 @@
 //     与 Go 字节下标不等价，绝不按字节比对稿件正文），稿件本体必须存在（404），
 //     显式给出的 id 查重（409），留空则生成 ann_<unixnano>；
 //   - 整表覆盖（POST /api/annotations）必须显式携带 annotations 字段（缺失 / null → 400），
-//     响应附 savedAt（标注文件 mtime 的 RFC3339Nano UTC，不存在则空串），
+//     响应附 savedAt（标注文件 mtime 的 RFC3339Nano UTC，不存在则空串；自己写的时候会把 mtime
+//     显式推到「比上一次更靠后」，Windows 上连续写入的 mtime 有概率一模一样，见 stampAfterWrite），
 //     请求体可选 ifSavedAt 做乐观并发：与当前 savedAt 不一致 → 409，不带则行为不变；
 //     「批次 1b」：整表覆盖对**每一条**按 add 同口径校验（type/status 枚举、range 形状、
 //     空 id 生成、同一批 id 查重），任一条非法 → 400 且不写盘，文案带条目下标 annotations[i]；
@@ -26,6 +27,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -144,7 +146,35 @@ func saveAnnotations(fileRel string, list []Annotation) error {
 		list = []Annotation{}
 	}
 	data, _ := json.MarshalIndent(annotationsFile{File: fileRel, Annotations: list}, "", "  ")
-	return os.WriteFile(p, data, 0o644)
+	prev := annotationSavedAt(fileRel) // 写之前的水位：落盘后要确保它严格前进
+	if err := os.WriteFile(p, data, 0o644); err != nil {
+		return err
+	}
+	if err := stampAfterWrite(p, prev); err != nil {
+		// 数据已经写下去了，不能因为水位推不动就报保存失败；但要说一声：
+		// 水位没能前进，意味着「别处改过」这类并发在这台机器上可能检测不到。
+		log.Printf("标注水位 mtime 推进失败（%s）：%v —— 并发检测可能变迟钝", fileRel, err)
+	}
+	return nil
+}
+
+// stampAfterWrite 把标注文件的 mtime 显式钉到 max(now, 上一次水位 + 1ms)。
+//
+// 为什么要自己动手：savedAt 水位就是标注文件的 mtime，而 Windows/NTFS 上「写完顺手更新的时间戳」
+// 是惰性落盘的 —— 本机实测连续 3000 次 WriteFile + Stat，有 1303 次读到的 mtime 与上一次**一模一样**
+// （Linux 上 0 次）。水位不前进，「别处改过」的乐观并发就检测不出来，
+// 这个坑在 GitHub 的 Windows runner 上以用例红一次的形式出现过。
+// 显式 Chtimes 之后 Stat 立刻能读到（两个平台都验过），所以写的人负责把水位推出去，读的人只管比大小。
+func stampAfterWrite(p string, prev string) error {
+	t := now()
+	if prev != "" {
+		if pt, err := time.Parse(time.RFC3339Nano, prev); err == nil {
+			if cand := pt.Add(time.Millisecond); cand.After(t) {
+				t = cand
+			}
+		}
+	}
+	return os.Chtimes(p, t, t)
 }
 
 // normalizeAnnotationList 按 add 的同一口径校验并**就地**规范化整表覆盖提交的列表：

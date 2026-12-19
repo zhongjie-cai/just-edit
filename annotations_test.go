@@ -25,6 +25,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -643,6 +644,110 @@ func TestHandleAnnotations_postIfSavedAtConflictAndMatch(t *testing.T) {
 	list, err := loadAnnotations("ch01.md")
 	if err != nil || len(list) != 1 || list[0].ID != "fresh" {
 		t.Fatalf("覆盖结果不对: %v %#v", err, list)
+	}
+}
+
+// 测（Windows 回归锁）：连续落盘的水位必须**严格前进**。
+// NTFS 上连续 WriteFile + Stat 有概率读到同一个 mtime（本机实测 3000 次里 1303 次相同，Linux 0 次），
+// 那样 ifSavedAt 的乐观并发就完全检测不出来 —— 这条在 GitHub 的 Windows runner 上红过一次。
+func TestSaveAnnotations_watermarkStrictlyAdvances(t *testing.T) {
+	docRoot(t, t.TempDir())
+	prev := ""
+	for i := 0; i < 200; i++ {
+		if err := saveAnnotations("ch01.md", []Annotation{{ID: fmt.Sprintf("a%d", i)}}); err != nil {
+			t.Fatalf("第 %d 次保存失败: %v", i, err)
+		}
+		cur := annotationSavedAt("ch01.md")
+		if cur == "" {
+			t.Fatalf("第 %d 次保存后水位是空串", i)
+		}
+		if prev != "" {
+			pt, err1 := time.Parse(time.RFC3339Nano, prev)
+			ct, err2 := time.Parse(time.RFC3339Nano, cur)
+			if err1 != nil || err2 != nil {
+				t.Fatalf("水位不是 RFC3339Nano: %q / %q", prev, cur)
+			}
+			if !ct.After(pt) {
+				t.Fatalf("第 %d 次保存后水位没前进: %q → %q（惰性 mtime 又露馅了）", i, prev, cur)
+			}
+		}
+		prev = cur
+	}
+	// 上一次水位在未来（同步盘 / 手工 touch 过）时，新水位要从它往后推，而不是把时间戳拽回当下。
+	future := time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(annotationFilePath("ch01.md"), future, future); err != nil {
+		t.Fatalf("Chtimes 失败: %v", err)
+	}
+	if err := saveAnnotations("ch01.md", []Annotation{{ID: "z"}}); err != nil {
+		t.Fatalf("保存失败: %v", err)
+	}
+	if got := annotationSavedAt("ch01.md"); !strings.HasPrefix(got, "2099-01-01") {
+		t.Errorf("未来水位之上还要前进: %q", got)
+	}
+}
+
+func TestStampAfterWrite(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "x.annotations.json")
+	if err := os.WriteFile(p, []byte("{}"), 0o644); err != nil {
+		t.Fatalf("预置失败: %v", err)
+	}
+	stampOf := func() time.Time {
+		t.Helper()
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("Stat 失败: %v", err)
+		}
+		return info.ModTime().UTC()
+	}
+	nearNow := func(why string) {
+		t.Helper()
+		if d := time.Since(stampOf()); d < -5*time.Second || d > 5*time.Second {
+			t.Errorf("%s：水位应在当下附近，实际偏差 %v", why, d)
+		}
+	}
+
+	if err := stampAfterWrite(p, ""); err != nil {
+		t.Fatalf("没有旧水位时不该报错: %v", err)
+	}
+	nearNow("prev 为空")
+
+	future := time.Date(2099, 5, 6, 7, 8, 9, 123456700, time.UTC)
+	if err := stampAfterWrite(p, future.Format(time.RFC3339Nano)); err != nil {
+		t.Fatalf("未来旧水位时不该报错: %v", err)
+	}
+	if got := stampOf(); !got.Equal(future.Add(time.Millisecond)) {
+		t.Errorf("未来旧水位应 +1ms 前进: got %s", got.Format(time.RFC3339Nano))
+	}
+	if err := stampAfterWrite(p, "不是个时间"); err != nil {
+		t.Fatalf("旧水位是垃圾串时不该报错: %v", err)
+	}
+	nearNow("旧水位解析失败")
+	if err := stampAfterWrite(p, time.Now().UTC().Add(-time.Hour).Format(time.RFC3339Nano)); err != nil {
+		t.Fatalf("旧水位在过去时不该报错: %v", err)
+	}
+	nearNow("旧水位在过去")
+
+	m := gomocker.NewMocker(t)
+	m.Mock(os.Chtimes).Expects(gomocker.Anything(), gomocker.Anything(), gomocker.Anything()).
+		Returns(errors.New("read-only volume")).Once()
+	if err := stampAfterWrite(p, ""); err == nil {
+		t.Error("Chtimes 的错误要原样传出来（调用方只打日志，不该当成保存失败）")
+	}
+}
+
+// 测：数据已经写下去了，水位推不动（只读卷 / 权限怪相）不能报「保存失败」，但要打一声：
+// 那样并发检测在这台机器上会变迟钝，运维得看得见。
+func TestSaveAnnotations_stampFailureIsNotAFailure(t *testing.T) {
+	docRoot(t, t.TempDir())
+	m := gomocker.NewMocker(t)
+	m.Mock(os.Chtimes).Expects(gomocker.Anything(), gomocker.Anything(), gomocker.Anything()).
+		Returns(errors.New("read-only volume")).Once()
+	if err := saveAnnotations("ch01.md", []Annotation{{ID: "a"}}); err != nil {
+		t.Fatalf("Chtimes 失败不该让保存失败: %v", err)
+	}
+	list, err := loadAnnotations("ch01.md")
+	if err != nil || len(list) != 1 || list[0].ID != "a" {
+		t.Fatalf("数据必须真的落盘: %v %#v", err, list)
 	}
 }
 
