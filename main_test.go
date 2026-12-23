@@ -11,6 +11,7 @@ package main
 //	go tool cover -func=coverage_main.out
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -22,10 +23,10 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 
 	"github.com/zhongjie-cai/gomocker/v2"
 )
@@ -88,11 +89,34 @@ func stubStartupBoilerplate(m gomocker.Mocker, visitCallback bool) {
 
 // stubStartupTail 打桩 main() 后半段（静态资源 / frpc / 信号 / 监听），
 // 让被 log.Fatal 或 os.Exit 打断后继续往下走的 main() 依旧不会真干活。
+// 监听现在跑在 main 里的 goroutine：Stub 返回后 serveDone 收到值，main 的 select 走「服务退出」分支收尾。
 func stubStartupTail(m gomocker.Mocker, listenErr error) {
 	m.Stub(fs.Sub).Returns(os.DirFS(os.TempDir()), nil).Once()
 	m.Stub(startFrpc).Returns().Once()
 	m.Stub(signal.Notify).Returns().Once()
 	m.Stub((*http.Server).ListenAndServe).Returns(listenErr).Once()
+}
+
+// stubShutdownFlow 把 Shutdown 与 ListenAndServe 桩成「真在监听」的配套行为：
+// ListenAndServe 阻塞到 Shutdown 被调过才返回 http.ErrServerClosed（真服务的语义就是这一来一回），
+// main 的 select 因此在「信号」与「serveDone」之间不会赛跑，用例完全确定。
+// shutdownErr 用来模拟优雅关闭超时（context.DeadlineExceeded）等情形。
+func stubShutdownFlow(m gomocker.Mocker, shutdownErr error, shutdownCalled chan struct{}) {
+	m.Mock((*http.Server).Shutdown).Expects(gomocker.Anything(), gomocker.Anything()).Returns(shutdownErr).
+		SideEffects(gomocker.GeneralSideEffect(0, func() { close(shutdownCalled) })).Once()
+	m.Mock((*http.Server).ListenAndServe).Expects(gomocker.Anything()).Returns(http.ErrServerClosed).
+		SideEffects(gomocker.GeneralSideEffect(0, func() { <-shutdownCalled })).Once()
+}
+
+// stubNotifyWithSignal 桩 signal.Notify：捕获 main 注册的信号通道，并当场喂一个 SIGTERM。
+// 通道由 main 自己创建、缓冲 1，发送不会阻塞；main 到 select 时信号已经在队列里。
+// （新 main() 的优雅关闭同步跑在 main 里，信号必须在 main() 返回前送达，不能再像旧写法那样 main 返回后补发。）
+func stubNotifyWithSignal(m gomocker.Mocker, sigOut *chan<- os.Signal) {
+	m.Stub(signal.Notify).Returns().
+		SideEffects(gomocker.ParamSideEffect[chan<- os.Signal](0, 1, func(c chan<- os.Signal) {
+			*sigOut = c
+			c <- syscall.SIGTERM
+		})).Once()
 }
 
 // ---------------- withCORS ----------------
@@ -246,7 +270,8 @@ func TestMain_runsAsGitCredentialHelper(t *testing.T) {
 	}
 }
 
-// 分支 2：正常启动且是 git 仓库 + 环境里预置了凭据 + 收到退出信号。
+// 分支 2：正常启动且是 git 仓库 + 环境里预置了凭据 + 收到退出信号 → 优雅关闭整序：
+// 信号到达 → Shutdown 被调 → 收 frpc → os.Exit(0)。次序用 seq 钉死（三步都在 main 自己的 goroutine 里同步发生）。
 func TestMain_happyPathDetectsGitRepoAndStopsOnSignal(t *testing.T) {
 	keepGlobalsRestored(t)
 	clearStartupEnv(t)
@@ -258,9 +283,10 @@ func TestMain_happyPathDetectsGitRepoAndStopsOnSignal(t *testing.T) {
 	gitCredStore = nil
 
 	var sigCh chan<- os.Signal
-	exitSeen := make(chan int, 4)
-	stopped := make(chan struct{}, 2)
 	startedFrpcWith := "unset"
+	shutdownCalled := make(chan struct{})
+	seq := []string{}
+	exitCode := -1
 
 	m := gomocker.NewMocker(t)
 	stubStartupBoilerplate(m, true) // flag.Visit 里把真回调叫起来：explicit["root"] = true
@@ -274,15 +300,13 @@ func TestMain_happyPathDetectsGitRepoAndStopsOnSignal(t *testing.T) {
 	m.Stub(logGitLimits).Returns().Once()
 	m.Mock(startFrpc).Expects("").Returns().
 		SideEffects(gomocker.GeneralSideEffect(0, func() { startedFrpcWith = "called" })).Once()
-	// signal.Notify 是变参签名，Mock 的 Expects 要把三个信号逐个写出来才比得上；
-	// 这里只关心拿到那个通道，所以用 Stub + 参数副作用捕获。
-	m.Stub(signal.Notify).Returns().
-		SideEffects(gomocker.ParamSideEffect[chan<- os.Signal](0, 1, func(c chan<- os.Signal) { sigCh = c })).Once()
-	m.Mock((*http.Server).ListenAndServe).Expects(gomocker.Anything()).Returns(nil).Once()
+	// signal.Notify 是变参签名，这里捕获通道并当场喂 SIGTERM（见 stubNotifyWithSignal 的说明）。
+	stubNotifyWithSignal(m, &sigCh)
+	stubShutdownFlow(m, nil, shutdownCalled) // Shutdown 成功；ListenAndServe 等 Shutdown 之后才返回
 	m.Mock(stopFrpc).Expects(gomocker.Anything()).Returns().
-		SideEffects(gomocker.GeneralSideEffect(0, func() { stopped <- struct{}{} })).Once()
+		SideEffects(gomocker.GeneralSideEffect(0, func() { seq = append(seq, "stopFrpc") })).Once()
 	m.Mock(os.Exit).Expects(gomocker.Anything()).Returns().
-		SideEffects(gomocker.ParamSideEffect[int](0, 1, func(code int) { exitSeen <- code })).Once()
+		SideEffects(gomocker.ParamSideEffect[int](0, 1, func(code int) { seq = append(seq, "exit"); exitCode = code })).Once()
 
 	main()
 
@@ -301,23 +325,51 @@ func TestMain_happyPathDetectsGitRepoAndStopsOnSignal(t *testing.T) {
 	if sigCh == nil {
 		t.Fatal("没拿到 main 注册的信号通道")
 	}
-
-	// 把信号喂给 main 里的退出兜底 goroutine。这个 goroutine 是「log → stopFrpc → os.Exit」三步，
-	// 只等 stopFrpc 那一步就断言 os.Exit 会赶上竞态（桩已被 Cleanup 还原就可能记不到），
-	// 所以两步都要等：先等 stopFrpc 落地，再等 os.Exit 被叫到。
-	sigCh <- syscall.SIGTERM
 	select {
-	case <-stopped:
-	case <-time.After(3 * time.Second):
-		t.Fatal("信号没触发 stopFrpc")
+	case <-shutdownCalled:
+	default:
+		t.Fatal("信号没触发 http.Server.Shutdown")
 	}
-	select {
-	case code := <-exitSeen:
-		if code != 0 {
-			t.Fatalf("信号退出应 os.Exit(0), got %d", code)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("没等到 os.Exit 被调用")
+	if len(seq) != 2 || seq[0] != "stopFrpc" || seq[1] != "exit" || exitCode != 0 {
+		t.Fatalf("信号退出次序必须是 Shutdown→收frpc→Exit(0)，实际事件流：先 Shutdown（上面已钉），随后 %v code=%d", seq, exitCode)
+	}
+}
+
+// 分支 2a'：Shutdown 超时（ctx 到点）→ 也要收 frpc 并 os.Exit(0)，日志里写清楚没关干净。
+func TestMain_gracefulShutdownTimeoutStillExits(t *testing.T) {
+	keepGlobalsRestored(t)
+	clearStartupEnv(t)
+	buf := captureLogOutput(t)
+	rootDir = t.TempDir()
+	shutdownCalled := make(chan struct{})
+	seq := []string{}
+	exitCode := -1
+
+	m := gomocker.NewMocker(t)
+	stubStartupBoilerplate(m, false)
+	m.Mock(isCredentialHelperCall).Expects(gomocker.Anything()).Returns(false).Once()
+	m.Mock(setupLogging).Expects(gomocker.Anything(), gomocker.Anything()).Returns("stub note", nil).Once() // 保住日志捕获缓冲
+	m.Stub(filepath.Abs).Returns(`C:\fake\root`, nil).Once()
+	m.Stub(os.MkdirAll).Returns(nil).Once()
+	m.Stub(exec.LookPath).Returns("", errors.New("git not found")).Once()
+	var sigCh chan<- os.Signal
+	stubNotifyWithSignal(m, &sigCh)
+	stubShutdownFlow(m, context.DeadlineExceeded, shutdownCalled) // 模拟在 5s 上限内没关完
+	m.Mock(stopFrpc).Expects(gomocker.Anything()).Returns().
+		SideEffects(gomocker.GeneralSideEffect(0, func() { seq = append(seq, "stopFrpc") })).Once()
+	m.Mock(os.Exit).Expects(gomocker.Anything()).Returns().
+		SideEffects(gomocker.ParamSideEffect[int](0, 1, func(code int) { seq = append(seq, "exit"); exitCode = code })).Once()
+
+	main()
+
+	if sigCh == nil {
+		t.Fatal("没拿到信号通道")
+	}
+	if len(seq) != 2 || seq[0] != "stopFrpc" || seq[1] != "exit" || exitCode != 0 {
+		t.Fatalf("Shutdown 超时后仍要收 frpc 并退出 0，实际 %v code=%d", seq, exitCode)
+	}
+	if s := buf.String(); !strings.Contains(s, "没能完整优雅关闭") {
+		t.Errorf("超时至少要记一行：\n%s", s)
 	}
 }
 
@@ -463,7 +515,7 @@ func TestMain_exitsOneWhenListenAndServeFails(t *testing.T) {
 	}
 }
 
-// 分支 7：服务正常关闭（http.ErrServerClosed）→ 不算错误，不收 frpc、不退出。
+// 分支 7：服务正常关闭（http.ErrServerClosed）→ 不算错误，不收 frpc、不退出（防优雅关闭改动把它回归成错误分支）。
 func TestMain_ignoresErrServerClosed(t *testing.T) {
 	keepGlobalsRestored(t)
 	clearStartupEnv(t)
@@ -479,6 +531,7 @@ func TestMain_ignoresErrServerClosed(t *testing.T) {
 	m.Stub(startFrpc).Returns().Once()
 	m.Stub(signal.Notify).Returns().Once()
 	m.Mock((*http.Server).ListenAndServe).Expects(gomocker.Anything()).Returns(http.ErrServerClosed).Once()
+	m.Mock((*http.Server).Shutdown).NotCalled()
 	m.Mock(stopFrpc).NotCalled()
 	m.Mock(os.Exit).NotCalled()
 
@@ -537,5 +590,220 @@ func TestMain_warnsWhenCredentialEnvIsHalf(t *testing.T) {
 	credMu.Unlock()
 	if cred != nil {
 		t.Fatalf("只给一半时不该预置凭据: %#v", cred)
+	}
+}
+
+// ---------------- -root 不能是文件系统根（footgun 兜底） ----------------
+
+// 纯函数口径：根的父目录就是自己。两侧语义不同的写法（Windows 盘符）按 GOOS 分别期望；
+// 关键是这条判定只吃 filepath.Abs 的产物（见下面的 ThroughAbs 用例），裸 "/" / "c:" 到不了它面前。
+func TestIsFileSystemRoot_Table(t *testing.T) {
+	isWin := runtime.GOOS == "windows"
+	for _, tc := range []struct {
+		in       string
+		wantWin  bool
+		wantUnix bool
+	}{
+		{"/", false, true},                  // Linux 根；Windows 上裸 "/" 是「当前盘的相对根」，Abs 会归一成 "C:\" 再被抓住
+		{"/data", false, false},             // 正常容器数据目录
+		{"/opt/books", false, false},        // 正常子目录
+		{`C:\`, true, false},                // Windows 卷根（Abs 后的最终形态）
+		{`c:\`, true, false},                // 小写盘符变体：判定必须一致
+		{`C:`, false, false},                // 无分隔符的盘符名：Dir 给 "C:."；Abs("c:") 只会是「该盘当前目录」，本就不是根
+		{`c:`, false, false},                // 同上 + 小写
+		{`C:\Users\zhong\go`, false, false}, // 开发机上的正常 cwd
+	} {
+		want := tc.wantUnix
+		if isWin {
+			want = tc.wantWin
+		}
+		if got := isFileSystemRoot(tc.in); got != want {
+			t.Errorf("isFileSystemRoot(%q) = %v, want %v (GOOS=%s)", tc.in, got, want, runtime.GOOS)
+		}
+	}
+}
+
+// 实战组合：判定吃的是 filepath.Abs 之后的值 —— 两侧平台上把 "/"（或本平台分隔符）喂给 Abs，结果都必须被判成根；
+// 普通临时目录的 Abs 结果不得误伤。这正是 Dockerfile 无 WORKDIR 时 `-root .`（cwd=/）炸出的形态。
+func TestIsFileSystemRoot_ThroughAbs(t *testing.T) {
+	for _, in := range []string{"/", string(filepath.Separator)} {
+		abs, err := filepath.Abs(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !isFileSystemRoot(abs) {
+			t.Errorf("Abs(%q) = %s，必须被判成文件系统根", in, abs)
+		}
+	}
+	dirAbs, err := filepath.Abs(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if isFileSystemRoot(dirAbs) {
+		t.Errorf("正常临时目录 %s 不该被判成根", dirAbs)
+	}
+}
+
+// main() 集成路径：filepath.Abs 解析出本平台根（Linux "/"、Windows `C:\`）→ 拒绝启动：
+// logErrorf 说清楚该怎么改（-root /opt/data），并走 os.Exit(1) 的失败路径；绝不落 MkdirAll。
+func TestMain_rejectsFileSystemRoot(t *testing.T) {
+	keepGlobalsRestored(t)
+	clearStartupEnv(t)
+	buf := captureLogOutput(t)
+	rootDir = "." // 就是那个 footgun 的默认值；Abs 桩成本平台根，模拟容器里没有 WORKDIR 的 cwd
+	platformRoot := "/"
+	if runtime.GOOS == "windows" {
+		platformRoot = `C:\`
+	}
+	exitCodes := []int{}
+
+	m := gomocker.NewMocker(t)
+	stubStartupBoilerplate(m, false)
+	m.Mock(isCredentialHelperCall).Expects(gomocker.Anything()).Returns(false).Once()
+	m.Mock(setupLogging).Expects(gomocker.Anything(), gomocker.Anything()).Returns("stub note", nil).Once() // 保住日志捕获缓冲
+	m.Stub(filepath.Abs).Returns(platformRoot, nil).Once()
+	m.Mock(os.Exit).Expects(gomocker.Anything()).Returns().
+		SideEffects(gomocker.ParamSideEffect[int](0, 1, func(code int) { exitCodes = append(exitCodes, code) })).Once()
+	m.Stub(os.MkdirAll).Returns(nil).Once() // 被桩 os.Exit 打断后 main 会继续：绝不能真往根上建目录
+	m.Stub(exec.LookPath).Returns("", errors.New("git not found")).Once()
+	stubStartupTail(m, nil)
+
+	main()
+
+	if len(exitCodes) != 1 || exitCodes[0] != 1 {
+		t.Fatalf("root=文件系统根应 os.Exit(1) 一次, got %v", exitCodes)
+	}
+	s := buf.String()
+	if !strings.Contains(s, "拒绝启动") || !strings.Contains(s, "文件系统根") {
+		t.Errorf("要有一句说清拒绝原因:\n%s", s)
+	}
+	if !strings.Contains(s, "-root /opt/data") {
+		t.Errorf("拒绝行要给出能照抄的修法（-root /opt/data）:\n%s", s)
+	}
+}
+
+// ---------------- isGitRepo 新鲜度：失败即失效 / 顺手重探 ----------------
+
+// markGitRepoStale：仓库态 + 「not a git repository」 → 翻 false 并记一行。
+func TestMarkGitRepoStale_FlipsToFalseOnNotRepo(t *testing.T) {
+	buf := captureLogOutput(t)
+	withGitRepo(t, true)
+	rootDir = t.TempDir()
+
+	markGitRepoStale("fatal: not a git repository (or any of the parent directories): .git", "")
+
+	if isGitRepo {
+		t.Fatal("命中 not-a-git-repository 文案后状态必须失效")
+	}
+	if s := buf.String(); !strings.Contains(s, "[git]") || !strings.Contains(s, "失效") {
+		t.Errorf("失效要记一行（[git] 标签）:\n%s", s)
+	}
+}
+
+// markGitRepoStale：「does not appear to be a git repository」（fetch/ls-remote 的文案，在 stdout 里）。
+// 大小写混杂也要命中（classifyGit 交给分类器的文本并不一律小写）。
+func TestMarkGitRepoStale_ClonePhraseAndCaseInsensitive(t *testing.T) {
+	captureLogOutput(t)
+	withGitRepo(t, true)
+	markGitRepoStale("", "fatal: 'https://gitee.com/x/y.git' DOES NOT appear to be a Git repository")
+	if isGitRepo {
+		t.Fatal("does-not-appear 文案（含大写变体、且出现在 stdout）也必须触发失效")
+	}
+}
+
+// markGitRepoStale：已经是非仓库态 → 静默（不刷日志）；无关失败 → 状态不动。
+func TestMarkGitRepoStale_QuietWhenAlreadyFalseOrUnrelated(t *testing.T) {
+	buf := captureLogOutput(t)
+
+	withGitRepo(t, false)
+	markGitRepoStale("fatal: not a git repository (or any of the parent directories): .git", "")
+	if s := buf.String(); s != "" {
+		t.Errorf("本来就是非仓库态时不该再刷一行:\n%s", s)
+	}
+
+	withGitRepo(t, true)
+	markGitRepoStale("remote: rejected (non-fast-forward)", "To https://github.com/x/y.git")
+	if !isGitRepo {
+		t.Fatal("与「不是仓库」无关的失败不该失效状态")
+	}
+	if s := buf.String(); s != "" {
+		t.Errorf("无关失败同样不该记行:\n%s", s)
+	}
+}
+
+// reprobeGitRepo：已是仓库 → 一次都不探（LookPath 与 runGit 都不许被叫到）。
+func TestReprobeGitRepo_AlreadyRepoProbesNothing(t *testing.T) {
+	captureLogOutput(t)
+	withGitRepo(t, true)
+	m := gomocker.NewMocker(t)
+	m.Mock(exec.LookPath).NotCalled()
+	m.Mock(runGit).NotCalled()
+	reprobeGitRepo()
+	if !isGitRepo {
+		t.Fatal("重探不该把仓库态弄丢")
+	}
+}
+
+// reprobeGitRepo：git 不在 PATH → 不白跑 rev-parse，状态保持 false。
+func TestReprobeGitRepo_NoGitBinaryStaysFalse(t *testing.T) {
+	captureLogOutput(t)
+	withGitRepo(t, false)
+	m := gomocker.NewMocker(t)
+	m.Mock(exec.LookPath).Expects("git").Returns("", errors.New("not found")).Once()
+	m.Mock(runGit).NotCalled()
+	reprobeGitRepo()
+	if isGitRepo {
+		t.Fatal("没有 git 时不该把状态翻成仓库")
+	}
+}
+
+// reprobeGitRepo：外面 git init 过了 → rev-parse 回 true，状态恢复并记一行。
+func TestReprobeGitRepo_RecoversAfterGitInit(t *testing.T) {
+	buf := captureLogOutput(t)
+	withGitRepo(t, false)
+	rootDir = t.TempDir()
+	m := gomocker.NewMocker(t)
+	m.Mock(exec.LookPath).Expects("git").Returns("/usr/bin/git", nil).Once()
+	m.Mock(runGit).Expects("rev-parse", "--is-inside-work-tree").Returns("true\n", "", nil).Once()
+
+	reprobeGitRepo()
+
+	if !isGitRepo {
+		t.Fatal("rev-parse 回 true 时必须恢复成仓库态")
+	}
+	if s := buf.String(); !strings.Contains(s, "[git]") || !strings.Contains(s, "恢复") {
+		t.Errorf("恢复要记一行:\n%s", s)
+	}
+}
+
+// reprobeGitRepo：探了但还不是仓库（回 false / 命令出错）→ 状态保持 false，也不记恢复行。
+func TestReprobeGitRepo_StillNotARepo(t *testing.T) {
+	buf := captureLogOutput(t)
+	withGitRepo(t, false)
+	m := gomocker.NewMocker(t)
+	m.Mock(exec.LookPath).Expects("git").Returns("/usr/bin/git", nil).Once()
+	m.Mock(runGit).Expects("rev-parse", "--is-inside-work-tree").Returns("false\n", "", nil).Once()
+
+	reprobeGitRepo()
+
+	if isGitRepo {
+		t.Fatal("探回 false 就保持非仓库")
+	}
+	if s := buf.String(); strings.Contains(s, "恢复") {
+		t.Errorf("没恢复成功不该记恢复行:\n%s", s)
+	}
+}
+
+func TestReprobeGitRepo_ProbeErrorKeepsFalse(t *testing.T) {
+	captureLogOutput(t)
+	withGitRepo(t, false)
+	m := gomocker.NewMocker(t)
+	m.Mock(exec.LookPath).Expects("git").Returns("/usr/bin/git", nil).Once()
+	m.Mock(runGit).Expects("rev-parse", "--is-inside-work-tree").Returns("", "", errors.New("git boom")).Once()
+
+	reprobeGitRepo()
+
+	if isGitRepo {
+		t.Fatal("探测命令本身失败时保持非仓库")
 	}
 }

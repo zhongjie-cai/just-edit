@@ -4,6 +4,7 @@
 package main
 
 import (
+	"context"
 	"embed"
 	"flag"
 	"io/fs"
@@ -31,6 +32,10 @@ var (
 	version   = "1.2.0"
 	isGitRepo bool
 )
+
+// gracefulShutdownTimeout：收到退出信号后给在途请求（含前端刚 POST 到一半的保存）的收尾上限。
+// 到点就不再等慢请求，照旧收 frpc 退出 —— 这个值必须明显小于容器编排的强制杀窗口。
+const gracefulShutdownTimeout = 5 * time.Second
 
 // ---------------- 启动 ----------------
 
@@ -76,6 +81,16 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// footgun 兜底：默认 -root "." 落在容器里（Dockerfile 的 runner 没有 WORKDIR，cwd 就是 /）
+	// 会把**整个容器文件系统**变成稿件根 —— /api/file?path=etc/passwd 直接能读。
+	// 绝对路径化之后只要「父目录等于自己」就是文件系统根（Linux "/"、Windows "C:\"），一律拒绝启动。
+	if isFileSystemRoot(abs) {
+		logErrorf("[boot] 拒绝启动：%s 解析出来是文件系统根（%s）。稿件根不能是整个文件系统 —— "+
+			"这样容器/机器上的每一个文件都成了可读写稿件（/api/file?path=etc/passwd 之类直接命中）。"+
+			"请把 -root 指到一个放稿件的数据子目录（例如 -root /opt/data，或环境变量 %s=/opt/data）。",
+			rootDir, abs, envRoot)
+		os.Exit(1)
+	}
 	rootDir = abs
 	frpcShown := strings.TrimSpace(frpcConfig)
 	if frpcShown == "" {
@@ -84,8 +99,10 @@ func main() {
 	logInfof("[boot] 日志：%s（级别来自 %s，文件来自 %s）", logNote,
 		configSource(explicit[flagLogLevel], envLogLevel, os.Getenv(envLogLevel)),
 		configSource(explicit[flagLogFile], envLogFile, os.Getenv(envLogFile)))
-	logInfof("[boot] config: root=%s (%s), addr=%s (%s), frpcConfig=%s (%s)",
-		rootDir, configSource(explicit["root"], envRoot, envRootVal),
+	// 稿件根单独一行：出事故时第一眼看的就是「它到底落在哪、是谁给的」。
+	logInfof("[boot] root: %s（来源 %s；不能是文件系统根，容器里给数据目录，如 -root /opt/data）",
+		rootDir, configSource(explicit["root"], envRoot, envRootVal))
+	logInfof("[boot] config: addr=%s (%s), frpcConfig=%s (%s)",
 		addr, configSource(explicit["addr"], envAddr, envAddrVal),
 		frpcShown, configSource(explicit["frpc-config"], envFrpcConfig, envFrpcVal))
 	// 登录：用户名与口令都非空才启用。来源仍是「参数 > 环境变量」，日志只写启用与否、用户名和来源，口令本身绝不进日志。
@@ -137,29 +154,51 @@ func main() {
 
 	srv := &http.Server{
 		Addr: addr,
-		// 顺序：访问日志（最外层，401 也要记）→ CORS（含预检直接回 204）→ 登录检查 → 路由表。
+		// 顺序：访问日志（最外层，401 与兜底 500 都要记）→ panic 兜底（handler 炸了也只回 500 JSON，进程不死；
+		// 放在访问日志内侧，这条 500 才会被记成「→ 500 ← 非 2xx」）→ CORS（含预检直接回 204）→ 登录检查 → 路由表。
 		// 中间件本身在没配登录时是直通的（见 auth.go），所以默认行为跟以前完全一致。
-		Handler:           withAccessLog(withCORS(withAuth(mux))),
+		Handler:           withAccessLog(withRecovery(withCORS(withAuth(mux)))),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	// 退出兜底 1（所有平台）：Ctrl-C / SIGTERM（docker stop、systemd）/ SIGHUP（终端断开）时主动收 frpc。
+	// 退出兜底 1（所有平台）：Ctrl-C / SIGTERM（docker stop、systemd）/ SIGHUP（终端断开）时优雅关闭并主动收 frpc。
 	// 兜底 2（Linux）：frpc 是带 PDEATHSIG 起来的，主进程被 kill -9 / OOM / 崩溃时内核也会发 SIGTERM 给它。
 	// 注意 syscall.SIGHUP 在 Windows 上能编译通过但永远不会送达，只是让这一行不必分平台写。
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	go func() {
-		s := <-sigCh
-		logInfof("[boot] signal %s: stopping frpc and exiting", s)
-		stopFrpc(3 * time.Second)
-		os.Exit(0)
-	}()
+
+	// 监听挪进 goroutine，由 main 自己在「退出信号」与「服务自己退出」之间等：
+	// 优雅关闭的次序（Shutdown → 收 frpc → 退出）必须完整跑在同一处。
+	// 旧写法是在信号 goroutine 里直接 os.Exit，可 Shutdown 会同时把 ListenAndServe 放回 main，
+	// 两头赛跑时 stopFrpc 可能没跑完进程就没了；挪到 main 里就没有这个竞态。
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.ListenAndServe() }()
 
 	logInfof("[boot] just-edit v%s listening on http://%s (root: %s, gitRepo: %v)", version, displayAddr(addr), rootDir, isGitRepo)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		// 端口被占之类的原因起不来时 frpc 已经在跑了，不收掉就是一条白送的孤儿隧道。
-		logErrorf("[boot] http server stopped: %v", err)
+	select {
+	case s := <-sigCh:
+		// 先停止接受新连接，并给在途请求（前端刚 POST 到一半的保存也算）最多 gracefulShutdownTimeout 收尾；
+		// 超时也照这条次序走 —— 宁可掐掉一个卡死的请求，不留一个不肯退的进程（docker stop 之后还有强制杀，但 frpc 靠我们收）。
+		logInfof("[boot] signal %s: 先优雅关闭 HTTP 服务（上限 %s），再收 frpc 退出", s, gracefulShutdownTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), gracefulShutdownTimeout)
+		defer cancel()
+		if err := srv.Shutdown(ctx); err != nil {
+			logErrorf("[boot] HTTP 服务没能完整优雅关闭（上限 %s）：%v —— 仍按序收 frpc 退出", gracefulShutdownTimeout, err)
+		}
+		// Shutdown 之后 ListenAndServe 会立刻返回（正常就是 http.ErrServerClosed），
+		// 这里等那个 goroutine 收摊再收尾：不这么做，进程可能在监听器还没停的时候就跑完后面的清理，
+		// 也让「监听到底起没起」这件事在测试里取决于调度器（Linux 上真的抖过一次）。
+		<-serveDone
 		stopFrpc(3 * time.Second)
-		os.Exit(1)
+		os.Exit(0)
+	case err := <-serveDone:
+		if err != nil && err != http.ErrServerClosed {
+			// 端口被占之类的原因起不来时 frpc 已经在跑了，不收掉就是一条白送的孤儿隧道。
+			logErrorf("[boot] http server stopped: %v", err)
+			stopFrpc(3 * time.Second)
+			os.Exit(1)
+		}
+		// http.ErrServerClosed 是优雅关闭时 ListenAndServe 的正常返回，不算错误；
+		// 真线上它只会发生在上面信号分支把 Shutdown 跑完之后。
 	}
 }
 
@@ -225,4 +264,61 @@ func withCORS(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// ---------------- -root 与文件系统根 ----------------
+
+// isFileSystemRoot 判断一个**绝对路径**是不是文件系统根：根的父目录就是它自己
+// （filepath.Dir(abs) == abs）。Linux 的 "/" 与 Windows 的 "C:\" / "c:\" 都吃这一条，不必枚举盘符；
+// 大小写与尾随分隔符不用管 —— 判定只看「父目录等于自己」，Abs 对同一磁盘各种写法给出的最终形态都满足它。
+// 只在 filepath.Abs 之后调用：Windows 上裸 "/"、"C:" 这些中间形态 Abs 会归一成 "C:\" 再进来。
+func isFileSystemRoot(abs string) bool { return filepath.Dir(abs) == abs }
+
+// ---------------- isGitRepo 的新鲜度（失败即失效 / 顺手重探） ----------------
+//
+// isGitRepo 只在启动时探一次；外面的世界会把 .git 删掉，或者手工 git init。
+// 两边都切在 git.go 的**一行钩子**上（钩子行见交付说明），这里只提供被调的函数：
+//   markGitRepoStale —— classifyGit 分类完一次 git 失败后调：命中「不是仓库」文案就把状态翻回 false；
+//   reprobeGitRepo   —— handleGitStatus（只在打开 Git 菜单时被调，不是轮询接口）在状态为 false 时调：
+//                       重跑一次启动同款 rev-parse，成功就把状态补回来。
+// 刻意不按请求轮询 git：rev-parse 只有几毫秒，但前端轮询会把这点成本乘上每一个开着的页面。
+
+// gitNoRepoPhrases 是 git 在「这里不是仓库」时一定会说出口的文案（对照 git.go 分类表 usage 类那两条）。
+var gitNoRepoPhrases = []string{"not a git repository", "does not appear to be a git repository"}
+
+// markGitRepoStale：失败即失效。safeErr/safeOut 传 classifyGit 已脱敏的两段输出。
+// 已经是非仓库态时什么都不做（不刷日志）；命中文案才翻状态、记一行。
+func markGitRepoStale(safeErr, safeOut string) {
+	if !isGitRepo {
+		return
+	}
+	low := strings.ToLower(safeErr + "\n" + safeOut)
+	hit := false
+	for _, p := range gitNoRepoPhrases {
+		if strings.Contains(low, p) {
+			hit = true
+			break
+		}
+	}
+	if !hit {
+		return
+	}
+	isGitRepo = false
+	logWarnf("[git] Git 仓库状态失效：%s 里的 git 命令报「不是仓库」—— .git 多半被外面删了或挪走了，"+
+		"界面与守卫已切回非仓库态（重新 git init / 克隆后打开 Git 菜单会自动恢复）", rootDir)
+}
+
+// reprobeGitRepo：恢复方向。isGitRepo 已为 true 时一次都不探；git 不在 PATH 时也不白跑进程。
+// 探测命令与启动时那条完全同款（rev-parse --is-inside-work-tree），口径不会漂。
+func reprobeGitRepo() {
+	if isGitRepo {
+		return
+	}
+	if _, e := exec.LookPath("git"); e != nil {
+		return
+	}
+	if out, _, err := runGit("rev-parse", "--is-inside-work-tree"); err == nil && strings.TrimSpace(out) == "true" {
+		isGitRepo = true
+		logInfof("[git] Git 仓库状态恢复：%s 现在是一个 Git 仓库了", rootDir)
+	}
 }

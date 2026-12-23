@@ -19,22 +19,22 @@
 | GET  | /api/auth-status                  | —                                                              | `{"required":true\|false}`：前端据此决定弹不弹登录框（免登录、只回一个字段） |
 | GET  | /api/files                        | —                                                              | 列出稿件（`.md/.markdown/.txt`，按 `Path` 升序）；以 `.` 开头的目录**整棵**不进遍历，解析到根外的符号链接也跳过；遍历出错时响应额外带 `warning` |
 | GET  | /api/file?path=                   | —                                                              | 读取稿件正文（`text/markdown`）；指向 `.just-edit/` → 400           |
-| POST | /api/file?path=                   | 原始 Markdown 文本（≤ 64 MiB，超出 413）                       | 保存正文：先写 `.tmp` 再 `rename`，返回 `saved_bytes`               |
+| POST | /api/file?path=                   | 原始 Markdown 文本（≤ 64 MiB，超出 413）                       | 保存正文：**同目录不重名临时文件** → `Sync` → `Chmod 0644` → `rename`，返回 `saved_bytes`；任何一步失败都不留半截文件、不动原稿 |
 | GET  | /api/annotations?path=            | —                                                              | 读取全部标注，响应带 `savedAt` 水位                                 |
 | POST | /api/annotations?path=            | `{"annotations":[…],"ifSavedAt":"…"}`                          | 整表覆盖：必须带 `annotations`，逐条校验，水位对不上 → 409          |
-| POST | /api/annotations/add?path=        | 单条 Annotation JSON                                           | 新增单条；校验 `type`/`status`/`range` 与稿件存在，缺 `id` 服务端生成 |
-| POST | /api/annotations/update?path=&id= | `{"type","author","note","status","range"}`（可只给一个）      | 只改第一条命中，刷新 `updated_at`，返回改后整条                     |
-| POST | /api/annotations/delete?path=&id= | —                                                              | 删除单条                                                            |
+| POST | /api/annotations/add?path=        | 单条 Annotation JSON（可选 `"ifSavedAt":"…"`）                  | 新增单条；校验 `type`/`status`/`range` 与稿件存在，缺 `id` 服务端生成；带水位则对不上 → 409 |
+| POST | /api/annotations/update?path=&id= | `{"type","author","note","status","range"}`（可只给一个），可选 `"ifSavedAt"` | 只改第一条命中，刷新 `updated_at`，返回改后整条；水位对不上 → 409    |
+| POST | /api/annotations/delete?path=&id= | 可选 `{"ifSavedAt":"…"}`（空 body / 不带 body 照旧可用）        | 删除单条；非法 JSON → 400；水位对不上 → 409                          |
 | GET  | /api/export/json?path=            | —                                                              | 下载 `<名>.annotations.json`                                        |
 | GET  | /api/export/md?path=              | —                                                              | 下载 `<名>.reviewed.md`（正文 + 批注索引）                          |
-| POST | /api/upload                       | `multipart/form-data`：`file` + `dir` + `rename` + `overwrite` | 上传 `.md/.markdown/.txt/.json`；同名已存在且未覆盖 → 409           |
-| GET  | /api/git/status                   | —                                                              | 非仓库返回 `{"isRepo":false}`；否则 `branch` / `changes` / `recent` |
+| POST | /api/upload                       | `multipart/form-data`：`file` + `dir` + `rename` + `overwrite` | 上传 `.md/.markdown/.txt/.json`；同名已存在且未覆盖 → 409；写盘同样是**临时文件 → rename**，失败不留半截、`Close` 失败回 500 `写入未落盘: …` |
+| GET  | /api/git/status                   | —                                                              | 非仓库返回 `{"isRepo":false}`（此刻会轻量重探一次，见「Git 仓库状态」）；否则 `branch` / `changes` / `recent` |
 | GET  | /api/git/branches                 | —                                                              | 分支列表（非仓库返回 400）                                          |
-| POST | /api/git/branch                   | `{"name","from","checkout"}`                                   | 新建分支（`from` 可空 = 当前 HEAD，`checkout` 可选立即切换）        |
-| POST | /api/git/checkout                 | `{"name"}`                                                     | 切换分支（前端切换后会自动刷新文件列表）                            |
-| POST | /api/git/commit                   | `{"message","files":[...],"all":bool}`                         | 提交；`all=true` 或 `files` 为空时用 `git add -A`                   |
+| POST | /api/git/branch                   | `{"name","from","checkout"}`                                   | 新建分支（`from` 可空 = 当前 HEAD，`checkout` 可选立即切换）；与推送 / 克隆共用单飞锁，撞上 → `409 busy` |
+| POST | /api/git/checkout                 | `{"name"}`                                                     | 切换分支（前端切换后会自动刷新文件列表）；同样吃单飞锁               |
+| POST | /api/git/commit                   | `{"message","files":[...],"all":bool}`                         | 提交；`all=true` 或 `files` 为空时用 `git add -A`；`files` 逐条按 git pathspec 语法校验（以 `-` / `:` / `!` / `/` 开头、含 `.` / `..` 段、含换行或 NUL、超 1024 字节 → 400）；`add` + `commit` 是一次操作 |
 | GET  | /api/git/cred-status              | —                                                              | 是否已加载凭据；只回显 `username` / `host` / `source`，绝不回显密码；另带 `identitySet` / `name` / `email` / `nameSource`（提交身份，不是秘密；`name` 是**真正会用的那一份**） |
-| POST | /api/git/cred                     | `{"username","password","host"}`                               | 手动登录：凭据只存内存；`host` 留空 = 对所有 host 生效              |
+| POST | /api/git/cred                     | `{"username","password","host"}`                               | 手动登录：凭据只存内存；`host` 留空 = 对所有 host 生效；任一项含 CR / LF / NUL → `400`（凭据协议按行传值） |
 | POST | /api/git/cred-clear               | —                                                              | 清除内存中的凭据                                                    |
 | POST | /api/git/ident                    | `{"name?","email"}`                                              | 设 / 清**提交身份**：`email` 必需，`name` 可省（用时补）；两者皆空 = 清除 |
 | GET  | /api/git/remotes                  | —                                                              | 远端列表（URL 内嵌的账号 / 令牌已脱敏为 `***@`）                    |
@@ -54,6 +54,10 @@
   静态兜底，而是 `404 {"error":"unknown api endpoint"}`（`application/json`，照样带 CORS 三件套）。
   字段个数没变：成功仍是 `{ok:true,output}`（一字未改），失败仍是 `{error,category}` 两键；新增的只有
   两个 `category` 取值（`busy` / `timeout`）与两处 `error` 正文兜底（见下）。
+  handler 里 panic 也不会把进程带走：中间件链上有一层 recover（`withAccessLog(withRecovery(withCORS(withAuth(mux))))`，
+  recover 在访问日志内侧），客户端拿到 `500 {"error":"internal server error"}`（**不带** `category`，
+  也不带 stack —— panic 值与调用栈只进服务器日志），访问日志照常记成「→ 500 ← 非 2xx」。
+  已经写过头的响应不会被二次 `WriteHeader`；`http.ErrAbortHandler` 原样上抛，保留 `ServeMux` 掐连接的语义。
 - **登录**：启用后缺 / 错凭据 → `401 {"error":"login required"}`。`WWW-Authenticate: Basic` 挑战只给**导航请求**
   （地址栏直接打开 `/api/…`），页内 `fetch` 只拿状态码 —— 带挑战的 401 会让 Chrome 去弹原生认证框，
   弹不出来时 fetch 永不返回。判定发生在所有 handler 之前，所以 401 时不会有半套状态、也不会执行任何 git / 磁盘写。
@@ -89,11 +93,22 @@
   偏移是前端 JS 的 UTF-16 码元下标，服务端只做形状校验、**不**按字节比对正文。显式 `id` 重复 → `409 "duplicate id"`，
   留空则生成 `ann_<unixnano>`。标注文件读不动（手改坏 JSON 等）一律 `500 "annotations file unreadable: …"`，
   写操作绝不覆写、两个导出接口也绝不降级成「没有标注」（三处文案逐字相同），把文件修好即恢复。
+   四个带 JSON body 的标注接口请求体一律经 `http.MaxBytesReader` 卡在 **8 MiB**，超限 `400
+   "annotations request body too large (limit 8 MiB)"`（与 `/api/file`、`/api/upload` 的 `413` 区分：那两条量的是稿件正文与上传流）。
   `update` / `delete` 对从来没有标注文件的稿件返回 `404` 且不凭空创建；`delete` 只删第一条同 id
-  （响应 `{ok,removed,count,savedAt}`），`update` 返回 `{ok,annotation,savedAt}`。
-  `savedAt` 是标注文件 mtime 的 **RFC3339Nano** 水位：写请求可带 `ifSavedAt`，对不上 →
+  （响应 `{ok,removed,count,savedAt}`），`update` 返回 `{ok,annotation,savedAt}`；
+   `delete` 现在也会解析 body（只为读 `ifSavedAt`）：空 body / 不带 body 照旧可用，**非法 JSON → 400**。
+  `savedAt` 是标注文件 mtime 的 **RFC3339Nano** 水位：**四个写接口（整表覆盖 / add / update / delete）都支持 `ifSavedAt`**，对不上 →
   `409 "annotations changed concurrently, reload first"`（前端已接上：409 只提示重新加载、不覆盖本地编辑，
 同时在侧栏标题挂出「标注未保存」，免得看着卡片还在就以为存上了；重新加载稿件后该提示自动收起）。
+- **标注落盘名（`.just-edit/` 内部，不是 HTTP 契约，但影响你备份与手工修文件）**：
+  `<可读转义（超过 64 字节按字符边界截断）>.<hash8>.annotations.json`，
+  `hash8 = sha256(小写化的稿件相对路径) 前 4 字节的十六进制`。转义是百分号式：`/` → `%2F`，
+  `< > : " \ | ? *`、`%`、空格与控制字符 → `%XX`，中文原样保留；第一段命中 Windows 保留名时转义首字节
+  （`CON.md` → `%43ON.md.…`）。举例：`a/b.md` → `a%2Fb.md.5a05f1b2.annotations.json`，
+  顶层 `a__b.md` → `a__b.md.00cdf0a5.annotations.json` —— 旧编码（`/` 换成 `__`）下这两篇会**共用同一个标注文件**，
+  这正是改名的原因。旧文件仍可读（新名不在就兜底读旧名并记一行日志），任何一次成功写盘都会落到新名并删掉旧文件。
+  写盘本身走「同目录不重名临时文件 → rename」，进程被杀或磁盘满都不会留下半截 JSON。
 - **git 失败分类**：响应额外带 `category`，正文仍是脱敏 + 截断后的 git 输出。
 
 | category | HTTP | 触发文案（大小写不敏感，节选） |
@@ -135,14 +150,23 @@
 这四条远端操作外面套着三层护栏，为的是让「点了推送、页面什么都没发生、服务器日志也什么都没有」变得可诊断；
 三层都在服务端，前端不需要配合：
 
-- **单飞**：同一时刻只允许一个 Git 操作。远端操作之间互斥，克隆也计入（两边都会抢 `index.lock`，
-  界面上的进度数字也会互相搅混）。抢不到就 `409 {"error":"已经有一个…在跑（已用 …）…","category":"busy"}`，
+- **单飞**：同一时刻只允许一个 Git 操作。**本地写操作也算在内** —— `commit`（`add` + `commit` 合成一次操作）、
+  `checkout`、`branch`（建 + 可选切换合成一次）与远端操作、克隆互斥：两条 git 同时动同一个仓库会抢
+  `.git/index.lock`（真实表现是一句看不懂的 `Unable to create '.git/index.lock': File exists`），
+  `checkout` 还会在别人写稿件的同时换掉工作树。抢不到就 `409 {"error":"已经有一个…在跑（已用 …）…","category":"busy"}`，
   正文说清是谁在跑、已用多久、去哪看现场；反方向一样 —— 有远端操作在跑时 `POST /api/git/clone` 也是 `409`
-  （那条走 `writeErr`，只有 `error`、不带 `category`）。
+  （那条走 `writeErr`，只有 `error`、不带 `category`）。本地操作不带硬超时（不联网），但同样进
+  `GET /api/git/op-status` 的现场与最近结果，所以「刚才那次提交成没成」在网页上查得到。
 - **硬超时**：`JUST_EDIT_GIT_REMOTE_TIMEOUT` 限制一次远端操作的总时长（默认 **5 分钟**；写法 `10m` / `90s` / `1h30m`
   / 裸秒数 `600`；`0` 或负数 = 不限制；认不出的写法警告一行后按默认）。到点**按进程组中止**（git 另起的
   `git-remote-http` / `git-lfs` 一起收，Windows 上没有 POSIX 进程组、只 Kill 直接子进程 `git.exe`），
   响应 `504 {"error":…,"category":"timeout"}`。与克隆的 `JUST_EDIT_GIT_CLONE_TIMEOUT`（默认 10 分钟）各算各的。
+- **凭据的进程可见性（可选收紧）**：走 `credential.helper` 时，用户名 / 口令 / host 是挂在**这一条 git 的进程环境**里的，
+  git 自己起的子进程都会继承 —— 包括仓库里的 hook（`pre-push`、`post-checkout`…）。触发它得先能往这个仓库的
+  `.git/hooks` 里写东西（那种权限已经能读进程内存），所以**默认不禁用**：禁 hook 会连带废掉 git-lfs 的 `pre-push`。
+  想在部署侧彻底断掉这条路，设 `JUST_EDIT_GIT_DISABLE_HOOKS=1`（`true` / `yes` / `on` 同义）：带凭据的命令一律加
+  `-c core.hooksPath=<一个不存在的目录>`，实测（alpine 镜像 git 2.56）正常时 `pre-commit` 会跑、加这条后 hook 不跑
+  且命令照常成功（`rc=0`、不报错）。不带凭据的命令不受影响。
 - **低速看门狗**：自动给走网络的 git 命令加 `-c http.lowSpeedLimit=1024 -c http.lowSpeedTime=N`，
   N 来自 `JUST_EDIT_GIT_LOW_SPEED`（默认 **30 秒**；`0` = 关闭，这时只有硬超时兜底；填负数或认不出的值按默认 30 秒并警告一行）。
   看门狗与截止时间都只挂在真会走网络的命令上（判据是第一个真子命令：`fetch` / `pull` / `push` / `clone` /

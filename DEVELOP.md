@@ -55,7 +55,7 @@ Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本�
 测试分六层：Go 单元层（每个 `.go` 一份同名 `_test.go`）、API 契约层（`api_test.go` / `api_helpers_test.go`）、
 跨模块集成层（`integration_test.go`）、**模糊测试层**（`pathguard_fuzz_test.go`，见下）、
 前端 JS 自测层（`jsunit/`）、浏览器端到端层（`e2e/`）。
-Go 三层合计 **533 个 Test**（Windows 侧实测跑 533 条；Linux 侧 541 条 —— `frpc_guard_linux_test.go` 的 3 条与
+Go 三层合计 **593 个 Test**（Windows 侧实测跑 593 条；Linux 侧 601 条 —— `frpc_guard_linux_test.go` 的 3 条与
 `frpc_guard_other_test.go` 的 2 条、`childproc_unix_test.go` 那一组（12 条 vs 6 条）、`pathcase_unix_test.go` 与
 `symlink_unix_test.go`（各 1 条，只在非 Windows 侧跑）按 build tag 互斥，见本节末尾「平台分界」）：
 Windows 与 Linux 两侧整包语句覆盖率都是 **100.0%**（两侧的差异分支靠参数化处理，
@@ -120,7 +120,7 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
   于是 `saveAnnotations` 写完之后会把 mtime 显式推到「比上一次更靠后」（`stampAfterWrite`：取
   `max(now, 上次水位+1ms)`；显式 `Chtimes` 之后 `Stat` 立刻可见，两个平台都验过），
   `annotations_test.go` 里连写 200 次钉死它。不这么做的话「别处改过一次 → 409」那条契约用例会在
-  Windows CI 上偶发红（真红过一次，这条就是这么发现的）。
+  Windows CI 上偶发红（真红过一次，这条就是这么发现的）。写盘已改成「不重名临时文件 + rename」，水位语义不变（rename 之后照样 stampAfterWrite），那 200 次连写的回归锁照绿。
 - **平台分界（两侧都要跑才算完整）**：`frpc_guard_other.go` 与它的测试带 `//go:build !linux`；
   `frpc_guard_linux.go`（PDEATHSIG 那套）与它的测试带 `//go:build linux`，只在 Linux 编译。
   子进程那半边也一样分：`childproc_unix.go` 带 `//go:build !windows`（`Setpgid` + 按进程组 `kill(-pgid)`、
@@ -172,10 +172,13 @@ go test -gcflags=all=-l -run XnoneX -fuzz FuzzResolveKeepsPathsInsideRoot -fuzzt
   并在收尾用没被打桩的 `(*os.Process).Wait` 收尸，避免 Linux 上留僵尸。
 
 - 分三层：每个 `.go` 一份同名 `_test.go` 是**单元层**（逐 handler / 逐函数打分支），
-  `api_test.go` + `api_helpers_test.go` 是**API 契约层**（锁的就是 [API.md](API.md) 那套对外形状）——用 `httptest.NewServer(withCORS(withAuth(newMux(...))))`
-  （与 `main.go` 的链只差最外层的 `withAccessLog`：它只写日志、不改响应，所以契约层不挂它，它的行为在 `logging_test.go` 里单独锁）起真服务打真路由表，锁「方法 × 状态码 × JSON 字段集合 × 错误语义」，
+  `api_test.go` + `api_helpers_test.go` 是**API 契约层**（锁的就是 [API.md](API.md) 那套对外形状）——用 `httptest.NewServer(withRecovery(withCORS(withAuth(newMux(...)))))`
+  （与 `main.go` 的链只差最外层的 `withAccessLog`：它只写日志、不改响应，所以契约层不挂它，它的行为在 `logging_test.go` 里单独锁；
+  `withRecovery` 同理挂在 `recovery_test.go` 里锁，契约层不挂也不打桩，因为它是「炸了也不影响别人」的一层）起真服务打真路由表，锁「方法 × 状态码 × JSON 字段集合 × 错误语义」，
   并核对路由表与 `main.go` 源码不漂移
   （30 条接口 + `/` 兜底 + `/api/` 未知接口兜底，多一条或少一条都失败）；
+  契约层里凡是要核对**磁盘上文件名**的地方（`.just-edit/` 下的标注文件）都必须自己独立复刻一遍命名规则
+  （见 `api_helpers_test.go` 的 `annotationNameContract`），绝不调用被测实现 —— 否则改名规则一漂移就自证通过。
   `integration_test.go` 是**跨模块场景层**，把「稿件文件 / 标注 / 导出 / 上传 / git / 登录」串成真实流程，
   核三处视图一致（响应 == 磁盘 == 再读一次）、并发写靠 `savedAt` 水位挡住、
   以及「一个模块失败不污染另一个模块的数据」——每个坏路径用例都对整个稿件根做前后快照比对，
@@ -271,13 +274,17 @@ just-edit/                 全部 .go 都在同一个 package main，按职责�
   DESIGN.md                设计与取舍：标注交互与定位、Markdown 渲染与链接分类、主题配色、Git 凭据流转、frp 实现
   DEVELOP.md               这份：测试六层、覆盖率怎么生成怎么卡线、徽章守护、构建脚本目标、目录结构
   main.go                  启动：参数/环境变量、日志装配（级别 / 文件 / 环形缓冲）、go:embed 静态资源、路由表、
-                           withAccessLog(withCORS(withAuth(mux))) 这条中间件链、退出时的信号处理
+                           withAccessLog(withRecovery(withCORS(withAuth(mux)))) 这条中间件链、
+                            退出时的信号处理（Shutdown 上限 5s → 等监听 goroutine 收摊 → 收 frpc → Exit 0）、
+                            `-root` 解析后落在文件系统根则拒绝启动、Git 仓库状态的失效与重探
+   recovery.go              运行时兜底：withRecovery（handler panic → 500 JSON，stack 只进日志；头已发出就不二次发头；
+                            http.ErrAbortHandler 原样上抛）+ recoveryWriter
   auth.go                  登录：-login / -password 与两个环境变量的优先级、HTTP Basic 中间件、/api/auth-status
   documents.go             稿件文件：数据模型（Range / Annotation）、目录列表（隐藏目录整棵 SkipDir、
-                           根外符号链接不进列表）、读 / 写 / 上传；保留目录守卫 .just-edit 与 .git
-  annotations.go           审阅标注：.just-edit/ 持久化读写、增删改查接口、导出 JSON / Markdown
+                           根外符号链接不进列表）、读 / 写 / 上传（写盘 = 不重名临时文件 → Sync → Chmod → rename，失败不动原稿）；保留目录守卫 .just-edit 与 .git
+  annotations.go           审阅标注：.just-edit/ 持久化读写（转义 + hash8 命名、旧编码读兜底与自动迁移、原子写）、增删改查接口（四条写接口都吃 ifSavedAt 水位、请求体卡 8 MiB）、导出 JSON / Markdown
   git.go                   Git：内存态凭据 + 自充一次性 credential helper + 状态 / 分支 / 提交 / 远端接口；
-                           远端操作（fetch/pull/push/ls-remote）的三层护栏 —— 单飞（409 busy）、
+                           护栏三层 —— 单飞（409 busy：远端 + 克隆 + 本地 commit / checkout / branch 同一把锁）、
                            硬超时（504 timeout，到点按进程组杀整组）、低速看门狗，外加 GET /api/git/op-status 现场
   logging.go               日志基础设施：级别门（quiet/error/info/debug）、内存环形缓冲（最近 400 行，逐行脱敏）、
                            可选日志文件（超 2 MiB 轮转成 .1）、访问日志中间件、GET /api/logs
@@ -299,7 +306,7 @@ just-edit/                 全部 .go 都在同一个 package main，按职责�
                            文件链、目录链、读写与上传、列表；Windows 侧建不出符号链接，同一条分支由
                            util_test.go / documents_test.go 打桩 `filepath.EvalSymlinks` / `symlinkEscape` 钉。
                            git_clone_test.go 与 git_op_test.go 没有同名的 .go，它们各锁一组行为：克隆 = 「四步流程 + 回滚现场 + 超时（504）+ 进度状态与
-                           `clone-status` 接口」；git_op_test.go = 「单飞（409 busy，克隆与远端操作互斥）+
+                           `clone-status` 接口」；git_op_test.go = 「单飞（409 busy：克隆 / 远端 / 本地 commit·checkout·branch 全在一把锁里，本地操作也进 op-status 历史）+
                            硬超时（504 timeout）+ `op-status` 现场形状 + 低速看门狗只加在会走网络的命令上」。
                            契约层：api_test.go +
                            api_helpers_test.go 用真 HTTP 打真路由表（挂 withCORS(withAuth(mux)) 链；生产链

@@ -308,6 +308,8 @@ func TestFilenameASCII(t *testing.T) {
 		{"带 空格.md", "____.md", "非 ASCII 按 rune 换（一个中文一个下划线），空格也换"},
 		{"第一章.md", "___.md", "全中文：三个下划线，扩展名保住"},
 		{"", "download", "空名要给个可用兜底，不能让 filename=\"\" 出现"},
+		{"a%20b.md", "a_20b.md", "兜底名里的 % 换成下划线：它不该看起来像一个转义序列"},
+		{"it's.md", "it_s.md", "单引号不在 attr-char 里，兜底名换成下划线"},
 	}
 	for _, c := range cases {
 		if got := filenameASCII(c.in); got != c.want {
@@ -326,6 +328,8 @@ func TestFilenameRFC5987(t *testing.T) {
 		{"a b.md", "a%20b.md", "空格百分号编码"},
 		{"we;ird.md", "we%3Bird.md", "分号必须编码（它在头里是参数分隔符）"},
 		{"中.md", "%E4%B8%AD.md", "UTF-8 逐字节编码"},
+		{"a%20b.md", "a%2520b.md", "`%` 必须编成 %25：留着原样，浏览器会把 %20 解成一个空格，下载名平白被改短"},
+		{"it's.md", "it%27s.md", "单引号不在 RFC 5987 的 attr-char 里，要编码"},
 		{"", "", "空串就是空串"},
 	}
 	for _, c := range cases {

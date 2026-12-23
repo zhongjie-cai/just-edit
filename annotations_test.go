@@ -2,7 +2,7 @@ package main
 
 // annotations.go 的单元测试：.just-edit/ 标注文件读写、五个 HTTP 接口、导出与 annTypeLabel，
 // 逐分支覆盖（含全部错误分支）。真实读写走 t.TempDir()；
-// 难构造的失败（os.MkdirAll / os.WriteFile / os.ReadFile / os.Stat 出错）用 gomocker v2 打桩。
+// 难构造的失败（os.MkdirAll / os.CreateTemp / os.Chmod / os.Rename / os.Stat 出错）用 gomocker v2 打桩。
 //
 // 「全修」第一批（数据安全与校验）后的新语义，本文件锁的是新契约：
 //   - 标注文件读不动 → 500 "annotations file unreadable: <err>"，写接口绝不继续覆写；
@@ -16,11 +16,25 @@ package main
 //     通过时按规范化后的列表落盘（补好的 status / id 写进去）——这是前端 app.js 唯一使用的标注写路径；
 //   - export/json 只允许 GET，其它 → 405 "GET only"。
 //
+// 三个 bug 修复后追加的契约（本文件必须钉住）：
+//   - Bug1 命名：annotationFilePath 用「可读转义（/ → %2F 等） + .<hash8>」的无歧义编码，
+//     `a/b.md` 与顶层 `a__b.md` 互不干扰；Windows 保留名 / 非法字符 / 超长路径 / 反斜杠 / 大小写变体
+//     都有确定的安全结果；读侧对新名缺失时兜底旧编码（`/`→`__`）存量文件并记日志，
+//     任何成功写盘都迁到新名字并删除旧文件（删失败只警告），绝不出现新旧两份并存的分叉；
+//   - Bug2 原子写：saveAnnotations 走「同目录随机名临时文件 → Write → Close（查错）→ Chmod → Rename」；
+//     任何一步失败都返回错误、正式文件原样完好、临时文件被清掉；stampAfterWrite 的水位契约
+//     （连写 200 次严格前进）在 rename 之后依旧成立；
+//   - Bug3 水位：add / update / delete 支持可选 ifSavedAt（不带行为不变；对不上 → 409 同一句文案；
+//     ifSavedAt:"" 与不带字段用指针区分；update/delete 的「文件不存在 → 404」门排在 409 之前）；
+//   - 请求体硬上限 8 MiB（http.MaxBytesReader）：四个带 JSON body 的标注接口超限一律 400，
+//     文案含 "annotations request body too large (limit 8 MiB)"（与 upload multipart 的 413 是两回事）。
+//
 // 必须带编译参数运行（否则打桩不生效）：
 //
 //	go test -gcflags=all=-l -coverprofile=coverage_doc.out github.com/zhongjie-cai/just-edit
 //
-// 共享 helper（docRoot / mustWrite / decodeErrBody）定义在 documents_test.go，同包直接复用。
+// 共享 helper（docRoot / mustWrite / decodeErrBody / closeStubRoot / wantDisposition）定义在
+// documents_test.go、api_helpers_test.go，同包直接复用。
 
 import (
 	"encoding/json"
@@ -31,10 +45,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/zhongjie-cai/gomocker/v2"
 )
@@ -69,14 +85,52 @@ func readRawAnnotations(t *testing.T, fileRel string) string {
 	return string(data)
 }
 
-// annotationsFileAbsent 断言 fileRel 的标注文件**没有**落盘。
-// 用 annotationFilePath（只读、不建目录）来检查：否则测试自身反而会把 .just-edit 建出来。
+// annotationsFileAbsent 断言 fileRel 的标注文件**没有**落盘：新编码名与旧编码名都不许存在。
+// 用 annotationFilePath / legacyAnnotationFilePath（只读、不建目录）来检查：
+// 否则测试自身反而会把 .just-edit 建出来。
 func annotationsFileAbsent(t *testing.T, fileRel string) {
 	t.Helper()
-	p := annotationFilePath(fileRel)
-	if _, err := os.Stat(p); !os.IsNotExist(err) {
-		t.Fatalf("标注文件不该被创建出来: %s (stat = %v)", p, err)
+	for _, p := range []string{annotationFilePath(fileRel), legacyAnnotationFilePath(fileRel)} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("标注文件不该被创建出来: %s (stat = %v)", p, err)
+		}
 	}
+}
+
+// writeLegacyRawAnnotations 把原始 JSON 文本写到 fileRel 的**旧编码**标注文件路径
+// （模拟存量数据 / 用户手工备份回来的老文件）。
+func writeLegacyRawAnnotations(t *testing.T, fileRel, jsonText string) {
+	t.Helper()
+	p := legacyAnnotationFilePath(fileRel)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatalf("建 .just-edit 失败: %v", err)
+	}
+	if err := os.WriteFile(p, []byte(jsonText), 0o644); err != nil {
+		t.Fatalf("写旧编码标注文件失败: %v", err)
+	}
+}
+
+// mustStatAbsent 断言绝对路径 p 不在盘上。
+func mustStatAbsent(t *testing.T, p string) {
+	t.Helper()
+	if _, err := os.Stat(p); !os.IsNotExist(err) {
+		t.Fatalf("%s 不该在盘上 (stat = %v)", p, err)
+	}
+}
+
+// justEditListing 列出 .just-edit/ 下的全部文件名（排序），供原子写用例核对临时文件没留下残渣。
+func justEditListing(t *testing.T) []string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(rootDir, ".just-edit"))
+	if err != nil {
+		t.Fatalf("读 .just-edit 失败: %v", err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	sort.Strings(names)
+	return names
 }
 
 // seedManuscript 在当前 rootDir 下写一个稿件本体（add 的「稿件必须存在」前置）。
@@ -101,17 +155,39 @@ func decodeJSONBody(t *testing.T, rec *httptest.ResponseRecorder) map[string]any
 	return obj
 }
 
-// ---------------- annPathFor / annotationFilePath ----------------
+// ---------------- annPathFor / annotationFilePath（Bug1：无歧义命名） ----------------
 
-// 测：annotationFilePath 与 annPathFor 给出同一个转义路径，但**不**创建 .just-edit 目录。
-func TestAnnotationFilePath_samePathAsAnnPathForWithoutSideEffect(t *testing.T) {
+// 测：新编码的完整表——期望名里的小写哈希串是独立算好钉死的（sha256(小写身份串) 前 4 字节），
+// 不是拿被测实现现算的，免得用例自证。规则逐行覆盖：/ → %2F、中文原样、Windows 保留名转义首字节、
+// 非法字符 %XX、结尾空格 %20、反斜杠按分隔符归一（与 resolve 同口径 → 跨平台同名）、空路径兜底。
+func TestAnnotationFilePath_newEncodingTable(t *testing.T) {
 	root := t.TempDir()
 	docRoot(t, root)
 
-	got := annotationFilePath("sub/ch01.md")
-	want := filepath.Join(root, ".just-edit", "sub__ch01.md.annotations.json")
-	if got != want {
-		t.Fatalf("annotationFilePath = %q, want %q", got, want)
+	cases := []struct {
+		fileRel string
+		want    string
+	}{
+		{"sub/ch01.md", "sub%2Fch01.md.1c651087.annotations.json"},
+		{"a/b.md", "a%2Fb.md.5a05f1b2.annotations.json"},
+		{"a__b.md", "a__b.md.00cdf0a5.annotations.json"},
+		{"README.md", "README.md.5a831ea6.annotations.json"},
+		{"第一章/ch01.md", "第一章%2Fch01.md.5d61c4da.annotations.json"},
+		{"CON.md", "%43ON.md.fbdfe56b.annotations.json"},
+		{"com1.md", "%63om1.md.5057c4fe.annotations.json"},
+		{"prn.log", "%70rn.log.d48e1ea1.annotations.json"},
+		{"nul", "%6Eul.99e62427.annotations.json"},
+		{`x<>:"|?*y.md`, `x%3C%3E%3A%22%7C%3F%2Ay.md.2e06f722.annotations.json`},
+		{"x ", "x%20.2ac3e029.annotations.json"},
+		{"x.", "x..c92f00b1.annotations.json"},
+		{`sub\ch01.md`, "sub%2Fch01.md.1c651087.annotations.json"}, // 反斜杠 → 与 sub/ch01.md 同一身份
+		{"", ".e3b0c442.annotations.json"},
+	}
+	for _, c := range cases {
+		want := filepath.Join(root, ".just-edit", c.want)
+		if got := annotationFilePath(c.fileRel); got != want {
+			t.Errorf("annotationFilePath(%q) = %q, want %q", c.fileRel, got, want)
+		}
 	}
 	if _, err := os.Stat(filepath.Join(root, ".just-edit")); !os.IsNotExist(err) {
 		t.Fatalf("只读路径计算不该创建 .just-edit 目录: %v", err)
@@ -121,12 +197,174 @@ func TestAnnotationFilePath_samePathAsAnnPathForWithoutSideEffect(t *testing.T) 
 	if err != nil {
 		t.Fatalf("annPathFor 失败: %v", err)
 	}
-	if viaWrite != got {
-		t.Fatalf("annPathFor 与 annotationFilePath 不一致: %q vs %q", viaWrite, got)
+	if viaWrite != annotationFilePath("sub/ch01.md") {
+		t.Fatalf("annPathFor 与 annotationFilePath 不一致: %q vs %q", viaWrite, annotationFilePath("sub/ch01.md"))
 	}
 }
 
-// 测：成功分支——自动建 .just-edit 目录，相对路径里的 / 换成 __ 作文件名。
+// 测（Bug1 的动机）：`a/b.md` 与顶层 `a__b.md` 不再共用同一个标注文件，标注互不干扰。
+func TestAnnotationFilePath_ambiguousPathsAreIsolated(t *testing.T) {
+	docRoot(t, t.TempDir())
+
+	deep := annotationFilePath("a/b.md")
+	flat := annotationFilePath("a__b.md")
+	if deep == flat {
+		t.Fatalf("编码后仍然同名的碰撞：%s", deep)
+	}
+	if err := saveAnnotations("a/b.md", []Annotation{{ID: "deep-1"}}); err != nil {
+		t.Fatalf("写 a/b.md 失败: %v", err)
+	}
+	list, err := loadAnnotations("a__b.md")
+	if err != nil || len(list) != 0 {
+		t.Fatalf("写 a/b.md 后读 a__b.md 应为空: %v %#v", err, list)
+	}
+	if err := saveAnnotations("a__b.md", []Annotation{{ID: "flat-1"}}); err != nil {
+		t.Fatalf("写 a__b.md 失败: %v", err)
+	}
+	if err := saveAnnotations("a/b.md", []Annotation{{ID: "deep-1"}, {ID: "deep-2"}}); err != nil {
+		t.Fatalf("再写 a/b.md 失败: %v", err)
+	}
+	l1, err := loadAnnotations("a/b.md")
+	if err != nil || len(l1) != 2 || l1[0].ID != "deep-1" || l1[1].ID != "deep-2" {
+		t.Fatalf("a/b.md 标注不对: %v %#v", err, l1)
+	}
+	l2, err := loadAnnotations("a__b.md")
+	if err != nil || len(l2) != 1 || l2[0].ID != "flat-1" {
+		t.Fatalf("a__b.md 标注被串改: %v %#v", err, l2)
+	}
+}
+
+// 测：大小写变体在大小写不敏感文件系统上的一致性——`A.md` 与 `a.md` 在同一卷上本来就是同一篇稿件，
+// 哈希按小写身份串算、前缀只差大小写 → 编码结果忽略大小写相等（不该出现两个标注文件）。
+// （大小写敏感的文件系统上前缀原样保留大小写，两个稿件各自独立、不会串。）
+func TestAnnotationFilePath_caseVariantsStayConsistent(t *testing.T) {
+	docRoot(t, t.TempDir())
+
+	upper := filepath.Base(annotationFilePath("A.md"))
+	lower := filepath.Base(annotationFilePath("a.md"))
+	if !strings.EqualFold(upper, lower) {
+		t.Fatalf("大小写变体编码后忽略了大小写仍不同: %q vs %q", upper, lower)
+	}
+	if upper != "A.md.fecccc97.annotations.json" || lower != "a.md.fecccc97.annotations.json" {
+		t.Errorf("哈希段应按小写身份串一致（fecccc97）: %q vs %q", upper, lower)
+	}
+}
+
+// 测：超长稿件路径的截断——前缀钉死 64 字节（不拦腰截断 %XX），hash 兜底区分；
+// 整名长度可控（≤ 64 + 1 + 8 + 17 = 90），前 64 个字符完全相同的两条路径也绝不撞名。
+func TestAnnotationFilePath_truncationAndLength(t *testing.T) {
+	docRoot(t, t.TempDir())
+
+	a64 := strings.Repeat("a", 64)
+	cases := []struct {
+		fileRel string
+		want    string
+	}{
+		// 截断在普通字符处：前缀 = 64 个 a；与上一行前缀完全相同，靠 hash 区分。
+		{strings.Repeat("a", 70), a64 + ".6bd5e503.annotations.json"},
+		{a64 + "/x.md", a64 + ".ec83ef4c.annotations.json"},
+		// 截断点落在 "%2F" 的 "%" 上：退一格，前缀 = 63 个 a。
+		{strings.Repeat("a", 63) + "/b.md", strings.Repeat("a", 63) + ".1bff3da6.annotations.json"},
+		// 截断点落在 "%2F" 的 "%2" 上：退两格，前缀 = 62 个 a。
+		{strings.Repeat("a", 62) + "/c.md", strings.Repeat("a", 62) + ".b74ca762.annotations.json"},
+		// 截断点切进 UTF-8 三字节字符中间：退到字符边界（21 个「长」= 63 字节），
+		// 半截字节序列在 Windows 上连文件名都转不出来，必须避免。
+		{strings.Repeat("长", 61) + "/chapter.md", strings.Repeat("长", 21) + ".e4da1b8d.annotations.json"},
+	}
+	seen := map[string]bool{}
+	for _, c := range cases {
+		want := filepath.Join(rootDir, ".just-edit", c.want)
+		got := annotationFilePath(c.fileRel)
+		if got != want {
+			t.Errorf("annotationFilePath(%q 长 %d) = %q, want %q", c.fileRel, len(c.fileRel), got, want)
+		}
+		base := filepath.Base(got)
+		if len(base) > 90 {
+			t.Errorf("名字长度失控（%d）：%s", len(base), base)
+		}
+		if seen[base] {
+			t.Errorf("超长路径截断后撞名：%s", base)
+		}
+		seen[base] = true
+	}
+}
+
+// 测：编码结果对文件系统永远安全——不含 Windows 非法字符与控制字符；'%' 自身转义成 %25（可逆、
+// 不会被「真名叫 a%2Fb 的文件」冒充）；制表符这类控制字符转成 %09。
+func TestAnnotationFilePath_encodedNamesAreFsSafe(t *testing.T) {
+	docRoot(t, t.TempDir())
+
+	for _, rel := range []string{`a<b>c:d"e|f?g*h.md`, "50%.md", "a\tb.md", "con.2024-01.md", "lpt1x.md"} {
+		base := filepath.Base(annotationFilePath(rel))
+		if strings.ContainsAny(base, `<>:"\|?*`) {
+			t.Errorf("编码名含非法字符: %q", base)
+		}
+		for _, r := range base {
+			if r < 0x20 || r == 0x7f {
+				t.Errorf("编码名含控制字符: %q", base)
+			}
+		}
+	}
+	if base := filepath.Base(annotationFilePath("50%.md")); !strings.HasPrefix(base, "50%25.md.") {
+		t.Errorf("百分号应转义成 %%25: %q", base)
+	}
+	if base := filepath.Base(annotationFilePath("a\tb.md")); !strings.HasPrefix(base, "a%09b.md.") {
+		t.Errorf("制表符应转义成 %%09: %q", base)
+	}
+	// 保留名检查按「第一段（到第一个点）忽略大小写精确命中」：CON.2024-01.md 的段是 CON → 转义；
+	// lpt1x.md 的段是 lpt1x → 不命中（Windows 也只精确命中保留名）。
+	if base := filepath.Base(annotationFilePath("con.2024-01.md")); !strings.HasPrefix(base, "%63on.") {
+		t.Errorf("保留名 con 该被转义: %q", base)
+	}
+	if base := filepath.Base(annotationFilePath("lpt1x.md")); !strings.HasPrefix(base, "lpt1x.md.") {
+		t.Errorf("lpt1x 不是保留名，不该被动: %q", base)
+	}
+}
+
+// 测（Bug1 的「能落盘」）：Windows 保留名、非法字符、超长路径这三类怪稿件路径不只是算名安全——
+// saveAnnotations / loadAnnotations 真的能在两侧平台上把它们往返读写出来（落盘名全是可创建名）。
+func TestSaveAnnotations_weirdPathsRoundTripOnDisk(t *testing.T) {
+	docRoot(t, t.TempDir())
+
+	rels := []string{
+		"CON.md",
+		"nul",
+		`we<>:"|?*ird.md`,
+		strings.Repeat("长", 61) + "/chapter.md", // 194 字节 UTF-8：触发截断且边界切开汉字
+	}
+	for _, rel := range rels {
+		if err := saveAnnotations(rel, []Annotation{{ID: "x-" + rel, Type: "comment", Status: "open"}}); err != nil {
+			t.Fatalf("saveAnnotations(%q) 落盘失败: %v", rel, err)
+		}
+		list, err := loadAnnotations(rel)
+		if err != nil || len(list) != 1 || list[0].ID != "x-"+rel {
+			t.Fatalf("round-trip 不对 (%q): %v %#v", rel, err, list)
+		}
+		base := filepath.Base(annotationFilePath(rel))
+		if strings.ContainsAny(base, `<>:"\|?*`) {
+			t.Errorf("落盘名含非法字符 (%q): %s", rel, base)
+		}
+		if !utf8.ValidString(base) {
+			t.Errorf("截断把 UTF-8 字符切坏了（Windows 上连名字都建不出来）(%q): %q", rel, base)
+		}
+	}
+	if names := justEditListing(t); len(names) != len(rels) {
+		t.Fatalf("每个怪路径各自独立一份文件: got %v", names)
+	}
+}
+
+// 测：新名字与旧编码名字可证不相等（新名在 .annotations.json 前恒多一段 .<hash8>）——
+// removeLegacyAnnotationFile 的删除永远不会碰到刚写下去的新文件。
+func TestAnnotationFilePath_newNeverEqualsLegacy(t *testing.T) {
+	docRoot(t, t.TempDir())
+	for _, rel := range []string{"a.md", "a/b.md", "a__b.md", "", "x.md.annotations.json", "a.1c651087.md", "CON.md", "第一章/第二章/草稿.md"} {
+		if annotationFilePath(rel) == legacyAnnotationFilePath(rel) {
+			t.Fatalf("新旧编码对 %q 撞出同一个名字", rel)
+		}
+	}
+}
+
+// 测：成功分支——自动建 .just-edit 目录，名字是新的无歧义编码。
 func TestAnnPathFor_buildsEscapedPathUnderJustEdit(t *testing.T) {
 	root := t.TempDir()
 	docRoot(t, root)
@@ -135,7 +373,7 @@ func TestAnnPathFor_buildsEscapedPathUnderJustEdit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("不该报错: %v", err)
 	}
-	want := filepath.Join(root, ".just-edit", "sub__ch01.md.annotations.json")
+	want := filepath.Join(root, ".just-edit", "sub%2Fch01.md.1c651087.annotations.json")
 	if p != want {
 		t.Fatalf("annPathFor = %q, want %q", p, want)
 	}
@@ -185,6 +423,135 @@ func TestAnnotationFileExists_statErrorPropagates(t *testing.T) {
 	ok, err := annotationFileExists("a.md")
 	if err == nil || err.Error() != "stat boom" || ok {
 		t.Fatalf("Stat 错误应原样返回, got (%v, %v)", ok, err)
+	}
+}
+
+// 测（Bug1 兼容）：只有旧编码存量文件时——exists 为真、savedAt 是旧文件的 mtime、
+// loadAnnotations 读得到旧内容；只读路径绝不顺手创建新名字的文件。
+func TestAnnotationReadPath_legacyFallback(t *testing.T) {
+	docRoot(t, t.TempDir())
+	writeLegacyRawAnnotations(t, "a/b.md", `{"file":"a/b.md","annotations":[{"id":"old1","type":"comment"}]}`)
+
+	ok, err := annotationFileExists("a/b.md")
+	if err != nil || !ok {
+		t.Fatalf("旧编码文件也该算存在: (%v, %v)", ok, err)
+	}
+	stamp := time.Date(2024, 5, 1, 10, 0, 0, 123456700, time.UTC)
+	if err := os.Chtimes(legacyAnnotationFilePath("a/b.md"), stamp, stamp); err != nil {
+		t.Fatalf("Chtimes 失败: %v", err)
+	}
+	if got, want := annotationSavedAt("a/b.md"), stamp.Format(time.RFC3339Nano); got != want {
+		t.Fatalf("旧文件的 savedAt 水位 = %q, want %q（GET 回这个值，回头做 ifSavedAt 才不会假 409）", got, want)
+	}
+	list, err := loadAnnotations("a/b.md")
+	if err != nil || len(list) != 1 || list[0].ID != "old1" {
+		t.Fatalf("旧编码内容应读得到: %v %#v", err, list)
+	}
+	mustStatAbsent(t, annotationFilePath("a/b.md")) // 读兜底不许把新名字的文件建出来
+}
+
+// 测（Bug1 兼容）：新旧两份并存（历史分叉 / 手工备份出来的）时读侧永远以新名字为准，
+// 下次写盘也会把旧文件删掉——水位同样取新文件，两文件并存期间不会「读旧写新」再分一次叉。
+func TestAnnotationReadPath_newNameWinsOverLegacy(t *testing.T) {
+	docRoot(t, t.TempDir())
+	writeLegacyRawAnnotations(t, "ch01.md", `{"file":"ch01.md","annotations":[{"id":"旧"}]}`)
+	if err := saveAnnotations("ch01.md", []Annotation{{ID: "新"}}); err != nil {
+		t.Fatalf("预置失败: %v", err)
+	}
+	// 上面这次写盘已经把旧文件删了（迁移语义）；这里重新放一份旧的，钉「新名优先 + 写盘清旧」。
+	writeLegacyRawAnnotations(t, "ch01.md", `{"file":"ch01.md","annotations":[{"id":"旧"}]}`)
+
+	list, err := loadAnnotations("ch01.md")
+	if err != nil || len(list) != 1 || list[0].ID != "新" {
+		t.Fatalf("并存时应读新名字: %v %#v", err, list)
+	}
+	if err := saveAnnotations("ch01.md", list); err != nil {
+		t.Fatalf("保存失败: %v", err)
+	}
+	mustStatAbsent(t, legacyAnnotationFilePath("ch01.md"))
+}
+
+// 测（Bug1 兼容）：成功写盘必然迁移——旧编码文件读得到、写后新名字落盘且旧文件被删掉，
+// 绝不出现「读到旧文件、写新文件、然后两文件都在」。
+func TestSaveAnnotations_migratesLegacyFile(t *testing.T) {
+	docRoot(t, t.TempDir())
+	writeLegacyRawAnnotations(t, "a/b.md", `{"file":"a/b.md","annotations":[{"id":"old1","type":"comment","status":"open"}]}`)
+
+	list, err := loadAnnotations("a/b.md")
+	if err != nil || len(list) != 1 {
+		t.Fatalf("旧文件读回失败: %v %#v", err, list)
+	}
+	if err := saveAnnotations("a/b.md", append(list, Annotation{ID: "new2", Type: "comment", Status: "open"})); err != nil {
+		t.Fatalf("保存失败: %v", err)
+	}
+	if _, err := os.Stat(annotationFilePath("a/b.md")); err != nil {
+		t.Fatalf("新编码文件应已落盘: %v", err)
+	}
+	mustStatAbsent(t, legacyAnnotationFilePath("a/b.md")) // 迁移是搬家不是复制
+	out, err := loadAnnotations("a/b.md")
+	if err != nil || len(out) != 2 || out[0].ID != "old1" || out[1].ID != "new2" {
+		t.Fatalf("迁移后内容不对: %v %#v", err, out)
+	}
+	// 水位从旧文件的 mtime 起往后推，迁移前后语义连续。
+	if s := annotationSavedAt("a/b.md"); s == "" {
+		t.Error("迁移后水位不该为空")
+	}
+}
+
+// 测（Bug1 兼容）：旧文件删不掉（只读卷 / 占着）只警告不报错——新数据已经落好，
+// 保存不能因此失败；两文件并存期间读侧以新名为准，下次写盘还会再试删除。
+func TestSaveAnnotations_legacyRemoveFailureIsNotAFailure(t *testing.T) {
+	docRoot(t, t.TempDir())
+	writeLegacyRawAnnotations(t, "ch01.md", `{"file":"ch01.md","annotations":[{"id":"old1"}]}`)
+
+	m := gomocker.NewMocker(t)
+	m.Stub(os.Remove).Returns(errors.New("remove boom")).Once()
+
+	if err := saveAnnotations("ch01.md", []Annotation{{ID: "new1"}}); err != nil {
+		t.Fatalf("旧文件删不掉不该让保存失败: %v", err)
+	}
+	if _, err := os.Stat(annotationFilePath("ch01.md")); err != nil {
+		t.Fatalf("新文件应已落盘: %v", err)
+	}
+	if _, err := os.Stat(legacyAnnotationFilePath("ch01.md")); err != nil {
+		t.Fatalf("删失败时旧文件应仍在（等待人工清理或下次重试）: %v", err)
+	}
+}
+
+// 测：读路径（annotationReadPath）出的非 NotExist stat 错误——savedAt 按「读不到水位」返回空串，
+// exists / loadAnnotations 一律原样上抛（绝不当成「没有标注文件」）。
+// 打桩序列：每个场景两步——先「新名不存在」，再「兜底 stat 旧名时炸」。
+func TestAnnotationReadPath_statErrorPropagates(t *testing.T) {
+	docRoot(t, t.TempDir())
+
+	m := gomocker.NewMocker(t)
+	for i := 0; i < 3; i++ {
+		m.Stub(os.Stat).Returns(nil, os.ErrNotExist).Once()
+		m.Stub(os.Stat).Returns(nil, errors.New("stat boom")).Once()
+	}
+
+	if got := annotationSavedAt("a.md"); got != "" {
+		t.Fatalf("readPath 出错时 savedAt 应为空串, got %q", got)
+	}
+	if _, err := annotationFileExists("a.md"); err == nil || err.Error() != "stat boom" {
+		t.Fatalf("exists 应上抛 readPath 的错, got %v", err)
+	}
+	if _, err := loadAnnotations("a.md"); err == nil || err.Error() != "stat boom" {
+		t.Fatalf("load 应上抛 readPath 的错, got %v", err)
+	}
+}
+
+// 测：readPath 判定「都不在」之后、exists 复核那一次 stat 才出错（TOCTOU 型窗口：别人恰好在
+// 两步之间动了目录）→ 复核的非 NotExist 错误也要原样上抛，不能退化成「不存在 → 404」。
+func TestAnnotationFileExists_reStatErrorPropagates(t *testing.T) {
+	docRoot(t, t.TempDir())
+
+	m := gomocker.NewMocker(t)
+	m.Stub(os.Stat).Returns(nil, os.ErrNotExist).Twice() // 新名、旧名都不在 → readPath 返回新名
+	m.Stub(os.Stat).Returns(nil, errors.New("re-stat boom")).Once()
+
+	if ok, err := annotationFileExists("a.md"); err == nil || err.Error() != "re-stat boom" || ok {
+		t.Fatalf("exists 复核的 Stat 错误应原样返回, got (%v, %v)", ok, err)
 	}
 }
 
@@ -441,16 +808,149 @@ func TestSaveAnnotations_roundTrip(t *testing.T) {
 	}
 }
 
-// 测：os.WriteFile 失败分支——错误原样返回（打桩 stdlib）。
-func TestSaveAnnotations_writeFileErrorPropagates(t *testing.T) {
+// 测（Bug2 原子写）：os.CreateTemp 失败 → 错误原样返回；正式文件原样完好，没有多出任何东西。
+func TestSaveAnnotations_atomicCreateTempErrorPropagates(t *testing.T) {
 	docRoot(t, t.TempDir())
+	if err := saveAnnotations("a.md", []Annotation{{ID: "keep"}}); err != nil {
+		t.Fatalf("预置失败: %v", err)
+	}
+	writeLegacyRawAnnotations(t, "a.md", `{"file":"a.md","annotations":[{"id":"old"}]}`)
+	before := readRawAnnotations(t, "a.md")
+	beforeNames := justEditListing(t)
 
 	m := gomocker.NewMocker(t)
-	m.Stub(os.WriteFile).Returns(errors.New("write boom")).Once()
+	m.Stub(os.CreateTemp).Returns(nil, errors.New("create boom")).Once()
 
-	if err := saveAnnotations("a.md", []Annotation{{ID: "z"}}); err == nil || err.Error() != "write boom" {
-		t.Fatalf("WriteFile 错误应原样返回, got %v", err)
+	if err := saveAnnotations("a.md", []Annotation{{ID: "z"}}); err == nil || err.Error() != "create boom" {
+		t.Fatalf("CreateTemp 错误应原样返回, got %v", err)
 	}
+	if after := readRawAnnotations(t, "a.md"); after != before {
+		t.Fatalf("CreateTemp 失败不该动正式文件:\n%s", after)
+	}
+	if names := justEditListing(t); strings.Join(names, "|") != strings.Join(beforeNames, "|") {
+		t.Fatalf("失败后目录里不该多东西: got %v want %v", names, beforeNames)
+	}
+	// 迁移清理排在成功写盘之后：这次没写成，旧文件必须还在（数据没搬家就别拆桥）。
+	if _, err := os.Stat(legacyAnnotationFilePath("a.md")); err != nil {
+		t.Fatalf("写失败时旧编码文件不该被删: %v", err)
+	}
+}
+
+// 测（Bug2 原子写）：临时文件写入失败（这里用「已关闭的句柄」真实触发 ErrClosed，不打桩方法）
+// → 错误返回、正式文件完好、临时文件被清掉。
+func TestSaveAnnotations_atomicWriteErrorPropagates(t *testing.T) {
+	docRoot(t, t.TempDir())
+	if err := saveAnnotations("a.md", []Annotation{{ID: "keep"}}); err != nil {
+		t.Fatalf("预置失败: %v", err)
+	}
+	before := readRawAnnotations(t, "a.md")
+
+	// CreateTemp 桩返回一个已经 Close 的真句柄：后续 tmp.Write 自然报 "file already closed"。
+	f, err := os.CreateTemp(filepath.Join(rootDir, ".just-edit"), "preclosed-*.tmp")
+	if err != nil {
+		t.Fatalf("预置关闭句柄失败: %v", err)
+	}
+	stuckName := f.Name()
+	if err := f.Close(); err != nil {
+		t.Fatalf("预置 Close 失败: %v", err)
+	}
+
+	m := gomocker.NewMocker(t)
+	m.Stub(os.CreateTemp).Returns(f, nil).Once()
+
+	if err := saveAnnotations("a.md", []Annotation{{ID: "z"}}); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("临时文件写入失败应报错, got %v", err)
+	}
+	if after := readRawAnnotations(t, "a.md"); after != before {
+		t.Fatalf("写临时文件失败不该动正式文件:\n%s", after)
+	}
+	mustStatAbsent(t, stuckName) // 失败路径的 defer 清理要真的把临时文件删掉
+	if names := justEditListing(t); len(names) != 1 {
+		t.Fatalf("目录里只该剩正式标注文件, got %v", names)
+	}
+}
+
+// 测（Bug2 原子写）：Close 报错（磁盘满这类延迟写入错误到 Close 才现形）必须被查出来并上抛，
+// 绝不能当成功——这正是原来 os.WriteFile 一把梭最怕的情况在原子写里的对应防线。
+// 打桩 (*os.File).Close 需要 closeStubRoot（句柄泄漏时 Windows 的 TempDir 清理会误报）。
+func TestSaveAnnotations_atomicCloseErrorPropagates(t *testing.T) {
+	closeStubRoot(t)
+	if err := saveAnnotations("a.md", []Annotation{{ID: "keep"}}); err != nil {
+		t.Fatalf("预置失败: %v", err)
+	}
+	before := readRawAnnotations(t, "a.md")
+
+	m := gomocker.NewMocker(t)
+	m.Stub((*os.File).Close).Returns(errors.New("close boom: 设备上没有空间")).Once()
+	m.Stub((*os.File).Close).Returns(nil).Once() // 让失败路径 defer 里的兜底 Close 与后续读文件走通
+
+	if err := saveAnnotations("a.md", []Annotation{{ID: "z"}}); err == nil || !strings.Contains(err.Error(), "设备上没有空间") {
+		t.Fatalf("Close 错误必须上抛, got %v", err)
+	}
+	if after := readRawAnnotations(t, "a.md"); after != before {
+		t.Fatalf("Close 失败不该动正式文件:\n%s", after)
+	}
+}
+
+// 测（Bug2 原子写）：os.Chmod（换名前回 0644）失败 → 错误返回、临时文件清掉、正式文件完好。
+func TestSaveAnnotations_atomicChmodErrorPropagates(t *testing.T) {
+	docRoot(t, t.TempDir())
+	if err := saveAnnotations("a.md", []Annotation{{ID: "keep"}}); err != nil {
+		t.Fatalf("预置失败: %v", err)
+	}
+	before := readRawAnnotations(t, "a.md")
+
+	m := gomocker.NewMocker(t)
+	m.Stub(os.Chmod).Returns(errors.New("chmod boom")).Once()
+
+	if err := saveAnnotations("a.md", []Annotation{{ID: "z"}}); err == nil || err.Error() != "chmod boom" {
+		t.Fatalf("Chmod 错误应原样返回, got %v", err)
+	}
+	if after := readRawAnnotations(t, "a.md"); after != before {
+		t.Fatalf("Chmod 失败不该动正式文件:\n%s", after)
+	}
+	if names := justEditListing(t); len(names) != 1 {
+		t.Fatalf("临时文件没清掉: %v", names)
+	}
+}
+
+// 测（Bug2 原子写）：os.Rename 失败 → 错误返回、正式文件一字未改、临时文件清掉；
+// 并钉住临时名是同目录随机名（.annotations-*.tmp），不是固定 xxx.tmp，并发写不会互相覆盖中间产物。
+func TestSaveAnnotations_atomicRenameErrorKeepsOriginal(t *testing.T) {
+	docRoot(t, t.TempDir())
+	if err := saveAnnotations("a.md", []Annotation{{ID: "keep"}}); err != nil {
+		t.Fatalf("预置失败: %v", err)
+	}
+	writeLegacyRawAnnotations(t, "a.md", `{"file":"a.md","annotations":[{"id":"old"}]}`)
+	before := readRawAnnotations(t, "a.md")
+
+	m := gomocker.NewMocker(t)
+	var renamedSrc string
+	m.Stub(os.Rename).
+		Returns(errors.New("rename boom")).
+		SideEffects(gomocker.ParamSideEffect[string](0, 1, func(s string) { renamedSrc = s })).
+		Once()
+
+	if err := saveAnnotations("a.md", []Annotation{{ID: "z"}}); err == nil || err.Error() != "rename boom" {
+		t.Fatalf("Rename 错误应原样返回, got %v", err)
+	}
+	if after := readRawAnnotations(t, "a.md"); after != before {
+		t.Fatalf("rename 失败后正式文件必须原样完好:\n%s", after)
+	}
+	if names := justEditListing(t); len(names) != 2 { // 正式文件 + 旧编码文件（迁移没成功不拆桥）
+		t.Fatalf("目录内容不对: %v", names)
+	}
+	base := filepath.Base(renamedSrc)
+	if !strings.HasPrefix(base, ".annotations-") || !strings.HasSuffix(base, ".tmp") {
+		t.Fatalf("临时文件名不符合 .annotations-*.tmp: %q", renamedSrc)
+	}
+	if renamedSrc == annotationFilePath("a.md")+".tmp" {
+		t.Fatalf("临时名不该是固定 xxx.tmp: %q", renamedSrc)
+	}
+	if filepath.Dir(renamedSrc) != filepath.Dir(annotationFilePath("a.md")) {
+		t.Fatalf("临时文件必须与目标同目录（同卷 rename 才是原子替换）: %q", renamedSrc)
+	}
+	mustStatAbsent(t, renamedSrc) // 失败后临时文件已被清掉
 }
 
 // ---------------- handleAnnotations：path 守卫 ----------------
@@ -647,6 +1147,81 @@ func TestHandleAnnotations_postIfSavedAtConflictAndMatch(t *testing.T) {
 	}
 }
 
+// 测（Bug1 兼容，接口级）：稿件只有旧编码存量文件时——GET 读得到旧内容、回旧文件的 mtime 水位；
+// 拿这个水位做 ifSavedAt 的整表覆盖成功落新名、旧文件被删（自动迁移），绝不落出两份。
+func TestHandleAnnotations_legacyStoreReadFallbackAndMigrateOnPost(t *testing.T) {
+	docRoot(t, t.TempDir())
+	writeLegacyRawAnnotations(t, "ch01.md",
+		`{"file":"ch01.md","annotations":[{"id":"old1","type":"comment","status":"open","range":{"start":0,"end":2}}]}`)
+	stamp := time.Date(2024, 6, 1, 8, 0, 0, 500000, time.UTC)
+	if err := os.Chtimes(legacyAnnotationFilePath("ch01.md"), stamp, stamp); err != nil {
+		t.Fatalf("Chtimes 失败: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	handleAnnotations(rec, httptest.NewRequest(http.MethodGet, "/api/annotations?path=ch01.md", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET 旧编码存量应 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	obj := decodeJSONBody(t, rec)
+	items, _ := obj["annotations"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["id"] != "old1" {
+		t.Fatalf("旧内容没读出来: %#v", obj["annotations"])
+	}
+	if obj["savedAt"] != stamp.Format(time.RFC3339Nano) {
+		t.Fatalf("savedAt 应是旧文件 mtime: %#v", obj["savedAt"])
+	}
+	mustStatAbsent(t, annotationFilePath("ch01.md")) // GET 不许顺手把新名文件建出来
+
+	rec2 := httptest.NewRecorder()
+	handleAnnotations(rec2, httptest.NewRequest(http.MethodPost, "/api/annotations?path=ch01.md",
+		strings.NewReader(`{"annotations":[{"id":"fresh","type":"comment","range":{"start":0,"end":2}}],"ifSavedAt":"`+stamp.Format(time.RFC3339Nano)+`"}`)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("带旧水位覆盖应 200, got %d (%s)", rec2.Code, rec2.Body.String())
+	}
+	if _, err := os.Stat(annotationFilePath("ch01.md")); err != nil {
+		t.Fatalf("覆盖后应落新编码名: %v", err)
+	}
+	mustStatAbsent(t, legacyAnnotationFilePath("ch01.md")) // 迁移是搬家不是复制
+	out, err := loadAnnotations("ch01.md")
+	if err != nil || len(out) != 1 || out[0].ID != "fresh" {
+		t.Fatalf("迁移后内容不对: %v %#v", err, out)
+	}
+}
+
+// 测（Bug1 兼容，接口级）：update / delete 对旧编码存量同样「存在 → 可读可改」（404 门不误伤），
+// 成功写盘后同样迁到新名并删除旧文件。
+func TestHandleAnnotationUpdateDelete_onLegacyStoreMigrate(t *testing.T) {
+	docRoot(t, t.TempDir())
+	writeLegacyRawAnnotations(t, "ch01.md",
+		`{"file":"ch01.md","annotations":[{"id":"old1","note":"旧","type":"comment","status":"open"},{"id":"old2","type":"comment","status":"open","range":{"start":0,"end":1}}]}`)
+
+	rec := httptest.NewRecorder()
+	handleAnnotationUpdate(rec, httptest.NewRequest(http.MethodPost, "/api/annotations/update?path=ch01.md&id=old1",
+		strings.NewReader(`{"note":"改过"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update 对旧编码存量应 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if s, _ := decodeJSONBody(t, rec)["savedAt"].(string); s == "" {
+		t.Errorf("update 响应应带非空 savedAt")
+	}
+	if _, err := os.Stat(annotationFilePath("ch01.md")); err != nil {
+		t.Fatalf("update 成功后应迁到新编码名: %v", err)
+	}
+	mustStatAbsent(t, legacyAnnotationFilePath("ch01.md"))
+
+	rec2 := httptest.NewRecorder()
+	handleAnnotationDelete(rec2, httptest.NewRequest(http.MethodPost, "/api/annotations/delete?path=ch01.md&id=old2", nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("delete 应 200, got %d (%s)", rec2.Code, rec2.Body.String())
+	}
+	out, err := loadAnnotations("ch01.md")
+	if err != nil || len(out) != 1 || out[0].ID != "old1" || out[0].Note != "改过" {
+		t.Fatalf("update+delete 之后内容不对: %v %#v", err, out)
+	}
+	mustStatAbsent(t, legacyAnnotationFilePath("ch01.md"))
+}
+
 // 测（Windows 回归锁）：连续落盘的水位必须**严格前进**。
 // NTFS 上连续 WriteFile + Stat 有概率读到同一个 mtime（本机实测 3000 次里 1303 次相同，Linux 0 次），
 // 那样 ifSavedAt 的乐观并发就完全检测不出来 —— 这条在 GitHub 的 Windows runner 上红过一次。
@@ -772,12 +1347,12 @@ func TestHandleAnnotations_postLoadErrorNeverOverwrites(t *testing.T) {
 	}
 }
 
-// 测：POST 保存失败（os.WriteFile 打桩报错）→ 500。
+// 测：POST 保存失败（原子写 os.Rename 打桩报错）→ 500。
 func TestHandleAnnotations_postSaveError(t *testing.T) {
 	docRoot(t, t.TempDir())
 
 	m := gomocker.NewMocker(t)
-	m.Stub(os.WriteFile).Returns(errors.New("write boom")).Once()
+	m.Stub(os.Rename).Returns(errors.New("write boom")).Once()
 
 	rec := httptest.NewRecorder()
 	handleAnnotations(rec, httptest.NewRequest(http.MethodPost, "/api/annotations?path=ch01.md",
@@ -1256,13 +1831,13 @@ func TestHandleAnnotationAdd_appendsToExisting(t *testing.T) {
 	}
 }
 
-// 测：保存失败（os.WriteFile 打桩）→ 500。
+// 测：保存失败（原子写 os.Rename 打桩）→ 500。
 func TestHandleAnnotationAdd_saveError(t *testing.T) {
 	docRoot(t, t.TempDir())
 	seedManuscript(t, "ch01.md")
 
 	m := gomocker.NewMocker(t)
-	m.Stub(os.WriteFile).Returns(errors.New("write boom")).Once()
+	m.Stub(os.Rename).Returns(errors.New("write boom")).Once()
 
 	rec := httptest.NewRecorder()
 	handleAnnotationAdd(rec, httptest.NewRequest(http.MethodPost, "/api/annotations/add?path=ch01.md",
@@ -1273,6 +1848,79 @@ func TestHandleAnnotationAdd_saveError(t *testing.T) {
 	}
 	if msg := decodeErrBody(t, rec); msg != "write boom" {
 		t.Fatalf("error = %q, want write boom", msg)
+	}
+}
+
+// ---------------- handleAnnotationAdd：ifSavedAt 并发水位（Bug 3） ----------------
+
+// 测：带 ifSavedAt 且对不上 → 409 与整表覆盖同一句文案、盘上一字未改；对得上 → 200 且回新水位。
+func TestHandleAnnotationAdd_ifSavedAt(t *testing.T) {
+	docRoot(t, t.TempDir())
+	seedManuscript(t, "ch01.md")
+	if err := saveAnnotations("ch01.md", []Annotation{{ID: "cur", Type: "comment", Status: "open"}}); err != nil {
+		t.Fatalf("预置失败: %v", err)
+	}
+	stamp := time.Date(2024, 7, 1, 9, 0, 0, 500000, time.UTC)
+	if err := os.Chtimes(annotationFilePath("ch01.md"), stamp, stamp); err != nil {
+		t.Fatalf("Chtimes 失败: %v", err)
+	}
+	before := readRawAnnotations(t, "ch01.md")
+
+	rec := httptest.NewRecorder()
+	handleAnnotationAdd(rec, httptest.NewRequest(http.MethodPost, "/api/annotations/add?path=ch01.md",
+		strings.NewReader(`{"type":"comment","range":{"start":0,"end":1},"ifSavedAt":"2000-01-01T00:00:00Z"}`)))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("水位不一致状态码 = %d, want 409 (%s)", rec.Code, rec.Body.String())
+	}
+	if msg := decodeErrBody(t, rec); msg != "annotations changed concurrently, reload first" {
+		t.Fatalf("error = %q, 应与整表覆盖同一句文案", msg)
+	}
+	if after := readRawAnnotations(t, "ch01.md"); after != before {
+		t.Fatalf("409 之后落盘文件被改动:\n%s", after)
+	}
+
+	rec2 := httptest.NewRecorder()
+	handleAnnotationAdd(rec2, httptest.NewRequest(http.MethodPost, "/api/annotations/add?path=ch01.md",
+		strings.NewReader(`{"id":"after","type":"comment","range":{"start":0,"end":1},"ifSavedAt":"`+stamp.Format(time.RFC3339Nano)+`"}`)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("水位一致应 200, got %d (%s)", rec2.Code, rec2.Body.String())
+	}
+	obj := decodeJSONBody(t, rec2)
+	newSavedAt, _ := obj["savedAt"].(string)
+	if newSavedAt == "" || newSavedAt == stamp.Format(time.RFC3339Nano) {
+		t.Errorf("add 成功应回**前进过的**新水位: %q", newSavedAt)
+	}
+	list, err := loadAnnotations("ch01.md")
+	if err != nil || len(list) != 2 || list[1].ID != "after" {
+		t.Fatalf("add 结果不对: %v %#v", err, list)
+	}
+}
+
+// 测：ifSavedAt:"" 与不带字段的区别（指针语义）——还没有标注文件时空串表示「确信不存在」，成功；
+// 文件已在时空串对不上真实水位 → 409；不带字段则两种情况都照旧成功（向后兼容）。
+func TestHandleAnnotationAdd_ifSavedAtBlankVsAbsent(t *testing.T) {
+	docRoot(t, t.TempDir())
+	seedManuscript(t, "ch01.md")
+
+	rec := httptest.NewRecorder()
+	handleAnnotationAdd(rec, httptest.NewRequest(http.MethodPost, "/api/annotations/add?path=ch01.md",
+		strings.NewReader(`{"id":"first","type":"comment","range":{"start":0,"end":1},"ifSavedAt":""}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("无标注文件时 ifSavedAt:\"\" 应匹配空水位并 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	rec2 := httptest.NewRecorder()
+	handleAnnotationAdd(rec2, httptest.NewRequest(http.MethodPost, "/api/annotations/add?path=ch01.md",
+		strings.NewReader(`{"id":"again","type":"comment","range":{"start":0,"end":1},"ifSavedAt":""}`)))
+	if rec2.Code != http.StatusConflict {
+		t.Fatalf("文件已在、ifSavedAt:\"\" 应 409, got %d (%s)", rec2.Code, rec2.Body.String())
+	}
+
+	rec3 := httptest.NewRecorder()
+	handleAnnotationAdd(rec3, httptest.NewRequest(http.MethodPost, "/api/annotations/add?path=ch01.md",
+		strings.NewReader(`{"id":"compat","type":"comment","range":{"start":0,"end":1}}`)))
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("不带 ifSavedAt 应照旧 200（向后兼容）, got %d (%s)", rec3.Code, rec3.Body.String())
 	}
 }
 
@@ -1576,7 +2224,7 @@ func TestHandleAnnotationUpdate_onlyFirstOfDuplicates(t *testing.T) {
 	}
 }
 
-// 测：保存失败（os.WriteFile 打桩）→ 500。
+// 测：保存失败（原子写 os.Rename 打桩）→ 500。
 func TestHandleAnnotationUpdate_saveError(t *testing.T) {
 	docRoot(t, t.TempDir())
 	if err := saveAnnotations("ch01.md", []Annotation{{ID: "a1"}}); err != nil {
@@ -1584,7 +2232,7 @@ func TestHandleAnnotationUpdate_saveError(t *testing.T) {
 	}
 
 	m := gomocker.NewMocker(t)
-	m.Stub(os.WriteFile).Returns(errors.New("write boom")).Once()
+	m.Stub(os.Rename).Returns(errors.New("write boom")).Once()
 
 	rec := httptest.NewRecorder()
 	handleAnnotationUpdate(rec, httptest.NewRequest(http.MethodPost, "/api/annotations/update?path=ch01.md&id=a1",
@@ -1596,6 +2244,60 @@ func TestHandleAnnotationUpdate_saveError(t *testing.T) {
 	if msg := decodeErrBody(t, rec); msg != "write boom" {
 		t.Fatalf("error = %q, want write boom", msg)
 	}
+}
+
+// 测（Bug 3）：update 的可选 ifSavedAt——对不上 → 409 同一句文案且一字未改；对得上 → 200 + 前进过的
+// 新水位；「标注文件不存在 → 404 且不凭空创建」排在 409 之前（带不带 ifSavedAt 都先 404）。
+func TestHandleAnnotationUpdate_ifSavedAt(t *testing.T) {
+	docRoot(t, t.TempDir())
+	if err := saveAnnotations("ch01.md", []Annotation{{ID: "a1", Note: "旧", Type: "comment", Status: "open"}}); err != nil {
+		t.Fatalf("预置失败: %v", err)
+	}
+	stamp := time.Date(2024, 7, 1, 9, 30, 0, 500000, time.UTC)
+	if err := os.Chtimes(annotationFilePath("ch01.md"), stamp, stamp); err != nil {
+		t.Fatalf("Chtimes 失败: %v", err)
+	}
+	before := readRawAnnotations(t, "ch01.md")
+
+	rec := httptest.NewRecorder()
+	handleAnnotationUpdate(rec, httptest.NewRequest(http.MethodPost, "/api/annotations/update?path=ch01.md&id=a1",
+		strings.NewReader(`{"note":"抢写","ifSavedAt":"2000-01-01T00:00:00Z"}`)))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("水位不一致状态码 = %d, want 409 (%s)", rec.Code, rec.Body.String())
+	}
+	if msg := decodeErrBody(t, rec); msg != "annotations changed concurrently, reload first" {
+		t.Fatalf("error = %q", msg)
+	}
+	if after := readRawAnnotations(t, "ch01.md"); after != before {
+		t.Fatalf("409 之后落盘文件被改动:\n%s", after)
+	}
+
+	recBlank := httptest.NewRecorder()
+	handleAnnotationUpdate(recBlank, httptest.NewRequest(http.MethodPost, "/api/annotations/update?path=ch01.md&id=a1",
+		strings.NewReader(`{"note":"抢写","ifSavedAt":""}`)))
+	if recBlank.Code != http.StatusConflict {
+		t.Fatalf("文件已在、ifSavedAt:\"\" 应 409, got %d", recBlank.Code)
+	}
+
+	rec2 := httptest.NewRecorder()
+	handleAnnotationUpdate(rec2, httptest.NewRequest(http.MethodPost, "/api/annotations/update?path=ch01.md&id=a1",
+		strings.NewReader(`{"note":"新","ifSavedAt":"`+stamp.Format(time.RFC3339Nano)+`"}`)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("水位一致应 200, got %d (%s)", rec2.Code, rec2.Body.String())
+	}
+	obj := decodeJSONBody(t, rec2)
+	if s, _ := obj["savedAt"].(string); s == "" || s == stamp.Format(time.RFC3339Nano) {
+		t.Errorf("update 成功应回前进过的新水位: %#v", obj["savedAt"])
+	}
+
+	// 404 门排在 409 之前：从来没有标注文件的稿件，带多旧的水位都先 404、不落盘。
+	rec3 := httptest.NewRecorder()
+	handleAnnotationUpdate(rec3, httptest.NewRequest(http.MethodPost, "/api/annotations/update?path=fresh.md&id=a1",
+		strings.NewReader(`{"note":"x","ifSavedAt":"2000-01-01T00:00:00Z"}`)))
+	if rec3.Code != http.StatusNotFound {
+		t.Fatalf("无标注文件应 404, got %d (%s)", rec3.Code, rec3.Body.String())
+	}
+	annotationsFileAbsent(t, "fresh.md")
 }
 
 // ---------------- handleAnnotationDelete ----------------
@@ -1768,7 +2470,7 @@ func TestHandleAnnotationDelete_missingIDNow404(t *testing.T) {
 	}
 }
 
-// 测：保存失败（os.WriteFile 打桩）→ 500。
+// 测：保存失败（原子写 os.Rename 打桩）→ 500。
 func TestHandleAnnotationDelete_saveError(t *testing.T) {
 	docRoot(t, t.TempDir())
 	if err := saveAnnotations("ch01.md", []Annotation{{ID: "a1"}}); err != nil {
@@ -1776,7 +2478,7 @@ func TestHandleAnnotationDelete_saveError(t *testing.T) {
 	}
 
 	m := gomocker.NewMocker(t)
-	m.Stub(os.WriteFile).Returns(errors.New("write boom")).Once()
+	m.Stub(os.Rename).Returns(errors.New("write boom")).Once()
 
 	rec := httptest.NewRecorder()
 	handleAnnotationDelete(rec, httptest.NewRequest(http.MethodPost, "/api/annotations/delete?path=ch01.md&id=a1", nil))
@@ -1786,6 +2488,120 @@ func TestHandleAnnotationDelete_saveError(t *testing.T) {
 	}
 	if msg := decodeErrBody(t, rec); msg != "write boom" {
 		t.Fatalf("error = %q, want write boom", msg)
+	}
+}
+
+// 测（Bug 3）：delete 的可选 body ifSavedAt——对不上 → 409、一字未删；对得上 → 200 + 新水位；
+// 不带 body（老客户端）行为不变；「文件不存在 → 404」门同样排在 409 之前。
+func TestHandleAnnotationDelete_ifSavedAt(t *testing.T) {
+	docRoot(t, t.TempDir())
+	if err := saveAnnotations("ch01.md", []Annotation{{ID: "a1"}, {ID: "a2"}}); err != nil {
+		t.Fatalf("预置失败: %v", err)
+	}
+	stamp := time.Date(2024, 7, 1, 10, 0, 0, 500000, time.UTC)
+	if err := os.Chtimes(annotationFilePath("ch01.md"), stamp, stamp); err != nil {
+		t.Fatalf("Chtimes 失败: %v", err)
+	}
+	before := readRawAnnotations(t, "ch01.md")
+
+	rec := httptest.NewRecorder()
+	handleAnnotationDelete(rec, httptest.NewRequest(http.MethodPost, "/api/annotations/delete?path=ch01.md&id=a1",
+		strings.NewReader(`{"ifSavedAt":"2000-01-01T00:00:00Z"}`)))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("水位不一致状态码 = %d, want 409 (%s)", rec.Code, rec.Body.String())
+	}
+	if msg := decodeErrBody(t, rec); msg != "annotations changed concurrently, reload first" {
+		t.Fatalf("error = %q", msg)
+	}
+	if after := readRawAnnotations(t, "ch01.md"); after != before {
+		t.Fatalf("409 之后落盘文件被改动:\n%s", after)
+	}
+
+	recBlank := httptest.NewRecorder()
+	handleAnnotationDelete(recBlank, httptest.NewRequest(http.MethodPost, "/api/annotations/delete?path=ch01.md&id=a1",
+		strings.NewReader(`{"ifSavedAt":""}`)))
+	if recBlank.Code != http.StatusConflict {
+		t.Fatalf("文件已在、ifSavedAt:\"\" 应 409, got %d", recBlank.Code)
+	}
+
+	rec2 := httptest.NewRecorder()
+	handleAnnotationDelete(rec2, httptest.NewRequest(http.MethodPost, "/api/annotations/delete?path=ch01.md&id=a1",
+		strings.NewReader(`{"ifSavedAt":"`+stamp.Format(time.RFC3339Nano)+`"}`)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("水位一致应 200, got %d (%s)", rec2.Code, rec2.Body.String())
+	}
+	obj := decodeJSONBody(t, rec2)
+	if s, _ := obj["savedAt"].(string); s == "" || s == stamp.Format(time.RFC3339Nano) {
+		t.Errorf("delete 成功应回前进过的新水位: %#v", obj["savedAt"])
+	}
+	list, err := loadAnnotations("ch01.md")
+	if err != nil || len(list) != 1 || list[0].ID != "a2" {
+		t.Fatalf("删除结果不对: %v %#v", err, list)
+	}
+
+	// 无标注文件 + 带水位 → 404（不凭空创建），404 门排在 409 之前。
+	rec3 := httptest.NewRecorder()
+	handleAnnotationDelete(rec3, httptest.NewRequest(http.MethodPost, "/api/annotations/delete?path=fresh.md&id=a1",
+		strings.NewReader(`{"ifSavedAt":"2000-01-01T00:00:00Z"}`)))
+	if rec3.Code != http.StatusNotFound {
+		t.Fatalf("无标注文件应 404, got %d (%s)", rec3.Code, rec3.Body.String())
+	}
+	annotationsFileAbsent(t, "fresh.md")
+}
+
+// 测：请求连 Body 字段都没有（httptest.NewRequest 会放 NoBody，这里手工构造真正的 nil）——
+// decodeAnnotationBody 的 nil 兜底不许 panic，delete 结论照常是 404。
+func TestHandleAnnotationDelete_nilBodyTolerated(t *testing.T) {
+	docRoot(t, t.TempDir())
+
+	u, err := url.Parse("/api/annotations/delete?path=fresh.md&id=a1")
+	if err != nil {
+		t.Fatalf("url.Parse 失败: %v", err)
+	}
+	req := &http.Request{Method: http.MethodPost, URL: u, Header: http.Header{}} // Body == nil
+	if req.Body != nil {
+		t.Fatalf("用例本身没构造出 nil Body")
+	}
+	rec := httptest.NewRecorder()
+	handleAnnotationDelete(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("nil Body 的 delete 应照常走到 404, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if msg := decodeErrBody(t, rec); msg != "annotation not found" {
+		t.Fatalf("error = %q", msg)
+	}
+	annotationsFileAbsent(t, "fresh.md")
+}
+
+// ---------------- 请求体硬上限（8 MiB，四个带 JSON body 的标注接口） ----------------
+
+// 测：超过 maxAnnotationBodyBytes 的请求体 → 400，文案点名 too large；标注文件不被动。
+// 这是「校验失败」语义，与 /api/upload multipart 超限的 413 "upload too large" 是两条不同口径。
+func TestAnnotationBodyHardLimit(t *testing.T) {
+	docRoot(t, t.TempDir())
+	seedManuscript(t, "ch01.md")
+	huge := strings.Repeat(" ", maxAnnotationBodyBytes+1)
+
+	cases := []struct {
+		what, target, body string
+		call               func(http.ResponseWriter, *http.Request)
+	}{
+		{"整表覆盖", "/api/annotations?path=ch01.md", `{"annotations":[` + huge, handleAnnotations},
+		{"add", "/api/annotations/add?path=ch01.md", `{"type":"comment","range":{"start":0,"end":1},"note":"` + huge, handleAnnotationAdd},
+		{"update", "/api/annotations/update?path=ch01.md&id=a1", `{"note":"` + huge, handleAnnotationUpdate},
+		{"delete", "/api/annotations/delete?path=ch01.md&id=a1", huge, handleAnnotationDelete},
+	}
+	for _, c := range cases {
+		rec := httptest.NewRecorder()
+		c.call(rec, httptest.NewRequest(http.MethodPost, c.target, strings.NewReader(c.body)))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s 超限状态码 = %d, want 400", c.what, rec.Code)
+		}
+		msg := decodeErrBody(t, rec)
+		if !strings.Contains(msg, "annotations request body too large (limit 8 MiB)") {
+			t.Fatalf("%s error = %q, 应点名请求体超限", c.what, msg)
+		}
+		annotationsFileAbsent(t, "ch01.md")
 	}
 }
 

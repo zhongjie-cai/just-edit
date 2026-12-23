@@ -34,9 +34,20 @@ Android Chrome / Edge 的选择手柄都会触发；**iOS / iPadOS Safari 长按
 与是否已被 `<span>` 包裹无关，因此同一稿件内容不变时可稳定还原。若在编辑器里大改了正文，
 其后标注可能错位（基础版未做 diff 自动对齐，保留 `text` 字段供二次校正）。
 
-落盘位置：`<root>/.just-edit/<相对路径中的 / 替换为 __>.annotations.json`，
-因此不同稿件（含子目录稿件）的标注互不干扰，也不会与稿件文件混在一起。
+落盘位置：`<root>/.just-edit/<稿件相对路径的可读转义>.<hash8>.annotations.json`。
+转义是百分号式（`/` → `%2F`，`< > : " \ | ? *`、`%`、空格与控制字符 → `%XX`，中文原样保留），
+第一段命中 Windows 保留名时转义首字节（`CON.md` → `%43ON.md.…`），前缀超过 64 字节按字符边界截断；
+`hash8 = sha256(小写化的相对路径) 前 4 字节十六进制`。例：`a/b.md` → `a%2Fb.md.5a05f1b2.annotations.json`。
+
+这里以前是「把 `/` 换成 `__`」，看着等价其实会撞：子目录稿件 `a/b.md` 与顶层稿件 `a__b.md` 编码后是**同一个名字**，
+两篇稿件共用一个标注文件 —— 一边保存标注就把另一边的覆盖掉，而且谁都没报错。新规则下前缀可逆（`%` 自身已转义），
+`a/b.md` → `a%2Fb.md` 与 `a__b.md` → `a__b.md` 必然不同名；哈希后缀兜住两件事：
+超长路径被截断后仍可区分，以及大小写不敏感卷上 `A.md` 与 `a.md` 本来就是同一篇稿件（哈希按小写算，两者仍归一个文件）。
+旧编码的文件**不会失联**：读侧先试新名，没有就兜底读旧名并记一行日志；任何一次成功写盘都落到新名并删掉旧文件
+（新名在 `.annotations.json` 前恒有一段 `.<hash8>`，与旧名可证不相等，不会误删刚写的文件）。
 读取时会容忍文件开头的 UTF-8 BOM，手工用 Windows 编辑器改过标注文件也不会解析失败。
+写盘走「同目录不重名临时文件（`os.CreateTemp`）→ `Write` → `Close` → `Chmod 0644` → `rename`」，
+中途失败只清自己的临时文件，原 JSON 一字不动（进程被杀、磁盘满都不会留下半截标注文件）。
 
 单条标注的数据结构：
 
@@ -329,8 +340,14 @@ git 2.35.2 起会比对**仓库属主的 uid** 与当前进程 uid，不一致�
 frpc 是本进程的子进程。Linux 下有两层保证，覆盖「正常退出」与「被强杀」两种情况：
 
 1. **信号（主动收）**：收到 SIGINT / SIGTERM（Ctrl+C、`docker stop`、systemd）/ SIGHUP（终端断开）后，
-   先给 frpc 发 **SIGTERM**（frpc 自己处理它，隧道干净断开，frps 侧不会留半开连接），2 秒内没退再 `Kill`。
+   次序固定为 `http.Server.Shutdown`（在途请求最多 `gracefulShutdownTimeout` = 5 秒收尾，超时也照序走，
+   宁可掐掉一个卡死的请求也不留一个不肯退的进程）→ 等监听 goroutine 收摊 → 给 frpc 发 **SIGTERM**
+   （frpc 自己处理它，隧道干净断开，frps 侧不会留半开连接），2 秒内没退再 `Kill` → `os.Exit(0)`。
    日志里的 `frpc terminated by SIGTERM (pid …)` 表示子进程已确认退出。
+   `ListenAndServe` 因此挪进了 goroutine：旧写法在信号 goroutine 里直接 `os.Exit`，加上 Shutdown 之后
+   「main 从 ListenAndServe 返回」与「信号分支跑清理」会赛跑，frpc 有概率没被收完进程就没了。
+   Shutdown 之后那句 `<-serveDone` 也不是多余的：不等它，进程可能在监听器还没停时就跑完清理，
+   而且「监听到底起没起」在测试里会变成取决于调度器的问题（Linux 上真的抖过一次）。
 2. **内核兜底（PDEATHSIG）**：拉起 frpc 时设 `prctl(PR_SET_PDEATHSIG, SIGTERM)`，主进程一消失
    （`kill -9`、OOM killer、崩溃都算）内核就立刻给 frpc 发 SIGTERM。实现细节见 `frpc_guard_linux.go`。
 3. 服务自身启动失败（例如端口被占）时也会先收 frpc 再退出，不会留下「服务没起来、隧道却在跑」。

@@ -39,7 +39,7 @@
   选区之后就算丢了也不影响落点，见 [DESIGN.md](DESIGN.md) 的「标注怎么点最省事（含触摸屏）」。
   审阅人取顶栏输入框（默认 `me`；已登录 Git 时会自动填成 Git 用户名），会写入标注的 `author` 字段；
   右侧面板每条标注可 定位 / 修改 / 标记解决 / 重新打开 / 删除，点击正文中的标注可定位到右侧卡片；
-  标注持久化到 `.just-edit/`，重新打开自动还原高亮。
+  标注持久化到 `.just-edit/`（一篇稿件一个 JSON，文件名按稿件路径转义加哈希后缀，规则见 API.md），重新打开自动还原高亮。
 - 新建 / 上传稿件：弹窗新建稿件（可带子目录路径，缺扩展名自动补 `.md`，写入 `# 文件名` 骨架）；
   把本地 `.md/.markdown/.txt/.json` 上传到指定子目录，支持重命名与同名覆盖（同名已存在且未勾选覆盖返回 409）。
 - 一键导出：导出 JSON（含偏移、原文、批注、状态）或导出 MD（正文 + 末尾审阅批注索引，
@@ -115,7 +115,8 @@ JUST_EDIT_ROOT=/srv/books ./just-edit -addr :9090
 
 ```
 [boot] 日志：级别 info，写到 stderr，最近 400 行可通过 /api/logs 回看，慢请求阈值 1s
-[boot] config: root=/srv/books (env JUST_EDIT_ROOT), addr=:9090 (flag), frpcConfig=(off) (default)
+[boot] root: /srv/books (env JUST_EDIT_ROOT)
+[boot] config: addr=:9090 (flag), frpcConfig=(off) (default)
 [boot] login required (HTTP Basic, user=编辑, 用户名来自 flag, 口令来自 env JUST_EDIT_LOGIN_PASS)
 [boot] git：git version 2.45.2；运行用户 uid=0 gid=0；稿件目录 /srv/books 属主 uid=1023 gid=100
 [boot] 提示：稿件目录属主 uid=1023 与本进程 uid=0 不一致 —— 这正是 git 报「detected dubious ownership」的原因。…
@@ -129,6 +130,9 @@ Git 那几行是**启动自检**：git 版本、运行用户 uid/gid 与稿件�
 以前这里是静默的：Git 菜单整个是死的，日志里却一个字都没有。
 
 启动时还会自动创建 `<root>/.just-edit/`（标注落盘目录），并打印版本、根目录与 `gitRepo` 探测结果。
+`root` 单独占一行，因为它是**唯一能让服务读错整个文件系统的参数**：`-root`（或 `JUST_EDIT_ROOT`）解析后如果落在
+文件系统根上（`/`、`C:\`），服务直接 `logErrorf` + 退出码 1，不给启动 —— 那种配置等于把整块盘当稿件目录，
+`/api/file?path=etc/passwd` 就能读。容器镜像已经带 `WORKDIR /opt/data`，正常部署应当显式写 `-root /opt/data`。
 
 另有三个可选环境变量用于预置 Git 凭据（只驻留内存、不落盘）：
 `JUST_EDIT_GIT_USER` / `JUST_EDIT_GIT_PASS` / `JUST_EDIT_GIT_HOST`，详见 [DESIGN.md](DESIGN.md) 的「Git 登录与凭据」。
@@ -138,12 +142,13 @@ Git 菜单 →「提交身份…」里填，见「Git 使用」。
 克隆还有个上限时长 `JUST_EDIT_GIT_CLONE_TIMEOUT`（默认 10 分钟；`10m` / `90s` / 裸秒数 `600` 都认，`0` = 不限），见「Git 使用」。
 还有一个 `JUST_EDIT_FRPC_BIN`：`frpc` 不在 PATH 里时用它显式指定可执行文件路径，见「frp 隧道（可选）」。
 
-下面三个**只有环境变量、没有对应命令行参数**（口径不变：环境变量 > 默认值），它们是「远端操作别再没反应」这套护栏的旋钮：
+下面四个**只有环境变量、没有对应命令行参数**（口径不变：环境变量 > 默认值），前三个是「远端操作别再没反应」这套护栏的旋钮，最后一个是凭据面收紧的开关：
 
 | 环境变量                       | 默认值     | 说明                                                                                                                                                                                                                                                                                                                                           |
 | ------------------------------ | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `JUST_EDIT_GIT_REMOTE_TIMEOUT` | `5m`       | 一次远端操作（`fetch` / `pull` / `push` / `ls-remote`）的**总**上限；写法同克隆那份（`10m` / `90s` / `1h30m` / 裸秒数 `600`，`0` 或负数 = 不限）。到点**按进程组杀掉整组**（git 连它带起来的 `git-remote-http` / `git-lfs` 一起收），回 `504 / category=timeout`，正文写明上限是多少、怎么调                                                   |
 | `JUST_EDIT_GIT_LOW_SPEED`      | `30`（秒） | git 自己的低速看门狗：只给**会走网络**的命令（`push` / `fetch` / `pull` / `ls-remote` / `clone`）加 `-c http.lowSpeedLimit=1024 -c http.lowSpeedTime=N`，`0` = 关闭（这时只剩上面的总时限兜底）。专治「TCP 连上了但对端不说话」，实测对照与它的分类见「push 点了没反应怎么排查」。`commit` / `status` 这类本地命令不带这组参数，也就不受它影响 |
+| `JUST_EDIT_GIT_DISABLE_HOOKS`  | 关         | 开了之后，**带凭据**的 git 命令一律加 `-c core.hooksPath=<一个不存在的目录>`，也就是不跑仓库里的 hook。动机：凭据挂在那条 git 的进程环境里，git 起的子进程（含 `pre-push` / `post-checkout` 这类 hook）都会继承。默认关 —— 禁 hook 会连带废掉 git-lfs 的 `pre-push`，那是真会坏事的；只有在「谁能往 `.git/hooks` 写东西」这个威胁模型里才需要开。不带凭据的命令不受影响 |
 | `JUST_EDIT_LOG_SLOW_MS`        | `1000`     | 超过这个毫秒数的请求一定记一行访问日志（轮询类接口也不例外）                                                                                                                                                                                                                                                                                   |
 
 日志本身去哪看：最近 400 行始终留在内存环形缓冲里，`GET /api/logs?since=<seq>&limit=<n>` 按序号取增量；
@@ -155,9 +160,11 @@ Git 菜单 →「提交身份…」里填，见「Git 使用」。
 `Dockerfile` 是多阶段构建：`devcontainers/go:1.27` 编译（`CGO_ENABLED=0 GOOS=linux GOARCH=amd64`）
 → `alpine:3.25` 运行，镜像内额外安装 `git`、`git-lfs` 与 `frp`（提供 `frpc`），
 因此容器里可直接使用网页端 Git 功能与 frp 隧道。
-二进制位于 `/opt/just-edit`。镜像既不写 `CMD` 也不写 `ENV`，所以配置要在 `docker run` 时给出：
+二进制位于 `/opt/just-edit`，镜像里额外写了一行 `WORKDIR /opt/data`。配置仍要在 `docker run` 时给出：
 追加命令行参数，或用 `-e JUST_EDIT_ROOT` / `-e JUST_EDIT_ADDR`。
-若都不给，`-root` 会落到默认值 `.`，而运行阶段没有 `WORKDIR`，等于把 `/` 当稿件根目录 —— 参数与卷挂载都别省。
+只给卷挂载不给 `-root` 是最容易踩的写法（`-v /srv/books:/opt/data` 挂上了、进程却仍在读镜像里空的 `/opt/data`），
+所以参数与卷挂载都别省。**万一连 `-root` 都省了、又恰好把根目录指到文件系统根（`/`），服务现在直接拒绝启动**
+（记一行 `[boot]` 错误并以退出码 1 退出），不会开着开着把整块盘当稿件读。
 
 版本号可在编译期注入：`--build-arg VERSION=x.y.z` 会走 `-ldflags "-X main.version=…"` 覆盖
 `main.go` 里的 `var version`（启动日志、`/healthz` 返回的都是它）；不传 `VERSION` 就用源码里的默认值，
@@ -262,6 +269,9 @@ JUST_EDIT_LOGIN_USER=编辑 JUST_EDIT_LOGIN_PASS='p@ss 词' ./just-edit -root /s
 - 导出（JSON / MD）走 `fetch` + blob 下载，不再用页面导航 —— 导航带不上 `Authorization` 头。
   下载名按 RFC 5987 同时发两条：`filename*=UTF-8''…` 是真名，`filename="…"` 只是给老浏览器的 ASCII 兜底
   （非 ASCII / 空格 / 分号 / 引号换成下划线）。所以 `第一章;稿件.md` 这种名字既不会乱码也不会在分号处被截断。
+  `filename*` 里只留 RFC 5987 `attr-char` 允许的字符，其余一律百分号编码 —— 这里以前漏了一个 `%`：
+  稿件名 `a%20b.md` 会被浏览器按百分号解码成 `a b.md`（下载名和真稿不一致，带 `'` 的名字同理）。
+  现在 `%` 自身会被写成 `%25`，`it's.md` 写成 `it%27s.md`，名字里有什么就下载什么。
 - 跨源联调也带得上凭据：CORS 的 `Access-Control-Allow-Headers` 是 `Content-Type, Authorization`。
 - Basic 是**可逆的 base64，不是加密**：它挡误闯，不挡窃听。公网部署请前置 HTTPS 反代，
   或者用本项目的 frp 隧道（见「frp 隧道（可选）」）把端口收在本地。
@@ -298,14 +308,27 @@ JUST_EDIT_LOGIN_USER=编辑 JUST_EDIT_LOGIN_PASS='p@ss 词' ./just-edit -root /s
   磁盘满、SMB/NFS 断开这类延迟写入错误往往到 `Close` 才报出来，以前被吞掉，界面收到 `ok`、
   盘上却是个不完整甚至 0 字节的稿件；现在这种情形回 `500 写入未落盘: <原话>`。
   `POST /api/file` 保存后复核文件失败时也不再静默报 0 字节，而是按请求体长度报告并记一行警告。
+- 写稿件走的是**同目录不重名临时文件 → `Sync` → `Chmod 0644` → `rename`**（`/api/file` 与 `/api/upload` 同一套）。
+  两条老毛病就此断掉：①以前保存用固定的 `<名>.md.tmp`，两个人（或前端重试）同时存同一篇会争同一个临时文件，
+  谁后 `rename` 谁覆盖前者写的内容；②以前上传是直接 `os.Create(正式名)` 再拷，中途失败（磁盘满、上传被掐）
+  就在稿件目录里留下一个**半截的目标文件**，把原来那篇完整的稿件盖掉。现在任何一步失败都只删自己的临时文件，
+  目标稿件一字不动，界面拿到 500。临时文件名带随机后缀（`os.CreateTemp`，`O_CREATE|O_EXCL`），
+  所以「预先在稿件目录放一个 `x.md.tmp` 把写入引到别处」也走不通。标注文件同样改成原子写。
 - Git 分支名 / 远端名白名单：允许 中英文 / 数字 / `_ - / .`，禁止空格、`..` 以及以 `-` 开头，
-  无法把 URL 或额外参数直接塞给 git。注意 `/api/git/commit` 的 `files` 列表直接交给 `git add --`，
-  目前**不做**白名单校验。
+  无法把 URL 或额外参数直接塞给 git。`/api/git/commit` 的 `files` 列表现在也逐条按 git 自己的 pathspec 语法校验：
+  以 `-` / `:` / `!` / `/` 开头（会被当成选项、pathspec magic 或仓库绝对路径）、含 `.` / `..` 段、
+  含换行或 NUL、空串、超 1024 字节 → `400`，并明确说清是哪一条。这里防的不是 shell 注入（参数一直是 argv 直传），
+  而是「参数被 git 解释成别的东西」—— 例如 `files:["-A"]` 会把「只提交这几个文件」悄悄变成「提交全部」。
 - Git 凭据（登录）只保存在**服务器进程内存**：不写文件、不写 `.git/config`、不进日志，重启或「清除」即失效。
   但令牌会从浏览器明文 POST 到服务进程，因此公网访问**必须**走 HTTPS 反代；建议使用最小权限、可短期过期的
   Personal Access Token，用完点「清除凭据」或直接重启服务。
 - 所有 git 调用都设 `GIT_TERMINAL_PROMPT=0`，git 不会卡在服务器终端的用户名 / 密码提示上；缺凭据时直接报错给前端。
   带凭据执行时会临时清空机器上已配的 credential helper（如 Git Credential Manager），改用本程序自带的一次性助手。
+  凭据是挂在**那一条 git 的进程环境**里传进去的，git 自己起的子进程都会继承 —— 包括仓库里的 hook。
+  触发它得先能往这个仓库的 `.git/hooks` 写东西（那种权限已经能读进程内存），所以默认不禁 hook
+  （禁掉会连带废掉 git-lfs 的 `pre-push`）；真要断这条面就设 `JUST_EDIT_GIT_DISABLE_HOOKS=1`，
+  带凭据的命令一律加 `-c core.hooksPath=<一个不存在的目录>`。另外凭据里含 CR / LF / NUL 会被直接 `400`：
+  git 的凭据协议按行传值，带换行等于把一条记录劈成两半。
 - 远端 URL 里内嵌的 `user:token@` 在 `/api/git/remotes` 与 git 输出里都会被改写成 `***@`，防止令牌被显示或复制。
 - 日志与现场是**只读的诊断口**，不是后门：`GET /api/logs`（内存里最近 400 行）与 `GET /api/git/op-status`
   （正在跑的远端操作 + 最近 20 次的结论）都落在 `/api/*` 下，启用登录后同样要登录才读得到；
@@ -314,7 +337,20 @@ JUST_EDIT_LOGIN_USER=编辑 JUST_EDIT_LOGIN_PASS='p@ss 词' ./just-edit -root /s
   「那次到底提交了什么」值得有一行证据；命令行里的账号 / 令牌会被改写成 `***@`。登录被拒只记来源 IP、方法、路径与用户名，**口令绝不进日志**。
 - 同一时刻只允许**一个** Git 操作：远端操作撞上正在跑的克隆或另一条远端操作，直接回 `409 / category=busy`
   （克隆那侧同样是 409，只是正文不带 `category`）。这不是怕并发慢，而是两个远端操作会互相抢 `index.lock`，
-  也会把界面上的进度数字搅混（见「Git 使用」）。
+  也会把界面上的进度数字搅混（见「Git 使用」）。`commit`（`add` + `commit` 算一次）、`checkout`、`branch`
+  现在也在同一把锁里：它们不联网，以前没人管，于是「点了提交」与「点了推送」可以同时跑，
+  现场表现是一句看不懂的 `Unable to create '.git/index.lock': File exists`。本地操作也进
+  `GET /api/git/op-status` 的现场与最近结果。
+- 服务端不会因为一个 handler  panic 就把整个服务带走：中间件链上有一层 recover，客户端拿到
+  `500 {"error":"internal server error"}`（不带 stack），panic 值与调用栈只进服务器日志，访问日志照常记这条 500。
+  停止服务也不再是硬砍：`Ctrl-C` / `SIGTERM` / `SIGHUP`（`docker stop`、systemd）先 `Shutdown`
+  给在途请求最多 5 秒收尾（超时也照序收），再收 `frpc`，最后退出 0 —— 以前是信号一到就 `os.Exit`，
+  隧道进程有概率变成孤儿。
+- **多人同时动同一篇稿件**是什么行为，说清楚比假装解决更有用：稿件正文是「读 → 编辑 → 整篇写回」，
+  服务端**不做**正文版本合并，后保存的赢（`saved_bytes` 之后各自复核磁盘）；标注侧则有 `savedAt` 水位，
+  四条写接口都能带 `ifSavedAt`，对不上直接 `409` 让前端提示重载。前端另有 1.2 秒防抖与「未保存」状态提示，
+  但**没有自动保存**，也没有跨标签页锁。真要多人同时审阅同一篇，建议一人一篇（本工具的定位就是轮流审阅 +
+  导出交给下一位）；正文级的协同编辑（OT / CRDT）不在本项目的范围内。
 - frp：`frpc` 的配置文件由你自己放在 `-root` 之外，服务只按路径读它；`/api/frp/status` 与日志里的
   `token=` / `secretKey=` / `password=` 一律脱敏成 `***`，也不会调用 frpc 的 `/api/config`。
   但要注意 **隧道本身会把服务暴露出去**：`/api/*` 没有鉴权，用 frp 发布前请确认 frps 侧有访问控制
@@ -349,7 +385,7 @@ JUST_EDIT_LOGIN_USER=编辑 JUST_EDIT_LOGIN_PASS='p@ss 词' ./just-edit -root /s
   name 留空时按「登录账户名 → email 的 @ 前缀」自动补；**email 不会替你猜**（猜错要改写历史才能修）。
   没设身份又去提交时，服务端不会丢给你一行天书，而是先给一段中文指引再附 git 的原话（`400 / identity`）。
 - **远端操作同样有护栏（推送不再是「点了没反应」）**：`fetch` / `pull` / `push` / `ls-remote` 共用三层保护 ——
-  ① **单飞**：同一时刻只允许一个 Git 操作（克隆也算），撞上直接回 `409 / category=busy`，正文会说是谁在跑、已经跑了多久；
+  ① **单飞**：同一时刻只允许一个 Git 操作（克隆、以及 `commit` / `checkout` / `branch` 这些只动本地的也算），撞上直接回 `409 / category=busy`，正文会说是谁在跑、已经跑了多久；
   ② **硬超时** `JUST_EDIT_GIT_REMOTE_TIMEOUT`（默认 5 分钟）：到点按**进程组** SIGKILL，把 git 连它带起来的
   `git-remote-http` / `git-lfs` 一起收掉，回 `504 / category=timeout`，正文写明上限是多少、怎么调；
   ③ **低速看门狗** `JUST_EDIT_GIT_LOW_SPEED`（默认 30 秒，`0` = 关闭）：让 git 自己识别「连上了但不说话」，

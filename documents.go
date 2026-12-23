@@ -230,20 +230,47 @@ func handleFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	tmp := abs + ".tmp"
-	// 临时文件自己也要过一次符号链接检查：abs 不在盘上时，攻击者预先放好的 `x.md.tmp`
-	// 会把这一次写入引到根外，而上面的 abs 检查看不出来（abs 那一路压根还不存在）。
-	if target, bad := symlinkEscape(tmp); bad {
-		logWarnf("[api] 拒绝经符号链接写入临时文件 %q（解析到根外 %s，来自 %s）", rel, target, clientIP(r))
-		writeErr(w, http.StatusBadRequest, "path escapes root")
+	// 原子替换：在**同一个目录**里建一个不重名的临时文件（os.CreateTemp = O_CREATE|O_EXCL），
+	// 写完 Sync + Close（Close 的错误必须看：磁盘满 / NFS 断开这类延迟错误到这一步才报），
+	// 最后 Rename 覆盖正式文件。
+	// 刻意不重名：以前固定用 `<目标>.tmp`，同一篇稿件被两个标签页同时保存时会争同一个临时文件
+	// （后一个人的半成品会被前一个人的 Rename 盖上），而且谁预先放一根 `x.md.tmp` 符号链接
+	// 就能把写入引到别处 —— O_EXCL 新建从根上断掉这两种走法。
+	tmp, ferr := os.CreateTemp(filepath.Dir(abs), filepath.Base(abs)+".tmp-*")
+	if ferr != nil {
+		logErrorf("[api] 保存失败（建临时文件 %s）：%v", rel, ferr)
+		writeErr(w, http.StatusInternalServerError, ferr.Error())
 		return
 	}
-	if err := os.WriteFile(tmp, body, 0o644); err != nil {
-		logErrorf("[api] 保存失败（写临时文件）%s：%v", rel, err)
+	tmpName := tmp.Name()
+	// 任何一条失败路径都要收掉临时文件，否则稿件目录里会攒出一堆 `.md.tmp-*` 垃圾。
+	abort := func(step string, err error) {
+		_ = tmp.Close()
+		if rmErr := os.Remove(tmpName); rmErr != nil {
+			logWarnf("[api] 保存失败（%s）之后临时文件也没删掉 %s：%v", step, tmpName, rmErr)
+		}
+		logErrorf("[api] 保存失败（%s）%s：%v", step, rel, err)
 		writeErr(w, http.StatusInternalServerError, err.Error())
+	}
+	if _, werr := tmp.Write(body); werr != nil {
+		abort("写临时文件", werr)
 		return
 	}
-	if err := os.Rename(tmp, abs); err != nil { // 原子替换，避免半截写入
+	if serr := tmp.Sync(); serr != nil {
+		abort("落盘（fsync）", serr)
+		return
+	}
+	// CreateTemp 建出来是 0600；稿件要跟以前一样按 0644 交给同步盘 / Samba 读。
+	if cerr := tmp.Chmod(0o644); cerr != nil {
+		abort("设权限", cerr)
+		return
+	}
+	if cerr := tmp.Close(); cerr != nil {
+		abort("关闭临时文件", cerr)
+		return
+	}
+	if err := os.Rename(tmpName, abs); err != nil { // 原子替换，避免半截写入
+		_ = os.Remove(tmpName)
 		logErrorf("[api] 保存失败（替换）%s：%v", rel, err)
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -338,26 +365,52 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	dst, err := os.Create(abs)
+	// 与 /api/file 同一套「临时文件 → Sync → Rename」：以前直接 os.Create(正式名) 再 Copy，
+	// io.Copy 中途失败（磁盘满、multipart 被掐）会在稿件目录里留一个**半截的目标文件**，
+	// 把原来那篇完整的稿件覆盖掉。改成先写同目录不重名的临时文件，出错就删临时文件，目标一字不动。
+	dst, err := os.CreateTemp(filepath.Dir(abs), filepath.Base(abs)+".tmp-*")
 	if err != nil {
-		logErrorf("[api] 上传失败（打开 %s）：%v", targetRel, err)
+		logErrorf("[api] 上传失败（建临时文件 %s）：%v", targetRel, err)
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	// 不用 defer dst.Close()：磁盘满、NFS/SMB 断开这类延迟写入错误往往到 Close 才报出来，
+	tmpName := dst.Name()
+	abortUpload := func(step string, e error) {
+		_ = dst.Close()
+		if rmErr := os.Remove(tmpName); rmErr != nil {
+			logWarnf("[api] 上传失败（%s）之后临时文件也没删掉 %s：%v", step, tmpName, rmErr)
+		}
+		logErrorf("[api] 上传失败（%s %s）：%v", step, targetRel, e)
+		writeErr(w, http.StatusInternalServerError, e.Error())
+	}
+	// Close 的错误必须看：磁盘满、NFS/SMB 断开这类延迟写入错误往往到 Close 才报出来，
 	// 挂在 defer 上就等于「接口回 ok，盘上却是个不完整甚至 0 字节的稿件」。
 	n, cpErr := io.Copy(dst, file)
 	if cpErr != nil {
-		if e := dst.Close(); e != nil {
-			logWarnf("[api] 上传写失败后再关闭 %s 也失败：%v", targetRel, e)
-		}
-		logErrorf("[api] 上传失败（写 %s，已写 %d B）：%v", targetRel, n, cpErr)
-		writeErr(w, http.StatusInternalServerError, cpErr.Error())
+		abortUpload(fmt.Sprintf("写临时文件（已写 %d B）", n), cpErr)
+		return
+	}
+	if serr := dst.Sync(); serr != nil {
+		abortUpload("落盘（fsync）", serr)
+		return
+	}
+	if cerr := dst.Chmod(0o644); cerr != nil {
+		abortUpload("设权限", cerr)
 		return
 	}
 	if clErr := dst.Close(); clErr != nil {
+		// 这条单独出文案：「写入未落盘」是用户能看懂的结论，光给一个 os 错误码没用。
+		if rmErr := os.Remove(tmpName); rmErr != nil {
+			logWarnf("[api] 上传关闭失败后临时文件也没删掉 %s：%v", tmpName, rmErr)
+		}
 		logErrorf("[api] 上传失败（关闭 %s，已写 %d B）：%v", targetRel, n, clErr)
 		writeErr(w, http.StatusInternalServerError, "写入未落盘: "+clErr.Error())
+		return
+	}
+	if err := os.Rename(tmpName, abs); err != nil {
+		_ = os.Remove(tmpName)
+		logErrorf("[api] 上传失败（替换 %s）：%v", targetRel, err)
+		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	// 上传次数少、影响大（会盖掉稿件），所以记 info 级：谁、多大、是否覆盖。

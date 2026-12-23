@@ -207,7 +207,7 @@ func TestIntegration_SubdirUploadAnnotateAndPathGuards(t *testing.T) {
 	env := newAPIEnv(t)
 	env.writeManuscript("chapters/ch01.md", "# 第一章\n\n正文。\n")
 
-	// 上传到子目录，再对两篇稿件分别打标注 → 标注文件名要把 / 转义成 __
+	// 上传到子目录，再对两篇稿件分别打标注 → 标注文件名按契约编码（`/` → %2F + hash8 后缀）
 	env.upload("/api/upload", map[string]string{"dir": "chapters", "rename": "ch02.md"},
 		"src.md", []byte("# 第二章\n\n另一段正文。\n")).needStatus(t, http.StatusOK)
 	for rel, id := range map[string]string{"chapters/ch01.md": "c1", "chapters/ch02.md": "c2"} {
@@ -217,10 +217,23 @@ func TestIntegration_SubdirUploadAnnotateAndPathGuards(t *testing.T) {
 			t.Fatalf("%s 的标注没落盘", rel)
 		}
 	}
-	for _, want := range []string{"chapters__ch01.md.annotations.json", "chapters__ch02.md.annotations.json"} {
+	for _, rel := range []string{"chapters/ch01.md", "chapters/ch02.md"} {
+		want := annotationNameContract(rel)
 		if _, err := os.Stat(filepath.Join(env.root, ".just-edit", want)); err != nil {
-			t.Fatalf("标注文件名转义不对，缺 %s: %v", want, err)
+			t.Fatalf("标注文件名不对，缺 %s: %v", want, err)
 		}
+	}
+	// 顺手钉死当年那个 bug：子目录稿件 `chapters/ch01.md` 与顶层同名假稿件 `chapters__ch01.md`
+	// 绝不能共用一个标注文件（旧编码 `/`→`__` 正是这样撞的）。
+	env.writeManuscript("chapters__ch01.md", "# 顶层同名假稿件\n")
+	env.postJSON("/api/annotations/add?"+apiQ(map[string]string{"path": "chapters__ch01.md"}),
+		integAnn("c3", "comment", 0, 2, "顶层", "另一篇")).needStatus(t, http.StatusOK)
+	if a, b := annotationNameContract("chapters/ch01.md"), annotationNameContract("chapters__ch01.md"); a == b {
+		t.Fatalf("两篇不同稿件的标注文件名又撞上了: %s", a)
+	}
+	subDisk, ok := env.readAnnotationsDisk("chapters/ch01.md")
+	if !ok || !strings.Contains(subDisk, `"c1"`) || strings.Contains(subDisk, `"c3"`) {
+		t.Errorf("子目录稿件的标注被顶层同名稿件污染: %q", subDisk)
 	}
 
 	// 列表要带出子目录稿件

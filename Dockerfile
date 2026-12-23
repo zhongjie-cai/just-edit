@@ -22,4 +22,9 @@ COPY --from=builder /workspace/just-edit /opt/just-edit
 
 RUN mkdir -p /opt/data
 
+# 刻意设 WORKDIR：-root 的默认值是 "."，也就是「当前目录」。不设这一行的话容器里当前目录就是 /，
+# 忘记带 -root 起服务时整个容器文件系统会变成稿件根（/api/file?path=etc/passwd 直接能读）。
+# 现在两道都收：镜像默认落在 /opt/data，服务侧也会拒绝 -root 落在文件系统根上。
+WORKDIR /opt/data
+
 ENTRYPOINT [ "/opt/just-edit" ]

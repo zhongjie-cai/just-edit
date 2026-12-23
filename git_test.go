@@ -1008,3 +1008,88 @@ func TestEffectiveIdentityFallbacks(t *testing.T) {
 		}
 	}
 }
+
+// ---------------- 提交的文件参数与凭据的形状校验 ----------------
+
+// 测：commit 的 files 直达 `git add --`，要按 git 的语法挡掉选项与 pathspec magic。
+// 我们从不拼 shell，所以这里防的不是注入，而是「参数被 git 解释成别的东西」。
+func TestSafeGitPathspec_table(t *testing.T) {
+	bad := []struct {
+		in  string
+		why string
+	}{
+		{"", "空路径"},
+		{"-", "单独的减号"},
+		{"-A", "会被当成 git add 的选项"},
+		{"--all", "同上"},
+		{":/etc/passwd", "pathspec magic：仓库绝对"},
+		{":(glob)*.md", "pathspec magic：带属性的模式"},
+		{"!:a.md", "pathspec magic：取反"},
+		{"/abs.md", "根绝对路径"},
+		{"a/../b.md", "含 .. 段"},
+		{"..", "就是 .."},
+		{"./a.md", "含 . 段"},
+		{"a\nb.md", "含换行"},
+		{"a\x00b.md", "含 NUL"},
+		{strings.Repeat("x", 1025), "超长"},
+	}
+	for _, c := range bad {
+		if why := safeGitPathspec(c.in); why == "" {
+			t.Errorf("safeGitPathspec(%q) 放行了（%s）", c.in, c.why)
+		}
+	}
+	ok := []string{
+		"a.md", "第一章/稿.md", "sub/deep/x.markdown", "we;ird.md", `it's.md`, "a b.md",
+		"a%20b.md", "dot.hidden.md", strings.Repeat("x", 1024),
+	}
+	for _, p := range ok {
+		if why := safeGitPathspec(p); why != "" {
+			t.Errorf("safeGitPathspec(%q) 误伤: %s", p, why)
+		}
+	}
+}
+
+// 测：凭据里不许带换行 / NUL —— git 的 credential 协议按行传值，带了就是一条记录被劈成两半。
+func TestBadCredField_rejectsLineBreaks(t *testing.T) {
+	if got := badCredField("octocat", "ghp_abc123", "github.com"); got != "" {
+		t.Errorf("正常凭据被判不合法: %q", got)
+	}
+	for _, bad := range []string{"pass\nword", "pass\rword", "pass\x00word"} {
+		if got := badCredField("octocat", bad, ""); !strings.Contains(got, "密码 / Token") {
+			t.Errorf("password=%q 应被拦下并点明是哪一项，实际: %q", bad, got)
+		}
+	}
+	if got := badCredField("use\nr", "p", ""); !strings.Contains(got, "用户名") {
+		t.Errorf("username 带换行应被拦下: %q", got)
+	}
+	if got := badCredField("u", "p", "github.com\nx"); !strings.Contains(got, "host") {
+		t.Errorf("host 带换行应被拦下: %q", got)
+	}
+}
+
+// 测：JUST_EDIT_GIT_DISABLE_HOOKS 的开关口径（与其它布尔型环境变量一致：1/true/yes/on）。
+func TestGitHooksDisabled_switch(t *testing.T) {
+	for _, on := range []string{"1", "true", "TRUE", "yes", "on", " On "} {
+		t.Setenv(envGitNoHooks, on)
+		if !gitHooksDisabled() {
+			t.Errorf("%s=%q 应当算开", envGitNoHooks, on)
+		}
+	}
+	for _, off := range []string{"", "0", "false", "no", "off", "随便什么"} {
+		t.Setenv(envGitNoHooks, off)
+		if gitHooksDisabled() {
+			t.Errorf("%s=%q 不该算开", envGitNoHooks, off)
+		}
+	}
+}
+
+// 测：禁用 hook 靠的是「指向一个不存在的目录」，为此不该在盘上真建目录。
+func TestDisabledHooksPath_isNotCreated(t *testing.T) {
+	p := disabledHooksPath()
+	if !strings.HasPrefix(p, os.TempDir()) {
+		t.Errorf("禁用 hook 的假路径应在临时目录下: %q", p)
+	}
+	if _, err := os.Stat(p); !os.IsNotExist(err) {
+		t.Errorf("这个路径必须是「不存在」的（git 找不到 hook 就当没有），err = %v", err)
+	}
+}

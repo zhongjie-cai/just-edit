@@ -136,9 +136,12 @@ func containsStr(list []string, s string) bool {
 
 // ---------------- 下载文件名（导出的 Content-Disposition） ----------------
 
-// rfc5987AttrChar 是 RFC 5987 里可以直接出现、不用百分号编码的 ASCII 字符；
+// rfc5987AttrChar 是 RFC 5987 里可以直接出现、不用百分号编码的 ASCII 字符（attr-char）。
 // 字母数字也在其中，所以「.json / .md」这类后缀在兜底名里也保得住。
-const rfc5987AttrChar = "!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+// 注意这份表**不含 `%`，也不含 `'`**：`%` 是百分号编码自己的引导字符，留在原样字符集里，
+// 稿件名带 `%20` 就会被浏览器解成一个空格（文件名从 `a%20b.md` 变成 `a b.md`）；
+// RFC 5987 的 attr-char 本身也不列 `'`。两个都必须编成 %25 / %27。
+const rfc5987AttrChar = "!#$&*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 // filenameASCII 生成给「不认 filename* 的老浏览器」看的兜底名：
 // 非 ASCII、空格，以及 HTTP quoted-string 里敏感的字符（引号 / 分号 / 反斜杠等）一律换成下划线。

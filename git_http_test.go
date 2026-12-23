@@ -227,6 +227,58 @@ func TestRunGitAuth_UseAuthInjectsHelperArgsAndEnv(t *testing.T) {
 	}
 }
 
+// 测：JUST_EDIT_GIT_DISABLE_HOOKS 只影响**带凭据**的命令，加上的是「指向不存在目录」的
+// core.hooksPath（实测：正常时 pre-commit 会跑；加上这条后 hook 不跑、命令照常成功）。
+// 默认不开 —— 禁用 hook 会连带废掉 git-lfs 的 pre-push，那是真会坏事的。
+func TestRunGitAuth_HooksDisabledSwitchOnlyWithCredentials(t *testing.T) {
+	withRootDir(t, t.TempDir())
+	wantArg := "core.hooksPath=" + disabledHooksPath()
+
+	// captureArgs 起一次带打桩的 git，把真正的 argv 抓回来。
+	captureArgs := func(useAuth bool, args ...string) []string {
+		t.Helper()
+		m := gomocker.NewMocker(t)
+		if useAuth {
+			m.Stub(selfHelperPath).Returns("C:/app/just-edit.exe", nil).Once()
+		}
+		m.Stub(exec.LookPath).Returns("C:/fake/git.exe", nil).Once()
+		var captured *exec.Cmd
+		m.Stub((*exec.Cmd).Run).
+			Returns(nil).
+			SideEffects(gomocker.ParamSideEffect[*exec.Cmd](0, 1, func(c *exec.Cmd) { captured = c })).
+			Once()
+		if _, _, err := runGitAuth(useAuth, args...); err != nil {
+			t.Fatalf("不该报错: %v", err)
+		}
+		return captured.Args
+	}
+	hasHooksPath := func(argv []string) bool {
+		for i := 1; i < len(argv); i++ {
+			if argv[i] == wantArg && argv[i-1] == "-c" {
+				return true
+			}
+		}
+		return false
+	}
+
+	withCredStore(t, &gitCred{Username: "alice", Password: "s3cr3t", Host: "github.com"})
+	t.Setenv(envGitNoHooks, "1")
+	if !hasHooksPath(captureArgs(true, "push", "origin")) {
+		t.Error("开关开着、带凭据时应禁用 hook")
+	}
+
+	t.Setenv(envGitNoHooks, "")
+	if hasHooksPath(captureArgs(true, "push", "origin")) {
+		t.Error("开关没开就不该动 hook（git-lfs 的 pre-push 还要跑）")
+	}
+
+	withCredStore(t, nil)
+	t.Setenv(envGitNoHooks, "on")
+	if hasHooksPath(captureArgs(false, "status", "--porcelain")) {
+		t.Error("不带凭据的命令没有可防的泄露面，不该改变行为")
+	}
+}
+
 // ---------------- respondGitResult / respondGitFailure ----------------
 
 func TestRespondGitResult_ErrorBranchRedactsAndJoins(t *testing.T) {
@@ -336,10 +388,15 @@ func TestHandleGitStatus_MethodGuardWinsOverRepoGuard(t *testing.T) {
 }
 
 func TestHandleGitStatus_NotRepo(t *testing.T) {
-	// 分支：isGitRepo=false → 直接 200 {"isRepo":false}，一次 git 都不调。
+	// 分支：isGitRepo=false → 200 {"isRepo":false}。
+	// 现在这里允许**一次**轻量重探（rev-parse --is-inside-work-tree，用来在用户外面补了
+	// git init / 克隆之后自动恢复），但除它之外一次 git 都不许调；重探自身的分支在
+	// main_test.go 的 TestReprobeGitRepo_* 里逐条钉。
 	withGitRepo(t, false)
 	m := gomocker.NewMocker(t)
-	m.Mock(runGit).NotCalled()
+	m.Stub(exec.LookPath).Returns("git", nil).Once()
+	m.Mock(runGit).Expects("rev-parse", "--is-inside-work-tree").
+		Returns("", "", errors.New("not a git repository")).Once()
 
 	rec := gitCall(t, handleGitStatus, http.MethodGet, "")
 	if rec.Code != http.StatusOK {
@@ -348,6 +405,9 @@ func TestHandleGitStatus_NotRepo(t *testing.T) {
 	v := decodeJSONMap(t, rec)
 	if v["isRepo"] != false || len(v) != 1 {
 		t.Fatalf("非仓库响应应只有 isRepo=false: %#v", v)
+	}
+	if isGitRepo {
+		t.Error("重探失败后不该翻成「是仓库」")
 	}
 }
 

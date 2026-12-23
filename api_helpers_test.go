@@ -19,7 +19,10 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"mime/multipart"
@@ -117,11 +120,76 @@ func (e *apiEnv) readRoot(rel string) string {
 	return string(data)
 }
 
-// annotationsDiskPath 按对外契约自己算出 .just-edit 下的标注文件名（刻意不调 annPathFor，
-// 否则等于用被测实现验证被测实现）。
+// annotationsDiskPath 按对外契约自己算出 .just-edit 下的标注文件名（刻意不调 annotationFilePath /
+// annotationFileBase，否则等于用被测实现验证被测实现）。
+//
+// 现行契约（API.md / DESIGN.md 的标注落盘一节）：
+//
+//		<可读转义（超 64 字节则按字符边界截断）>.<hash8>.annotations.json
+//
+//	  - 身份串：fileRel 先按 resolve 的口径归一（`\` 等同 `/`）；
+//	  - 转义：`/` → %2F；`< > : " \ | ? *`、`%`、空格与控制字符 → %XX；UTF-8 高位字节（中文稿件名）原样；
+//	  - 第一段（到第一个 `.` 为止，忽略大小写）命中 Windows 保留名时转义首字节（CON.md → %43ON.md）；
+//	  - hash8 = sha256(小写身份串) 前 4 字节的十六进制。
+//
+// 旧的 `/` → `__` 编码只用于读兜底与写盘迁移，见 legacyAnnotationsDiskPath。
 func (e *apiEnv) annotationsDiskPath(fileRel string) string {
-	escaped := strings.ReplaceAll(fileRel, "/", "__")
-	return filepath.Join(e.root, ".just-edit", escaped+".annotations.json")
+	return filepath.Join(e.root, ".just-edit", annotationNameContract(fileRel))
+}
+
+// annotationNameContract 是上面那份契约在测试侧的独立实现。
+func annotationNameContract(fileRel string) string {
+	key := strings.ReplaceAll(filepath.ToSlash(fileRel), "\\", "/")
+
+	var enc strings.Builder
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if c >= 0x80 || (c > 0x20 && c < 0x7f && c != '%' && strings.IndexByte(`<>:"\|?*/`, c) < 0) {
+			enc.WriteByte(c)
+			continue
+		}
+		enc.WriteString(fmt.Sprintf("%%%02X", c))
+	}
+	s := enc.String()
+
+	stem := s
+	if i := strings.IndexByte(stem, '.'); i >= 0 {
+		stem = stem[:i]
+	}
+	if isReservedStemContract(strings.ToLower(stem)) {
+		s = fmt.Sprintf("%%%02X", s[0]) + s[1:]
+	}
+	if len(s) > 64 {
+		cut := 64
+		if s[cut-1] == '%' {
+			cut--
+		} else if s[cut-2] == '%' {
+			cut -= 2
+		}
+		for cut > 0 && s[cut] >= 0x80 && s[cut] < 0xC0 {
+			cut--
+		}
+		s = s[:cut]
+	}
+	sum := sha256.Sum256([]byte(strings.ToLower(key)))
+	return s + "." + hex.EncodeToString(sum[:4]) + ".annotations.json"
+}
+
+func isReservedStemContract(lower string) bool {
+	switch lower {
+	case "con", "prn", "aux", "nul",
+		"com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+		"lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9":
+		return true
+	}
+	return false
+}
+
+// legacyAnnotationsDiskPath 是**旧**编码（`/` 换成 `__`）的落盘名：只用来给「存量读兜底 +
+// 写盘自动迁移」那组用例播种子文件，别把它当现行契约。
+func (e *apiEnv) legacyAnnotationsDiskPath(fileRel string) string {
+	base := strings.ReplaceAll(filepath.ToSlash(fileRel), "/", "__")
+	return filepath.Join(e.root, ".just-edit", base+".annotations.json")
 }
 
 // readAnnotationsDisk 读标注文件原文；文件不存在时返回 ok=false（不判失败）。

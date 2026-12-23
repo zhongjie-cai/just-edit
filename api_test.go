@@ -45,6 +45,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -403,6 +404,10 @@ func TestAPI_MethodMatrix_WriteEndpointsRejectGET(t *testing.T) {
 func TestAPI_MethodMatrix_MethodGuardWinsOverNonRepoGitCheck(t *testing.T) {
 	env := newAPIEnv(t)
 	m := gomocker.NewMocker(t)
+	// 非仓库态下 GET /api/git/status 会做一次轻量重探（rev-parse --is-inside-work-tree，
+	// 见 main.go 的 reprobeGitRepo，它自己在 main_test.go 里逐条钉）。这里要钉的是
+	// 「守卫之后没有任何 handler 级 git 工作」，所以把 PATH 里的 git 抹掉，让重探在 LookPath 处就返回。
+	m.Stub(exec.LookPath).Returns("", exec.ErrNotFound).Once()
 	m.Mock(runGit).NotCalled()
 	m.Mock(runGitAuth).NotCalled()
 
@@ -1484,10 +1489,19 @@ func TestAPI_Boundary_AnnotationRangeIsShapeOnlyNeverAgainstManuscript(t *testin
 	if absurd["range"].(map[string]any)["end"] != float64(1000000) {
 		t.Errorf("服务端居然校正了形状合法的 range: %#v", absurd["range"])
 	}
-	// delete 根本不解析请求体：只要 id 命中，随便写什么都 200（当前契约）。
+	// delete 的请求体：加了对并发水位之后才解析 body（只为读 ifSavedAt）。
+	// 现行契约：空 body / 不带 body 照旧 200；body 是**非法 JSON**（这里给数组）→ 400。
 	env.postJSON(addURL, `{"id":"ann_del","type":"comment","note":"待删","range":{"start":0,"end":1}}`).needStatus(t, http.StatusOK)
 	env.postJSON("/api/annotations/delete?"+apiQ(map[string]string{"path": rel, "id": "ann_del"}), `[] 这不是对象`).
-		needStatus(t, http.StatusOK)
+		needError(t, http.StatusBadRequest, "cannot unmarshal array")
+	// 水位对不上 → 409（与整表覆盖同一句文案）；带着正确水位才真删。
+	stale := env.postJSON("/api/annotations/delete?"+apiQ(map[string]string{"path": rel, "id": "ann_del"}), `{"ifSavedAt":"1999-01-01T00:00:00Z"}`)
+	if msgDel := stale.needError(t, http.StatusConflict, "annotations changed concurrently"); msgDel != errAnnConcurrent {
+		t.Errorf("delete 水位失败的文案 = %q, want 与整表覆盖同一句 %q", msgDel, errAnnConcurrent)
+	}
+	fresh := env.get("/api/annotations?" + apiQ(map[string]string{"path": rel})).needJSON(t)["savedAt"].(string)
+	env.postJSON("/api/annotations/delete?"+apiQ(map[string]string{"path": rel, "id": "ann_del"}),
+		fmt.Sprintf(`{"ifSavedAt":%q}`, fresh)).needStatus(t, http.StatusOK)
 	// 不存在的稿件 → 404 "manuscript not found"，且不创建标注文件（旧契约照样落盘，按新语义改写）。
 	const ghost = "ch/never-written.md"
 	env.postJSON("/api/annotations/add?"+apiQ(map[string]string{"path": ghost}), `{"id":"ann_ghost","type":"comment","note":"n","range":{"start":0,"end":1}}`).
@@ -1509,6 +1523,8 @@ func TestAPI_Boundary_AnnotationRangeIsShapeOnlyNeverAgainstManuscript(t *testin
 func TestAPI_GitNonRepoGuardShapesRunNothing(t *testing.T) {
 	env := newAPIEnv(t)
 	m := gomocker.NewMocker(t)
+	// 同上：让一次性的「非仓库重探」在 LookPath 处停下，这里只钉守卫不放行任何 handler git 工作。
+	m.Stub(exec.LookPath).Returns("", exec.ErrNotFound).Once()
 	m.Mock(runGit).NotCalled()
 	m.Mock(runGitAuth).NotCalled()
 
@@ -2227,8 +2243,8 @@ func TestAPI_Scenario_WriteThenAnnotateUpdateDeleteThenExport(t *testing.T) {
 		t.Fatalf("落盘标注文件解析失败: %v", err)
 	}
 	sameJSONText(t, onDisk["annotations"], items, "落盘 annotations vs GET /api/annotations")
-	if got := env.rootFileNames(); strings.Join(got, "|") != ".just-edit/chapters__ch1.md.annotations.json|chapters/ch1.md" {
-		t.Errorf("稿件根下的文件 = %v, want 只有稿件本体 + 转义后的标注文件", got)
+	if got := env.rootFileNames(); strings.Join(got, "|") != ".just-edit/"+annotationNameContract(rel)+"|chapters/ch1.md" {
+		t.Errorf("稿件根下的文件 = %v, want 只有稿件本体 + 契约编码后的标注文件", got)
 	}
 
 	// 4) update（改 note + 置 resolved）：响应回传改后的整条 + savedAt
@@ -2305,7 +2321,7 @@ func TestAPI_Scenario_WriteThenAnnotateUpdateDeleteThenExport(t *testing.T) {
 	if env.readRoot(rel) != manuscript {
 		t.Errorf("导出操作改动了稿件正文")
 	}
-	if got := env.rootFileNames(); strings.Join(got, "|") != ".just-edit/chapters__ch1.md.annotations.json|chapters/ch1.md" {
+	if got := env.rootFileNames(); strings.Join(got, "|") != ".just-edit/"+annotationNameContract(rel)+"|chapters/ch1.md" {
 		t.Errorf("导出之后稿件根下的文件 = %v, want 仍然只有两个", got)
 	}
 }
@@ -2467,7 +2483,7 @@ func TestAPI_Boundary_ReservedDirIsUntouchableThroughFileAPI(t *testing.T) {
 		t.Errorf("标注接口写进去的那条读不回来: %v", l)
 	}
 	needRFC3339Nano(t, annObj, "savedAt") // 走标注接口写的水位同样是纳秒级
-	if _, err := os.Stat(env.abs(annRel)); err != nil {
+	if _, err := os.Stat(env.abs(".just-edit/" + annotationNameContract("m.md"))); err != nil {
 		t.Errorf("标注接口写不进保留目录: %v", err)
 	}
 	list := env.get("/api/files").needStatus(t, http.StatusOK).needJSON(t)["files"].([]any)
@@ -2480,7 +2496,7 @@ func TestAPI_Boundary_ReservedDirIsUntouchableThroughFileAPI(t *testing.T) {
 	// 标注存储现在只能由标注接口改写：/api/file 连「读」都不给（GET 也 400）。
 	env.get("/api/file?"+apiQ(map[string]string{"path": annRel})).
 		needError(t, http.StatusBadRequest, "reserved path")
-	if _, err := os.Stat(env.abs(annRel)); err != nil {
+	if _, err := os.Stat(env.abs(".just-edit/" + annotationNameContract("m.md"))); err != nil {
 		t.Errorf("标注文件本该还在: %v", err)
 	}
 }
@@ -2617,8 +2633,8 @@ func TestAPI_Boundary_BrokenAnnotationStoreOnDiskLeadsTo500(t *testing.T) {
 
 	// 1) 外部（这里是磁盘，等价于用户自己编辑那个 JSON）把标注存储写坏
 	env.writeAnnotationsDisk(rel, "这不是 JSON")
-	if env.readRoot(annRel) != "这不是 JSON" {
-		t.Errorf("预置坏标注文件失败")
+	if got, ok := env.readAnnotationsDisk(rel); !ok || got != "这不是 JSON" {
+		t.Errorf("预置坏标注文件失败: %q (ok=%v)，应该在 %s", got, ok, env.annotationsDiskPath(rel))
 	}
 
 	// 2) 标注接口读到坏数据 → 500，文案统一带 annotations file unreadable 前缀

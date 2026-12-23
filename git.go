@@ -621,6 +621,15 @@ func gitExec(ctx context.Context, useAuth bool, extraSafeDir string, prog stepSi
 					helperEnvPass+"="+c.Password,
 					helperEnvHost+"="+c.Host,
 				)
+				// 凭据挂在这条 git 的**整个进程环境**里，git 自己起的子进程都会继承 —— 包括仓库里的
+				// hook（pre-push、post-checkout…）。要触发它得先能往这个仓库的 .git/hooks 里写东西，
+				// 那种人已能读进程内存，所以默认不改变行为（禁用 hook 会连带废掉 git-lfs 的 pre-push）。
+				// 想在部署侧彻底断掉这条路就开 JUST_EDIT_GIT_DISABLE_HOOKS：带凭据的命令一律加
+				// `-c core.hooksPath=<一个不存在的目录>`。实测（alpine 镜像里 git 2.56）：正常情况
+				// pre-push/pre-commit 会跑；加上这条后 hook 不跑、命令本身照常成功（rc=0，不报错）。
+				if gitHooksDisabled() {
+					cfg = append(cfg, "-c", "core.hooksPath="+disabledHooksPath())
+				}
 			}
 		}
 	}
@@ -1005,6 +1014,9 @@ func safeRemoteName(s string) bool {
 func classifyGit(stderr, stdout string) (int, string, string, string) {
 	safeErr, safeOut := capGitOut(stderr), capGitOut(stdout)
 	status, category := gitFailure(safeErr, safeOut)
+	// 「not a git repository」这类失败顺手把包级 isGitRepo 置回 false：
+	// 外面把 .git 删了 / 换了目录之后，守卫不该一直说「这是仓库」（那会一路报难看的 git 错）。
+	markGitRepoStale(safeErr, safeOut)
 	return status, category, safeErr, safeOut
 }
 
@@ -1044,6 +1056,27 @@ const envGitRemoteTimeout = "JUST_EDIT_GIT_REMOTE_TIMEOUT"
 // envGitLowSpeed 是「TCP 连上了但对端不说话」的看门狗秒数（见 netSpeedArgs 的注释）。
 // 0 = 关闭（这时只有 JUST_EDIT_GIT_REMOTE_TIMEOUT 兜底）。默认 30 秒。
 const envGitLowSpeed = "JUST_EDIT_GIT_LOW_SPEED"
+
+// envGitNoHooks 打开后，带凭据的 git 命令一律禁用仓库 hook（core.hooksPath 指向一个不存在的目录）。
+// 动机见 gitExec 里那段注释：凭据在这条 git 的整个进程环境里，git 起的子进程（含 hook）都会继承。
+// 默认关 —— 禁用 hook 会连带废掉 git-lfs 的 pre-push，那是真会坏事的。
+const envGitNoHooks = "JUST_EDIT_GIT_DISABLE_HOOKS"
+
+// gitHooksDisabled 读上面那个开关：1 / true / yes / on 都算开（大小写无关）。
+func gitHooksDisabled() bool {
+	switch strings.ToLower(envOr(envGitNoHooks, "")) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+// disabledHooksPath 是一个故意不存在的目录：git 找不到 hook 就当没有 hook
+// （实测既不报错也不影响提交），不需要为此在盘上真的建一个空目录。
+func disabledHooksPath() string {
+	return filepath.Join(os.TempDir(), "just-edit-hooks-disabled")
+}
 
 // durFromEnv 解析时长型环境变量：10m / 90s / 1h30m 这类 Go 写法，或裸秒数 600；
 // 0 或负数 = 不限制；认不出就按 dflt 并警告一行。
@@ -1249,6 +1282,8 @@ type gitRunResult struct {
 	status   int
 	msg      string
 	category string
+	// prefix 是「失败时要先说的那半句」，比如分支已建好但切换失败 —— 让调用方不必各自拼文案。
+	prefix string
 }
 
 // remoteGitRun 执行一条会走网络的 git 命令，加上单飞、硬超时与现场状态三层护栏。
@@ -1295,6 +1330,42 @@ func remoteGitRun(kind, remote, branch string, args ...string) gitRunResult {
 		kind, category, status, remoteBrief(remote), tailOneLine(eerr, 300))
 	remoteOps.finish(op.seq, false, status, category, tailOneLine(eerr, 300))
 	return gitRunResult{out: out, eerr: eerr, err: err}
+}
+
+// localGitOp 把「只动本地仓库 / 工作树」的一组 git 命令也纳入同一把单飞锁。
+//
+// 为什么必要：commit / checkout / branch 不联网，之前没进护栏，于是「点了提交」与
+// 「点了推送」可以同时在跑 —— 两条 git 会抢同一个 index.lock（真实表现是提交报
+// `Unable to create '.git/index.lock': File exists`，而界面上一句都看不懂），
+// checkout 还会在另一个人写稿件的同时换掉工作树。
+// 这里不带超时与低速看门狗（不联网），但同样进 op-status 的现场与历史，
+// 「点了没反应」这类问题在诊断面板里一样能看到是谁在跑。
+// fn 里自己调 runGit；busy 时 fn 根本不会执行。
+func localGitOp(kind, branch string, fn func() gitRunResult) gitRunResult {
+	op, ok := remoteOps.start(kind, "", branch, 0)
+	if !ok {
+		k, d, _ := activeGitWork()
+		logInfof("[git] 拒绝 %s：已有操作在跑（%s，已用 %s）", kind, k, fmtDurGo(d))
+		return gitRunResult{
+			err:      errGitBusy,
+			status:   http.StatusConflict,
+			category: "busy",
+			msg: fmt.Sprintf("已经有一个%s在跑（已用 %s）。同一时刻只允许一个 Git 操作 —— "+
+				"两条一起动会互相抢 index.lock，也会把界面上的现场数字搅混。等它结束再试，或看 /api/git/op-status 它到哪一步了。",
+				opName(k), fmtDurGo(d)),
+		}
+	}
+	res := fn()
+	if res.err == nil {
+		remoteOps.finish(op.seq, true, http.StatusOK, "", "")
+		logInfof("[git] %s 成功：分支=%s 用时 %s", kind, orDash(branch), fmtDurGo(now().Sub(op.started)))
+		return res
+	}
+	status, category, _, _ := classifyGit(res.eerr, res.out)
+	logWarnf("[git] %s 失败（分类 %s / 状态 %d）：分支=%s；git 输出尾部：%s",
+		kind, category, status, orDash(branch), tailOneLine(res.eerr+res.out, 300))
+	remoteOps.finish(op.seq, false, status, category, tailOneLine(res.eerr+res.out, 300))
+	return res
 }
 
 // respondRemoteResult 出响应：成功形状 {ok,output} 与既有契约一字不差；busy 409 / 超时 504
@@ -1420,6 +1491,12 @@ func opName(k string) string {
 		return "抓取 (fetch)"
 	case "ls-remote":
 		return "远端探测 (ls-remote)"
+	case "commit":
+		return "提交 (commit)"
+	case "checkout":
+		return "切换分支 (checkout)"
+	case "branch":
+		return "建分支 (branch)"
 	}
 	return "Git 操作（" + k + "）"
 }
@@ -1485,6 +1562,9 @@ func handleGitStatus(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "GET only")
 		return
 	}
+	// 打开 Git 菜单时先轻量重探一次（只有当前认为是「不是仓库」时才探，几毫秒）：
+	// 用户在外面补了 `git init` / 克隆之后，这里就能恢复，不用重启服务。
+	reprobeGitRepo()
 	if !isGitRepo {
 		writeJSON(w, http.StatusOK, map[string]any{"isRepo": false})
 		return
@@ -1585,15 +1665,24 @@ func handleGitNewBranch(w http.ResponseWriter, r *http.Request) {
 	if req.From != "" {
 		args = append(args, req.From)
 	}
-	if _, eerr, err := runGit(args...); err != nil {
-		respondGitFailure(w, eerr, "", "")
-		return
-	}
-	if req.Checkout {
-		if _, eerr, err := runGit("checkout", req.Name); err != nil {
-			respondGitFailure(w, eerr, "", "分支已创建，但切换失败: ")
+	// 建分支与（可选的）切换是**一次**操作：中途放开锁就会让另一个人的 push 挤进来。
+	res := localGitOp("branch", req.Name, func() gitRunResult {
+		if _, eerr, err := runGit(args...); err != nil {
+			return gitRunResult{eerr: eerr, err: err}
+		}
+		if !req.Checkout {
+			return gitRunResult{}
+		}
+		out, eerr, err := runGit("checkout", req.Name)
+		return gitRunResult{out: out, eerr: eerr, err: err, prefix: "分支已创建，但切换失败: "}
+	})
+	if res.err != nil {
+		if res.status != 0 {
+			writeJSON(w, res.status, map[string]any{"error": res.msg, "category": res.category})
 			return
 		}
+		respondGitFailure(w, res.eerr, res.out, res.prefix)
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "branch": req.Name})
 }
@@ -1620,12 +1709,20 @@ func handleGitCheckout(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "分支名不合法")
 		return
 	}
-	out, eerr, err := runGit("checkout", req.Name)
-	if err != nil {
-		respondGitFailure(w, eerr, out, "")
+	// 与远端操作同一把单飞锁：checkout 换的是工作树，同时跑一次提交或推送会互相抢 index.lock。
+	res := localGitOp("checkout", req.Name, func() gitRunResult {
+		out, eerr, err := runGit("checkout", req.Name)
+		return gitRunResult{out: out, eerr: eerr, err: err}
+	})
+	if res.err != nil {
+		if res.status != 0 {
+			writeJSON(w, res.status, map[string]any{"error": res.msg, "category": res.category})
+			return
+		}
+		respondGitFailure(w, res.eerr, res.out, "")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": strings.TrimSpace(out + eerr)})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": strings.TrimSpace(res.out + res.eerr)})
 }
 
 // POST /api/git/commit  {message, files, all}
@@ -1652,33 +1749,78 @@ func handleGitCommit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "提交信息不能为空")
 		return
 	}
-	if req.All || len(req.Files) == 0 {
-		if _, eerr, err := runGit("add", "-A"); err != nil {
-			respondGitFailure(w, eerr, "", "")
-			return
-		}
-	} else {
-		addArgs := append([]string{"add", "--"}, req.Files...)
-		if _, eerr, err := runGit(addArgs...); err != nil {
-			respondGitFailure(w, eerr, "", "")
+	// files 是直达 `git add --` 的参数，先按 git 自己的语法过一遍（见 safeGitPathspec）。
+	for _, f := range req.Files {
+		if why := safeGitPathspec(f); why != "" {
+			writeErr(w, http.StatusBadRequest, "文件路径不合法（"+why+"）："+f)
 			return
 		}
 	}
-	// 提交身份：设过就用 `-c` 带上（只作用于这一条命令，不写盘、不改配置），
-	// 没设过就交给 git 自己（仓库 local / 全局配置 —— 容器里通常什么都没有，于是 git 报 identity，
-	// 下面接住并给一份能照着做的中文指引，而不是把 "root@079ffc90967f.(none)" 这种天书丢给用户）。
-	out, eerr, err := runGit(append(identityArgs(), "commit", "-m", req.Message)...)
-	if err != nil {
-		prefix := ""
-		if _, category := gitFailure(capGitOut(eerr), capGitOut(out)); category == "identity" {
-			prefix = "git 不知道这条提交算谁的（缺少提交身份）。请在 Git 菜单的「提交身份…」里填 user.name 与 user.email，" +
-				"或在服务器上给这个仓库执行 git config user.name / user.email；容器里也可以用环境变量 " +
-				envGitName + " / " + envGitEmail + "。下面是 git 的原话：\n"
+	// add 与 commit 是**一次**操作：中间放开锁会让另一个人的 push / checkout 挤进来，
+	// 结果是「add 的是 A 的工作树、commit 的是 B 的」这种最难查的错。
+	res := localGitOp("commit", "", func() gitRunResult {
+		if req.All || len(req.Files) == 0 {
+			if _, eerr, err := runGit("add", "-A"); err != nil {
+				return gitRunResult{eerr: eerr, err: err}
+			}
+		} else {
+			addArgs := append([]string{"add", "--"}, req.Files...)
+			if _, eerr, err := runGit(addArgs...); err != nil {
+				return gitRunResult{eerr: eerr, err: err}
+			}
 		}
-		respondGitFailure(w, eerr, out, prefix)
+		// 提交身份：设过就用 `-c` 带上（只作用于这一条命令，不写盘、不改配置），
+		// 没设过就交给 git 自己（仓库 local / 全局配置 —— 容器里通常什么都没有，于是 git 报 identity，
+		// 下面接住并给一份能照着做的中文指引，而不是把 "root@079ffc90967f.(none)" 这种天书丢给用户）。
+		out, eerr, err := runGit(append(identityArgs(), "commit", "-m", req.Message)...)
+		prefix := ""
+		if err != nil {
+			if _, category := gitFailure(capGitOut(eerr), capGitOut(out)); category == "identity" {
+				prefix = "git 不知道这条提交算谁的（缺少提交身份）。请在 Git 菜单的「提交身份…」里填 user.name 与 user.email，" +
+					"或在服务器上给这个仓库执行 git config user.name / user.email；容器里也可以用环境变量 " +
+					envGitName + " / " + envGitEmail + "。下面是 git 的原话：\n"
+			}
+		}
+		return gitRunResult{out: out, eerr: eerr, err: err, prefix: prefix}
+	})
+	if res.err != nil {
+		if res.status != 0 {
+			writeJSON(w, res.status, map[string]any{"error": res.msg, "category": res.category})
+			return
+		}
+		respondGitFailure(w, res.eerr, res.out, res.prefix)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": strings.TrimSpace(out)})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": strings.TrimSpace(res.out)})
+}
+
+// safeGitPathspec 校验提交接口里的文件路径。我们从不拼 shell（参数是 argv 直传给 git），
+// 但 git 自己有一套 pathspec magic，值得挡在这里：
+//   - 以 `-` 开头会被 `git add` 当成选项（`-A` / `--all` 这种，等于偷偷把「只提交这些文件」变成「提交全部」）；
+//   - 以 `:` 开头是 pathspec magic（`:/绝对`、`:(glob,top)`），`!` 开头是取反匹配（`:(exclude)` 的简写）；
+//   - `.` / `..` 段会指到仓库之外（resolve 管的是 HTTP 路径，管不到 git 的参数）；
+//   - 含 CR / LF / NUL 会破坏参数与后续匹配；空串与超长（>1024 B）同样不收。
+//
+// 返回空串表示合法，否则返回不合法的原因（直接拼给用户看）。
+func safeGitPathspec(p string) string {
+	if p == "" {
+		return "不能为空"
+	}
+	if len(p) > 1024 {
+		return "超过 1024 字节"
+	}
+	if strings.ContainsAny(p, "\r\n\x00") {
+		return "不能含换行或 NUL"
+	}
+	if strings.HasPrefix(p, "-") || strings.HasPrefix(p, ":") || strings.HasPrefix(p, "!") || strings.HasPrefix(p, "/") {
+		return "不能以 - : ! 或 / 开头（git 会把它当成选项、pathspec magic，或仓库绝对路径）"
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." || seg == "." {
+			return "必须是仓库内的相对路径（不接受 . 或 .. 段）"
+		}
+	}
+	return ""
 }
 
 // GET /api/git/cred-status  当前是否已加载凭据（只回显用户名 / host，绝不回显密码）
@@ -1688,6 +1830,20 @@ func handleGitCredStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, credPublic())
+}
+
+// badCredField 检查凭据三件里有没有带会破坏 git credential 协议的字符。
+// 那份协议是**按行**传值的（helper 输出 `username=…\npassword=…`），用户名或口令里带 CR/LF
+// 就会把一条记录劈成两半：后半截被当成别的字段，轻则认证莫名失败，重则口令少一截还照样发出去。
+// NUL 也不许（它在 C 侧的字符串里就是结尾）。返回空串表示没问题，否则返回给用户的那句话。
+// 环境变量预置那一路（JUST_EDIT_GIT_USER / _PASS）走的是同一个检查，见 main.go。
+func badCredField(user, pass, host string) string {
+	for _, f := range []struct{ name, val string }{{"用户名", user}, {"密码 / Token", pass}, {"host", host}} {
+		if strings.ContainsAny(f.val, "\r\n\x00") {
+			return f.name + "里不能含换行或 NUL（git 的凭据协议是按行传值的）"
+		}
+	}
+	return ""
 }
 
 // POST /api/git/cred  {username,password,host}  手动登录：凭据只存内存，不落盘
@@ -1715,6 +1871,10 @@ func handleGitCredSet(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(req.Password) > 8192 {
 		writeErr(w, http.StatusBadRequest, "密码 / Token 过长（上限 8192 字节）")
+		return
+	}
+	if bad := badCredField(req.Username, req.Password, req.Host); bad != "" {
+		writeErr(w, http.StatusBadRequest, bad)
 		return
 	}
 	credMu.Lock()

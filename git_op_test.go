@@ -219,6 +219,166 @@ func TestActiveGitWork_SeesCloneToo(t *testing.T) {
 	}
 }
 
+// ---------------- 本地写操作也吃同一把单飞锁（commit / checkout / branch） ----------------
+
+// 测：有一次远端操作在跑时，提交必须被挡在门外（409/busy），连 git 进程都不该起。
+// 不挡的话两条会抢同一个 .git/index.lock，用户看到的是一句 `Unable to create '.git/index.lock'`。
+func TestHandleGitCommit_BusyIs409(t *testing.T) {
+	withFreshOps(t)
+	withRootDir(t, t.TempDir())
+	withGitRepo(t, true)
+	if _, ok := remoteOps.start("push", "origin", "", time.Minute); !ok {
+		t.Fatal("先占住一次 push")
+	}
+	m := gomocker.NewMocker(t)
+	m.Mock(runGit).NotCalled()
+
+	rec := gitCall(t, handleGitCommit, http.MethodPost, `{"message":"改一版","files":["a.md"]}`)
+	msg, cat := gitErrOf(t, rec)
+	if rec.Code != http.StatusConflict || cat != "busy" {
+		t.Fatalf("并发提交应 409/busy，实际 %d / %q", rec.Code, cat)
+	}
+	if !strings.Contains(msg, "推送 (push)") {
+		t.Errorf("busy 文案要说清是谁在跑: %q", msg)
+	}
+}
+
+// 测：克隆进行中时，切分支也要被挡住（同一把锁，克隆也算一次 Git 操作）。
+func TestHandleGitCheckout_BusyWhileCloning(t *testing.T) {
+	withFreshOps(t)
+	withRootDir(t, t.TempDir())
+	withGitRepo(t, true)
+	if !cloneProg.begin(time.Minute.Milliseconds()) {
+		t.Fatal("先占住一次克隆")
+	}
+	defer cloneProg.finish("")
+	m := gomocker.NewMocker(t)
+	m.Mock(runGit).NotCalled()
+
+	rec := gitCall(t, handleGitCheckout, http.MethodPost, `{"name":"main"}`)
+	if _, cat := gitErrOf(t, rec); rec.Code != http.StatusConflict || cat != "busy" {
+		t.Fatalf("克隆在跑时切分支应 409/busy，实际 %d / %q", rec.Code, cat)
+	}
+}
+
+// 测：本地操作也进 op-status 的现场与历史 —— 诊断面板要能回答「刚才那次提交成没成、用了多久」。
+func TestLocalGitOp_CommitGoesIntoOpHistory(t *testing.T) {
+	withFreshOps(t)
+	withRootDir(t, t.TempDir())
+	withGitRepo(t, true)
+
+	m := gomocker.NewMocker(t)
+	m.Mock(runGit).Expects("add", "-A").Returns("", "", nil).Once()
+	m.Mock(runGit).Expects("commit", "-m", "一版").Returns("[main 1a2b3c4] 一版", "", nil).Once()
+
+	rec := gitCall(t, handleGitCommit, http.MethodPost, `{"message":"一版","all":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("提交应 200，实际 %d: %s", rec.Code, rec.Body.String())
+	}
+	snap := remoteOps.snapshot()
+	hist, _ := snap["recent"].([]map[string]any)
+	if len(hist) != 1 {
+		t.Fatalf("recent 应有 1 条，实际 %#v", snap["recent"])
+	}
+	if hist[0]["kind"] != "commit" || hist[0]["ok"] != true {
+		t.Errorf("recent[0] = %#v, want kind=commit ok=true", hist[0])
+	}
+	if remoteOps.peekActive() != nil {
+		t.Error("操作收尾后不该还有 active")
+	}
+}
+
+// 测：commit 的 files 直接进 `git add --`，按 git 自己的语法挡掉 magic 与越界路径（400，不起进程）。
+func TestHandleGitCommit_BadPathspecIs400(t *testing.T) {
+	withFreshOps(t)
+	withRootDir(t, t.TempDir())
+	withGitRepo(t, true)
+
+	m := gomocker.NewMocker(t)
+	m.Mock(runGit).NotCalled()
+
+	bad := []string{`{"message":"m","files":["-A"]}`,
+		`{"message":"m","files":[":/etc/passwd"]}`,
+		`{"message":"m","files":[":(glob)*"]}`,
+		`{"message":"m","files":["!:a.md"]}`,
+		`{"message":"m","files":["a/../b.md"]}`,
+		`{"message":"m","files":[".."]}`,
+		`{"message":"m","files":["/abs.md"]}`,
+		`{"message":"m","files":[""]}`,
+		`{"message":"m","files":["a\nb.md"]}`}
+	for _, body := range bad {
+		rec := gitCall(t, handleGitCommit, http.MethodPost, body)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("body=%s 应 400，实际 %d: %s", body, rec.Code, rec.Body.String())
+			continue
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &obj); err != nil {
+			t.Errorf("body=%s 响应不是 JSON: %v", body, err)
+			continue
+		}
+		if msg, _ := obj["error"].(string); !strings.Contains(msg, "文件路径不合法") {
+			t.Errorf("body=%s 文案该说明文件路径不合法: %q", body, msg)
+		}
+	}
+}
+
+// 测：建分支也被单飞挡住（branch + 可选 checkout 是一次操作）。
+func TestHandleGitNewBranch_BusyIs409(t *testing.T) {
+	withFreshOps(t)
+	withRootDir(t, t.TempDir())
+	withGitRepo(t, true)
+	if _, ok := remoteOps.start("pull", "origin", "main", time.Minute); !ok {
+		t.Fatal("先占住一次 pull")
+	}
+	m := gomocker.NewMocker(t)
+	m.Mock(runGit).NotCalled()
+
+	rec := gitCall(t, handleGitNewBranch, http.MethodPost, `{"name":"review/x","checkout":true}`)
+	msg, cat := gitErrOf(t, rec)
+	if rec.Code != http.StatusConflict || cat != "busy" {
+		t.Fatalf("并发建分支应 409/busy，实际 %d / %q", rec.Code, cat)
+	}
+	if !strings.Contains(msg, "拉取 (pull)") {
+		t.Errorf("busy 文案要说清是谁在跑: %q", msg)
+	}
+}
+
+// 测：凭据里带换行会在协议上把一条记录劈成两半，必须在设置那一步就 400。
+func TestHandleGitCredSet_RejectsNewlineInCredential(t *testing.T) {
+	withRootDir(t, t.TempDir())
+	m := gomocker.NewMocker(t)
+	m.Mock(runGit).NotCalled()
+
+	rec := gitCall(t, handleGitCredSet, http.MethodPost, "{\"username\":\"u\",\"password\":\"x\\ny\"}")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("状态码 = %d, want 400 (body: %s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "换行") {
+		t.Errorf("文案该说明为什么不许换行: %s", rec.Body.String())
+	}
+}
+
+// 测：opName 把操作种类说成中文（busy 提示与 [git] 日志都靠它）。
+func TestOpName_coversEveryKind(t *testing.T) {
+	cases := map[string]string{
+		"clone":     "克隆",
+		"push":      "推送 (push)",
+		"pull":      "拉取 (pull)",
+		"fetch":     "抓取 (fetch)",
+		"ls-remote": "远端探测 (ls-remote)",
+		"commit":    "提交 (commit)",
+		"checkout":  "切换分支 (checkout)",
+		"branch":    "建分支 (branch)",
+		"weird":     "Git 操作（weird）",
+	}
+	for kind, want := range cases {
+		if got := opName(kind); got != want {
+			t.Errorf("opName(%q) = %q, want %q", kind, got, want)
+		}
+	}
+}
+
 // ---------------- handler：busy / timeout / 状态接口 ----------------
 
 func TestHandleGitPush_BusyIs409(t *testing.T) {

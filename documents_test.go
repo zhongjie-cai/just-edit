@@ -562,12 +562,12 @@ func TestHandleFile_postMkdirAllError(t *testing.T) {
 	}
 }
 
-// 测：POST 时 os.WriteFile（写临时文件）失败 → 500。
-func TestHandleFile_postWriteFileError(t *testing.T) {
+// 测：POST 时建临时文件失败 → 500（os.CreateTemp 这一步）。
+func TestHandleFile_postCreateTempError(t *testing.T) {
 	docRoot(t, t.TempDir())
 
 	m := gomocker.NewMocker(t)
-	m.Stub(os.WriteFile).Returns(errors.New("write boom")).Once()
+	m.Stub(os.CreateTemp).Returns(nil, errors.New("create tmp boom")).Once()
 
 	rec := httptest.NewRecorder()
 	handleFile(rec, httptest.NewRequest(http.MethodPost, "/api/file?path=note.md", strings.NewReader("内容")))
@@ -575,17 +575,66 @@ func TestHandleFile_postWriteFileError(t *testing.T) {
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("状态码 = %d, want 500 (body: %s)", rec.Code, rec.Body.String())
 	}
-	if msg := decodeErrBody(t, rec); msg != "write boom" {
-		t.Fatalf("error = %q, want write boom", msg)
+	if msg := decodeErrBody(t, rec); msg != "create tmp boom" {
+		t.Fatalf("error = %q, want create tmp boom", msg)
 	}
 }
 
-// 测：POST 时 os.Rename（原子替换）失败 → 500。
+// 测：POST 保存里「写 / Sync / Chmod」三步各自失败 → 500，而且**临时文件被收掉**、
+// 正式文件根本没被创建（原子写的全部意义就在这）。
+func TestHandleFile_postWriteSyncChmodErrorsLeaveNoTempFile(t *testing.T) {
+	root := t.TempDir()
+	docRoot(t, root)
+
+	cases := []struct {
+		name string
+		stub func(m gomocker.Mocker)
+		want string
+	}{
+		{"Write", func(m gomocker.Mocker) { m.Stub((*os.File).Write).Returns(0, errors.New("write boom")).Once() }, "write boom"},
+		{"Sync", func(m gomocker.Mocker) {
+			m.Stub((*os.File).Write).Returns(len("内容"), nil).Once()
+			m.Stub((*os.File).Sync).Returns(errors.New("sync boom")).Once()
+		}, "sync boom"},
+		{"Chmod", func(m gomocker.Mocker) {
+			m.Stub((*os.File).Write).Returns(len("内容"), nil).Once()
+			m.Stub((*os.File).Sync).Returns(nil).Once()
+			m.Stub((*os.File).Chmod).Returns(errors.New("chmod boom")).Once()
+		}, "chmod boom"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			m := gomocker.NewMocker(t)
+			c.stub(m)
+
+			rec := httptest.NewRecorder()
+			handleFile(rec, httptest.NewRequest(http.MethodPost, "/api/file?path=note.md", strings.NewReader("内容")))
+
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("状态码 = %d, want 500 (body: %s)", rec.Code, rec.Body.String())
+			}
+			if msg := decodeErrBody(t, rec); msg != c.want {
+				t.Fatalf("error = %q, want %q", msg, c.want)
+			}
+			leftovers := tmpLeftovers(t, root)
+			if len(leftovers) != 0 {
+				t.Fatalf("失败路径留下了临时文件: %v", leftovers)
+			}
+			if _, err := os.Stat(filepath.Join(root, "note.md")); !os.IsNotExist(err) {
+				t.Fatalf("失败时不该出现正式文件: %v", err)
+			}
+		})
+	}
+}
+
+// 测：POST 时 os.Rename（原子替换）失败 → 500；且临时文件收不掉时只警告、不再叠一个错误。
 func TestHandleFile_postRenameError(t *testing.T) {
-	docRoot(t, t.TempDir())
+	root := t.TempDir()
+	docRoot(t, root)
 
 	m := gomocker.NewMocker(t)
 	m.Stub(os.Rename).Returns(errors.New("rename boom")).Once()
+	m.Stub(os.Remove).Returns(errors.New("remove boom")).Once()
 
 	rec := httptest.NewRecorder()
 	handleFile(rec, httptest.NewRequest(http.MethodPost, "/api/file?path=note.md", strings.NewReader("内容")))
@@ -596,6 +645,25 @@ func TestHandleFile_postRenameError(t *testing.T) {
 	if msg := decodeErrBody(t, rec); msg != "rename boom" {
 		t.Fatalf("error = %q, want rename boom", msg)
 	}
+}
+
+// tmpLeftovers 列出目录里所有 `*.tmp-*` / `*.tmp` 残留（原子写的失败路径不该留下这些）。
+func tmpLeftovers(t *testing.T, root string) []string {
+	t.Helper()
+	var out []string
+	err := filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() && strings.Contains(info.Name(), ".tmp") {
+			out = append(out, info.Name())
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("扫描临时文件残留失败: %v", err)
+	}
+	return out
 }
 
 // 测：POST 成功分支——临时文件 + Rename 原子替换，Stat 拿到 info（info != nil 为真），saved_bytes 正确。
@@ -630,8 +698,17 @@ func TestHandleFile_postSuccessSavesAtomically(t *testing.T) {
 	if string(data) != "新内容" {
 		t.Fatalf("落盘内容 = %q", data)
 	}
-	if _, err := os.Stat(filepath.Join(root, "sub", "note.md.tmp")); !os.IsNotExist(err) {
-		t.Fatalf("临时 .tmp 文件应已被 Rename 掉, err = %v", err)
+	if leftovers := tmpLeftovers(t, root); len(leftovers) != 0 {
+		t.Fatalf("成功后不该留下临时文件: %v", leftovers)
+	}
+	// CreateTemp 建出来是 0600，代码里显式 Chmod 回 0644：稿件要跟以前一样能被同步盘 / Samba 读，
+	// 也不能是可写性丢失的只读文件（Windows 上权限位是合成的，所以只断「不属于只读」）。
+	info, err := os.Stat(filepath.Join(root, "sub", "note.md"))
+	if err != nil {
+		t.Fatalf("Stat 失败: %v", err)
+	}
+	if info.Mode()&0o200 == 0 {
+		t.Fatalf("保存后的稿件不该是只读的: mode=%v", info.Mode())
 	}
 }
 
@@ -645,7 +722,6 @@ func TestHandleFile_postSuccessNilStatInfoYieldsBodyBytes(t *testing.T) {
 
 	m := gomocker.NewMocker(t)
 	m.Stub(os.MkdirAll).Returns(nil).Once()
-	m.Stub(os.WriteFile).Returns(nil).Once()
 	m.Stub(os.Rename).Returns(nil).Once()
 	m.Stub(os.Stat).Returns(nil, nil).Once()
 
@@ -934,12 +1010,12 @@ func TestHandleUpload_mkdirAllError(t *testing.T) {
 	}
 }
 
-// 测：os.Create 失败 → 500（打桩 stdlib）。
-func TestHandleUpload_createFileError(t *testing.T) {
+// 测：建临时文件失败 → 500（打桩 os.CreateTemp：目录不可写、盘满、名字冲突都走这里）。
+func TestHandleUpload_createTempError(t *testing.T) {
 	docRoot(t, t.TempDir())
 
 	m := gomocker.NewMocker(t)
-	m.Stub(os.Create).Returns(nil, errors.New("create boom")).Once()
+	m.Stub(os.CreateTemp).Returns(nil, errors.New("create boom")).Once()
 
 	req := multipartUploadRequest(t, "/api/upload", nil, "x.md", "x")
 	rec := httptest.NewRecorder()
@@ -976,6 +1052,91 @@ func TestHandleUpload_ioCopyError(t *testing.T) {
 	}
 	if msg := decodeErrBody(t, rec); msg != "copy boom" {
 		t.Fatalf("error = %q, want copy boom", msg)
+	}
+}
+
+// 测：上传中途写失败**不会**在稿件目录留下半截目标文件，也不会盖掉原来那篇完整的稿件。
+// 以前是 os.Create(正式名) + Copy：Copy 一失败，目录里就剩一个被截断的稿件，
+// 用户下一次打开看到的是残缺内容。
+func TestHandleUpload_writeFailureLeavesOriginalIntact(t *testing.T) {
+	root := t.TempDir()
+	docRoot(t, root)
+	mustWrite(t, filepath.Join(root, "x.md"), "原来完整的稿件")
+
+	req := multipartUploadRequest(t, "/api/upload", map[string]string{"overwrite": "true"}, "x.md", "新的很长")
+	if err := req.ParseMultipartForm(32 << 20); err != nil {
+		t.Fatalf("预解析表单失败: %v", err)
+	}
+
+	m := gomocker.NewMocker(t)
+	m.Stub(io.Copy).Returns(int64(3), errors.New("copy boom")).Once()
+
+	rec := httptest.NewRecorder()
+	handleUpload(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("状态码 = %d, want 500 (body: %s)", rec.Code, rec.Body.String())
+	}
+	data, err := os.ReadFile(filepath.Join(root, "x.md"))
+	if err != nil || string(data) != "原来完整的稿件" {
+		t.Fatalf("写失败不该动到原稿件: %q (%v)", data, err)
+	}
+	if leftovers := tmpLeftovers(t, root); len(leftovers) != 0 {
+		t.Fatalf("失败路径留下了临时文件: %v", leftovers)
+	}
+}
+
+// 测：上传路径上「建临时文件 / Sync / Chmod / Rename」各自失败 → 500，且不留临时文件、不动目标。
+func TestHandleUpload_tempStageErrors(t *testing.T) {
+	root := t.TempDir()
+	docRoot(t, root)
+	mustWrite(t, filepath.Join(root, "x.md"), "原稿")
+
+	cases := []struct {
+		name string
+		stub func(m gomocker.Mocker)
+		want string
+	}{
+		{"CreateTemp", func(m gomocker.Mocker) {
+			m.Stub(os.CreateTemp).Returns(nil, errors.New("create tmp boom")).Once()
+		}, "create tmp boom"},
+		{"Sync", func(m gomocker.Mocker) {
+			m.Stub((*os.File).Sync).Returns(errors.New("sync boom")).Once()
+		}, "sync boom"},
+		{"Chmod", func(m gomocker.Mocker) {
+			m.Stub((*os.File).Sync).Returns(nil).Once()
+			m.Stub((*os.File).Chmod).Returns(errors.New("chmod boom")).Once()
+		}, "chmod boom"},
+		{"Rename", func(m gomocker.Mocker) {
+			m.Stub((*os.File).Sync).Returns(nil).Once()
+			m.Stub((*os.File).Chmod).Returns(nil).Once()
+			m.Stub(os.Rename).Returns(errors.New("rename boom")).Once()
+		}, "rename boom"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			req := multipartUploadRequest(t, "/api/upload", map[string]string{"overwrite": "true"}, "x.md", "新的很长")
+			if err := req.ParseMultipartForm(32 << 20); err != nil {
+				t.Fatalf("预解析表单失败: %v", err)
+			}
+			m := gomocker.NewMocker(t)
+			c.stub(m)
+
+			rec := httptest.NewRecorder()
+			handleUpload(rec, req)
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("状态码 = %d, want 500 (body: %s)", rec.Code, rec.Body.String())
+			}
+			if msg := decodeErrBody(t, rec); msg != c.want {
+				t.Fatalf("error = %q, want %q", msg, c.want)
+			}
+			data, err := os.ReadFile(filepath.Join(root, "x.md"))
+			if err != nil || string(data) != "原稿" {
+				t.Fatalf("%s 失败时不该动到原稿件: %q (%v)", c.name, data, err)
+			}
+			if leftovers := tmpLeftovers(t, root); len(leftovers) != 0 {
+				t.Fatalf("%s 失败后留下了临时文件: %v", c.name, leftovers)
+			}
+		})
 	}
 }
 
@@ -1233,25 +1394,27 @@ func TestHandleFile_postRejectsSymlinkEscapingRoot(t *testing.T) {
 	}
 }
 
-// 测：abs 本身正常，但 abs+".tmp" 是一根预先放好的、指向根外的链子 → 仍然 400。
-// 只查 abs 是查不出这一种的（abs 那一路压根还不存在，没有一段可以是符号链接）。
-func TestHandleFile_postRejectsSymlinkedTmpTarget(t *testing.T) {
+// 测：临时文件不再是固定的 `<目标>.tmp`，而是 os.CreateTemp 的随机后缀 + O_CREATE|O_EXCL。
+// 于是「预先在稿件目录放一根 `x.md.tmp`（甚至是符号链接）把写入引到别处」这条路走不通：
+// 名字猜不到、名字被占用时也不会复用。这里放一个诱饵文件，断言保存照常成功、诱饵一字未动。
+func TestHandleFile_postIgnoresPlantedTmpFiles(t *testing.T) {
 	root := t.TempDir()
 	docRoot(t, root)
-
-	m := gomocker.NewMocker(t)
-	m.Stub(symlinkEscape).Returns("", false).Once()                   // abs：根内，且还不存在
-	m.Stub(symlinkEscape).Returns("/outside/planted.md", true).Once() // abs+".tmp"：被人放好的链子
+	planted := filepath.Join(root, "new.md.tmp")
+	mustWrite(t, planted, "别人放好的诱饵")
 
 	rec := httptest.NewRecorder()
 	handleFile(rec, httptest.NewRequest(http.MethodPost, "/api/file?path=new.md", strings.NewReader("正文")))
-	if msg := decodeErrBody(t, rec); rec.Code != http.StatusBadRequest || msg != "path escapes root" {
-		t.Fatalf("状态码 = %d, error = %q, want 400 + path escapes root", rec.Code, msg)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
 	}
-	for _, p := range []string{"new.md", "new.md.tmp"} {
-		if _, err := os.Stat(filepath.Join(root, p)); !os.IsNotExist(err) {
-			t.Fatalf("拦下后盘上不该有 %s: %v", p, err)
-		}
+	data, err := os.ReadFile(filepath.Join(root, "new.md"))
+	if err != nil || string(data) != "正文" {
+		t.Fatalf("落盘内容不对: %q (%v)", data, err)
+	}
+	decoy, err := os.ReadFile(planted)
+	if err != nil || string(decoy) != "别人放好的诱饵" {
+		t.Fatalf("别人的文件被动过: %q (%v)", decoy, err)
 	}
 }
 
@@ -1267,6 +1430,54 @@ func TestHandleUpload_rejectsSymlinkEscapingRoot(t *testing.T) {
 	handleUpload(rec, multipartUploadRequest(t, "/api/upload", map[string]string{"dir": "linkdir"}, "x.md", "x"))
 	if msg := decodeErrBody(t, rec); rec.Code != http.StatusBadRequest || msg != "path escapes root" {
 		t.Fatalf("状态码 = %d, error = %q, want 400 + path escapes root", rec.Code, msg)
+	}
+}
+
+// 测：保存路径上 Close 失败（延迟写入错误）→ 500；以及「临时文件也删不掉」只警告不叠错。
+func TestHandleFile_postCloseFailureAndRemoveFailure(t *testing.T) {
+	t.Run("Close 失败", func(t *testing.T) {
+		closeStubRoot(t)
+		m := gomocker.NewMocker(t)
+		m.Stub((*os.File).Close).Returns(errors.New("close boom")).Twice()
+
+		rec := httptest.NewRecorder()
+		handleFile(rec, httptest.NewRequest(http.MethodPost, "/api/file?path=note.md", strings.NewReader("内容")))
+		if msg := decodeErrBody(t, rec); rec.Code != http.StatusInternalServerError || msg != "close boom" {
+			t.Fatalf("状态码 = %d, error = %q, want 500 + close boom", rec.Code, msg)
+		}
+	})
+	t.Run("失败后临时文件删不掉", func(t *testing.T) {
+		root := t.TempDir()
+		docRoot(t, root)
+		m := gomocker.NewMocker(t)
+		m.Stub((*os.File).Chmod).Returns(errors.New("chmod boom")).Once()
+		m.Stub(os.Remove).Returns(errors.New("remove boom")).Once()
+
+		rec := httptest.NewRecorder()
+		handleFile(rec, httptest.NewRequest(http.MethodPost, "/api/file?path=note.md", strings.NewReader("内容")))
+		if msg := decodeErrBody(t, rec); rec.Code != http.StatusInternalServerError || msg != "chmod boom" {
+			t.Fatalf("状态码 = %d, error = %q, want 500 + chmod boom（删不掉只警告，不该盖掉真正的错）", rec.Code, msg)
+		}
+	})
+}
+
+// 测：上传失败后临时文件也删不掉 → 仍然回原来那句错，警告只进日志。
+func TestHandleUpload_removeFailureKeepsOriginalError(t *testing.T) {
+	root := t.TempDir()
+	docRoot(t, root)
+
+	req := multipartUploadRequest(t, "/api/upload", nil, "x.md", "x")
+	if err := req.ParseMultipartForm(32 << 20); err != nil {
+		t.Fatalf("预解析表单失败: %v", err)
+	}
+	m := gomocker.NewMocker(t)
+	m.Stub((*os.File).Sync).Returns(errors.New("sync boom")).Once()
+	m.Stub(os.Remove).Returns(errors.New("remove boom")).Once()
+
+	rec := httptest.NewRecorder()
+	handleUpload(rec, req)
+	if msg := decodeErrBody(t, rec); rec.Code != http.StatusInternalServerError || msg != "sync boom" {
+		t.Fatalf("状态码 = %d, error = %q, want 500 + sync boom", rec.Code, msg)
 	}
 }
 
