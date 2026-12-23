@@ -3,6 +3,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -212,8 +214,30 @@ func handleFile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+		// X-Content-Hash：这篇稿件正文的并发水位（SHA-256，64 位小写十六进制）。
+		// 前端打开稿件时带走，保存时经 If-Content-Hash 原样回传，服务端比对后才肯落盘。
+		// 必须在写正文之前 Set：ResponseWriter 一旦写出 body，头就再也改不动了。
+		w.Header().Set("X-Content-Hash", contentHashHex(data))
 		_, _ = w.Write(data)
 		return
+	}
+
+	// POST 保存：并发水位（乐观锁）。请求头 If-Content-Hash 可选，口径：
+	//   不带 / 空串          → 行为与从前一字不差（向后兼容）；
+	//   形状不是 64 位十六进制 → 400 invalid content hash，排在任何磁盘操作之前；
+	//   稿件已存在且哈希不等  → 409，绝不写盘、绝不建临时文件（检查在 MkdirAll / CreateTemp 之前）；
+	//   稿件不存在（新建）    → 忽略水位，照常保存。
+	// 为什么不用 mtime 当水位：见 util.go contentHashHex 的注释（Windows 上 mtime 惰性，实测偶发漏判）。
+	if ifHash := strings.TrimSpace(r.Header.Get("If-Content-Hash")); ifHash != "" {
+		if !validContentHash(ifHash) {
+			writeErr(w, http.StatusBadRequest, "invalid content hash")
+			return
+		}
+		if code, msg := manuscriptWatermark(abs, ifHash); code != 0 {
+			logWarnf("[api] 保存 %s 未通过并发水位（%d，来自 %s）：%s", rel, code, clientIP(r), msg)
+			writeErr(w, code, msg)
+			return
+		}
 	}
 
 	// POST 保存：多读 1 字节用来判断「是不是还有更多」，超限就 413 且不写盘（不静默截断）。
@@ -278,25 +302,58 @@ func handleFile(w http.ResponseWriter, r *http.Request) {
 	// 回给前端的字节数以「重新 stat 一次」为准；stat 失败（权限突变、杀软占着文件之类）
 	// 就退回按请求体长度报告，并留一行警告 —— 而不是静默报 0 字节。
 	sz := int64(len(body))
+	// contentHash 是「写完之后**盘上**正文」的哈希。Rename 是原子替换，它一成功，
+	// 盘上正文就是刚写完的这份 body，所以直接复用这次复核现场的数据哈希一遍，
+	// 不为了算哈希再把文件读回来。
+	// 复核这一步失败（stat 报错，或没拿到 FileInfo）时刻意留空串，而不是报
+	// 请求体哈希或全零假哈希：那一刻我们对盘上正文到底长什么样没有把握，给一个
+	// 「看起来很合法」的哈希等于给前端假保证——它会拿这个值当水位去存下一轮，
+	// 把错误锁进乐观锁自己里。空串 = 明确说「不知道」，前端自然不会拿它当水位。
+	contentHash := ""
 	if info, serr := os.Stat(abs); serr != nil {
 		logWarnf("[api] 已保存 %s，但复核失败：%v（按请求体 %d B 报告）", rel, serr, sz)
 	} else if info != nil {
 		sz = info.Size()
+		contentHash = contentHashHex(body)
 	} else {
 		logWarnf("[api] 已保存 %s，但复核没拿到文件信息（按请求体 %d B 报告）", rel, sz)
 	}
 	logDebugf("[api] 已保存 %s（%d B）", rel, sz)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": rel, "saved_bytes": sz})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": rel, "saved_bytes": sz, "contentHash": contentHash})
+}
+
+// manuscriptWatermark 把客户端带来的水位（非空、且已通过形状校验）与 abs 当前的盘上内容比对。
+// 返回 (0, "") 放行；否则返回要回给客户端的 HTTP 状态码与文案。
+//   - abs 还不存在（新建稿件 / 新建上传）→ 放行：没有旧版本，就谈不上并发覆盖，水位自然忽略；
+//   - 哈希相等（大小写不敏感）→ 放行；
+//   - 哈希不等 → 409「请先重载」：别人（或另一个标签页）已经改过这篇稿件；
+//   - 文件在却读不出内容（权限、杀软占用等）→ 500：水位没法核验时绝不盲写，
+//     但也不回 409——「并发改过」是没有证据支撑的结论，硬说反而误导用户。
+func manuscriptWatermark(abs, ifHash string) (int, string) {
+	cur, err := os.ReadFile(abs)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, ""
+	}
+	if err != nil {
+		return http.StatusInternalServerError, err.Error()
+	}
+	if !strings.EqualFold(contentHashHex(cur), ifHash) {
+		return http.StatusConflict, "manuscript changed concurrently, reload first"
+	}
+	return 0, ""
 }
 
 // ---------------- 上传（MD/JSON 到指定目录，支持覆盖 / 重命名） ----------------
 
 // POST /api/upload  multipart/form-data（整个请求体硬上限 32 MiB）
 //
-//	file      文件本体
-//	dir       目标子目录（相对稿件根，可空）
-//	rename    另存文件名（留空=用原始文件名）
-//	overwrite "true" 时覆盖同名文件，否则返回 409
+//	file          文件本体
+//	dir           目标子目录（相对稿件根，可空）
+//	rename        另存文件名（留空=用原始文件名）
+//	overwrite     "true" 时覆盖同名文件，否则返回 409
+//	ifContentHash 可选，并发水位（同 /api/file 的 If-Content-Hash 口径）：只在目标已存在时比对，
+//	              不等 → 409 "manuscript changed concurrently, reload first"，不动目标、不留临时文件；
+//	              目标不存在（新建）→ 忽略；空/不带 → 行为不变；形状不是 64 位十六进制 → 400。
 func handleUpload(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "POST only")
@@ -323,6 +380,12 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 	dir := strings.TrimSpace(r.FormValue("dir"))
 	rename := strings.TrimSpace(r.FormValue("rename"))
 	overwrite := r.FormValue("overwrite") == "true"
+	// 并发水位：形状校验排在一切落盘动作之前；空 / 不带 = 忽略（向后兼容）。
+	ifHash := strings.TrimSpace(r.FormValue("ifContentHash"))
+	if ifHash != "" && !validContentHash(ifHash) {
+		writeErr(w, http.StatusBadRequest, "invalid content hash")
+		return
+	}
 
 	name := rename
 	if name == "" {
@@ -356,9 +419,21 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "path escapes root")
 		return
 	}
-	if _, err := os.Stat(abs); err == nil && !overwrite {
+	// 「同名已存在且未覆盖 → 409」的先后顺序原样保留：它排在符号链接守卫之后、水位判定之前，
+	// 所以「已存在 + 未勾选覆盖」永远先吃老那条 409，水位判定轮不到它。
+	_, statErr := os.Stat(abs)
+	if statErr == nil && !overwrite {
 		writeErr(w, http.StatusConflict, "文件已存在: "+targetRel+"（可勾选覆盖或改用其它文件名）")
 		return
+	}
+	// 水位只在「目标已存在」时比对（stat 成功）；目标不存在（新建上传）一律忽略。
+	// 检查排在 MkdirAll / CreateTemp 之前：拦下时既不动目标，也不会冒出临时文件。
+	if ifHash != "" && statErr == nil {
+		if code, msg := manuscriptWatermark(abs, ifHash); code != 0 {
+			logWarnf("[api] 上传 %s 未通过并发水位（%d，来自 %s）：%s", targetRel, code, clientIP(r), msg)
+			writeErr(w, code, msg)
+			return
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		logErrorf("[api] 上传失败（建目录 %s）：%v", targetRel, err)
@@ -385,7 +460,11 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	// Close 的错误必须看：磁盘满、NFS/SMB 断开这类延迟写入错误往往到 Close 才报出来，
 	// 挂在 defer 上就等于「接口回 ok，盘上却是个不完整甚至 0 字节的稿件」。
-	n, cpErr := io.Copy(dst, file)
+	// 顺手给「拷进临时文件的那段字节」算哈希：io.MultiWriter 把每一块同时喂给 dst 与哈希器，
+	// 不用在内存里另存一份正文，也不回读临时文件；Rename 原子成功之后盘上就是这段字节，
+	// 哈希即盘上正文的哈希。
+	uploadedHash := sha256.New()
+	n, cpErr := io.Copy(io.MultiWriter(dst, uploadedHash), file)
 	if cpErr != nil {
 		abortUpload(fmt.Sprintf("写临时文件（已写 %d B）", n), cpErr)
 		return
@@ -415,5 +494,9 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	// 上传次数少、影响大（会盖掉稿件），所以记 info 级：谁、多大、是否覆盖。
 	logInfof("[api] 已上传 %s（%d B，覆盖=%v，来自 %s）", targetRel, n, overwrite, clientIP(r))
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": targetRel, "size": n})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "path": targetRel, "size": n,
+		// 拷进临时文件的字节就是盘上最终正文（Rename 原子），哈希不回读、不造假。
+		"contentHash": hex.EncodeToString(uploadedHash.Sum(nil)),
+	})
 }

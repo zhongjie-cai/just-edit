@@ -18,8 +18,8 @@
 | GET  | /healthz                          | —                                                              | 健康检查 / 版本号（免登录）                                         |
 | GET  | /api/auth-status                  | —                                                              | `{"required":true\|false}`：前端据此决定弹不弹登录框（免登录、只回一个字段） |
 | GET  | /api/files                        | —                                                              | 列出稿件（`.md/.markdown/.txt`，按 `Path` 升序）；以 `.` 开头的目录**整棵**不进遍历，解析到根外的符号链接也跳过；遍历出错时响应额外带 `warning` |
-| GET  | /api/file?path=                   | —                                                              | 读取稿件正文（`text/markdown`）；指向 `.just-edit/` → 400           |
-| POST | /api/file?path=                   | 原始 Markdown 文本（≤ 64 MiB，超出 413）                       | 保存正文：**同目录不重名临时文件** → `Sync` → `Chmod 0644` → `rename`，返回 `saved_bytes`；任何一步失败都不留半截文件、不动原稿 |
+| GET  | /api/file?path=                   | —                                                              | 读取稿件正文（`text/markdown`），响应带内容水位头 `X-Content-Hash: <64 hex>`（正文的 SHA-256）；指向 `.just-edit/` → 400；404 不带该头 |
+| POST | /api/file?path=                   | 原始 Markdown 文本（≤ 64 MiB，超出 413）；可带请求头 `If-Content-Hash: <64 hex>` | 保存正文：**同目录不重名临时文件** → `Sync` → `Chmod 0644` → `rename`，返回 `saved_bytes` + 新水位 `contentHash`；带的水位与盘上不符 → `409 "manuscript changed concurrently, reload first"`（不写盘、不建临时文件）；水位形状非法 → `400 "invalid content hash"`；不带该头 = 直接覆盖；稿件不存在时水位忽略 |
 | GET  | /api/annotations?path=            | —                                                              | 读取全部标注，响应带 `savedAt` 水位                                 |
 | POST | /api/annotations?path=            | `{"annotations":[…],"ifSavedAt":"…"}`                          | 整表覆盖：必须带 `annotations`，逐条校验，水位对不上 → 409          |
 | POST | /api/annotations/add?path=        | 单条 Annotation JSON（可选 `"ifSavedAt":"…"`）                  | 新增单条；校验 `type`/`status`/`range` 与稿件存在，缺 `id` 服务端生成；带水位则对不上 → 409 |
@@ -27,8 +27,9 @@
 | POST | /api/annotations/delete?path=&id= | 可选 `{"ifSavedAt":"…"}`（空 body / 不带 body 照旧可用）        | 删除单条；非法 JSON → 400；水位对不上 → 409                          |
 | GET  | /api/export/json?path=            | —                                                              | 下载 `<名>.annotations.json`                                        |
 | GET  | /api/export/md?path=              | —                                                              | 下载 `<名>.reviewed.md`（正文 + 批注索引）                          |
-| POST | /api/upload                       | `multipart/form-data`：`file` + `dir` + `rename` + `overwrite` | 上传 `.md/.markdown/.txt/.json`；同名已存在且未覆盖 → 409；写盘同样是**临时文件 → rename**，失败不留半截、`Close` 失败回 500 `写入未落盘: …` |
+| POST | /api/upload                       | `multipart/form-data`：`file` + `dir` + `rename` + `overwrite` +（可选）`ifContentHash` | 上传 `.md/.markdown/.txt/.json`；同名已存在且未覆盖 → `409 文件已存在: …`（这一条排在水位判定之前）；目标已存在且 `ifContentHash` 与盘上不符 → `409 "manuscript changed concurrently, reload first"`；形状非法 → `400 "invalid content hash"`；写盘同样是**临时文件 → rename**，失败不留半截、`Close` 失败回 500 `写入未落盘: …`；成功响应带新水位 `contentHash` |
 | GET  | /api/git/status                   | —                                                              | 非仓库返回 `{"isRepo":false}`（此刻会轻量重探一次，见「Git 仓库状态」）；否则 `branch` / `changes` / `recent` |
+| GET  | /api/git/diff?path=&staged=       | —（`staged=1` 切「与暂存区比对」，其它写法按 0）                | 单个稿件文件的 unified diff（只读，不进单飞锁、不加超时）；响应 `{ok,file,target,staged,untracked,binary,truncated,bytes,truncatedBytes,diff}`，详见「单文件 diff」 |
 | GET  | /api/git/branches                 | —                                                              | 分支列表（非仓库返回 400）                                          |
 | POST | /api/git/branch                   | `{"name","from","checkout"}`                                   | 新建分支（`from` 可空 = 当前 HEAD，`checkout` 可选立即切换）；与推送 / 克隆共用单飞锁，撞上 → `409 busy` |
 | POST | /api/git/checkout                 | `{"name"}`                                                     | 切换分支（前端切换后会自动刷新文件列表）；同样吃单飞锁               |
@@ -50,10 +51,10 @@
 
 ### 错误与状态码约定
 
-- **统一形状**：错误一律 `{"error":"…"}`；git 失败还多带一个 `category`。未注册的 `/api/...` 不再掉进
-  静态兜底，而是 `404 {"error":"unknown api endpoint"}`（`application/json`，照样带 CORS 三件套）。
-  字段个数没变：成功仍是 `{ok:true,output}`（一字未改），失败仍是 `{error,category}` 两键；新增的只有
-  两个 `category` 取值（`busy` / `timeout`）与两处 `error` 正文兜底（见下）。
+- **统一形状**：错误一律 `{"error":"…"}`；git 失败还多带一个 `category`。未注册的 `/api/...` 回
+  `404 {"error":"unknown api endpoint"}`（`application/json`，照样带 CORS 三件套）。
+  成功响应是 `{ok:true,output}`，失败响应是 `{error,category}` 两键（`category` 的取值含
+  `busy` / `timeout`，另有两处 `error` 正文兜底，见下）。
   handler 里 panic 也不会把进程带走：中间件链上有一层 recover（`withAccessLog(withRecovery(withCORS(withAuth(mux))))`，
   recover 在访问日志内侧），客户端拿到 `500 {"error":"internal server error"}`（**不带** `category`，
   也不带 stack —— panic 值与调用栈只进服务器日志），访问日志照常记成「→ 500 ← 非 2xx」。
@@ -61,10 +62,11 @@
 - **登录**：启用后缺 / 错凭据 → `401 {"error":"login required"}`。`WWW-Authenticate: Basic` 挑战只给**导航请求**
   （地址栏直接打开 `/api/…`），页内 `fetch` 只拿状态码 —— 带挑战的 401 会让 Chrome 去弹原生认证框，
   弹不出来时 fetch 永不返回。判定发生在所有 handler 之前，所以 401 时不会有半套状态、也不会执行任何 git / 磁盘写。
-- **守卫顺序统一**：方法 → 是否 Git 仓库 → 参数。30 条接口全部有方法守卫（新加的 `GET /api/git/op-status` 与
+- **守卫顺序统一**：方法 → 是否 Git 仓库 → 参数。31 条接口全部有方法守卫（`GET /api/git/op-status` 与
   `GET /api/logs` 是 GET-only → `405 "GET only"`），误用方法在任何状态下都是 `405`，
   文案只有 `GET only` / `POST only` / `GET/POST only` 三种。条数与 `api_test.go` 里
-  `len(apiPathsWant) != 30` 的断言同步，加接口要三处一起改。
+  `len(apiPathsWant) != 31` 的断言同步；加一条接口要三处一起改：清单、条数断言、以及逐路径的可达性探针表
+  （`len(probes)` 必须等于清单长度）。
 - **克隆（`POST /api/git/clone`）的是仓库守卫反过来**：方法 → **已经是 Git 仓库 → 409** → 参数校验 →
   目录里已存在 `.git` 也 409（绝不覆盖别人的仓库）。地址只接受显式 `http(s)://`；`file://`、`ext::…`、`ssh://`、
   `git://`、scp 式 `git@host:path`、地址里带账号口令、含空白 / 引号 / `$` / 反斜杠 / `..`、以 `-` 开头的一律
@@ -81,12 +83,12 @@
 - **路径**：缺 `path` → `400 "missing ?path="`；越出 `-root` → `400 "path escapes root"`；
   指到 `.just-edit/` 或 `.git/`（含目录本身，以及 `./`、`../`、反斜杠、大小写各种写法）→ `400 "reserved path"`。
   越界分两层：字符串层（`resolve` 的 `Clean` + 前缀比）与**物理层**（根里一根指向根外的符号链接，
-  字符串看着完全正常）。物理层现在也拦：从目标往上找最近一段能 `EvalSymlinks` 的路径，解析结果落在根外
+  字符串看着完全正常）。物理层也拦：从目标往上找最近一段能 `EvalSymlinks` 的路径，解析结果落在根外
   → 同一句 `400 "path escapes root"`。`/api/file` 读写、`/api/upload` 落点、以及 `POST /api/file` 写下的
   `<目标>.tmp` 都过这一道（只查 `abs` 查不出「预先放好的 `.tmp` 链子」）。
   `.git/config` 走保留目录这条：那里面可能有用户自己写进远端地址的 `user:token@`。
   解析不动（文件名不合法、权限读不动）**不算证据、不抢先定罪**：`path=C:/Windows/win.ini` 这类被拼进根内的
-  怪写法仍旧 404，与改动前一字不差。
+  怪写法仍旧 404。
 - **大小**：`/api/file` 正文 > 64 MiB、`/api/upload` 整个请求体 > 32 MiB → `413`，且不写盘、不截断。
 - **标注**：`type` ∈ `comment|highlight|insert|delete|replace`、`status` ∈ `open|resolved`、
   `range` 必须 `start >= 0 && end > start`，否则 `400`（整表覆盖时文案带条目下标 `annotations[i]: …`）。
@@ -97,18 +99,29 @@
    "annotations request body too large (limit 8 MiB)"`（与 `/api/file`、`/api/upload` 的 `413` 区分：那两条量的是稿件正文与上传流）。
   `update` / `delete` 对从来没有标注文件的稿件返回 `404` 且不凭空创建；`delete` 只删第一条同 id
   （响应 `{ok,removed,count,savedAt}`），`update` 返回 `{ok,annotation,savedAt}`；
-   `delete` 现在也会解析 body（只为读 `ifSavedAt`）：空 body / 不带 body 照旧可用，**非法 JSON → 400**。
+   `delete` 也会解析 body（只为读 `ifSavedAt`）：空 body / 不带 body 照旧可用，**非法 JSON → 400**。
   `savedAt` 是标注文件 mtime 的 **RFC3339Nano** 水位：**四个写接口（整表覆盖 / add / update / delete）都支持 `ifSavedAt`**，对不上 →
-  `409 "annotations changed concurrently, reload first"`（前端已接上：409 只提示重新加载、不覆盖本地编辑，
+  `409 "annotations changed concurrently, reload first"`（前端处理：409 只提示重新加载、不覆盖本地编辑，
 同时在侧栏标题挂出「标注未保存」，免得看着卡片还在就以为存上了；重新加载稿件后该提示自动收起）。
 - **标注落盘名（`.just-edit/` 内部，不是 HTTP 契约，但影响你备份与手工修文件）**：
   `<可读转义（超过 64 字节按字符边界截断）>.<hash8>.annotations.json`，
   `hash8 = sha256(小写化的稿件相对路径) 前 4 字节的十六进制`。转义是百分号式：`/` → `%2F`，
   `< > : " \ | ? *`、`%`、空格与控制字符 → `%XX`，中文原样保留；第一段命中 Windows 保留名时转义首字节
   （`CON.md` → `%43ON.md.…`）。举例：`a/b.md` → `a%2Fb.md.5a05f1b2.annotations.json`，
-  顶层 `a__b.md` → `a__b.md.00cdf0a5.annotations.json` —— 旧编码（`/` 换成 `__`）下这两篇会**共用同一个标注文件**，
-  这正是改名的原因。旧文件仍可读（新名不在就兜底读旧名并记一行日志），任何一次成功写盘都会落到新名并删掉旧文件。
+  顶层 `a__b.md` → `a__b.md.00cdf0a5.annotations.json`。
+  旧文件仍可读（新名不在就兜底读旧名并记一行日志），任何一次成功写盘都会落到新名并删掉旧文件。
   写盘本身走「同目录不重名临时文件 → rename」，进程被杀或磁盘满都不会留下半截 JSON。
+- **正文水位（乐观锁）**：稿件正文用**内容哈希**当水位，标注用 **mtime** 当水位，两套彼此独立。
+  `GET /api/file` 带 `X-Content-Hash: <64 hex>`；保存时带 `If-Content-Hash` 就会被比对：
+  与盘上不符 → `409 "manuscript changed concurrently, reload first"`（不写盘、不建临时文件）；
+  形状不是 64 位 hex → `400 "invalid content hash"`（在任何磁盘动作之前）；不带该头 → 直接覆盖；
+  稿件不存在 → 忽略水位。比较大小写不敏感。成功响应里的 `contentHash` 是**写完之后盘上内容**的哈希，
+  客户端应当拿它当下一轮水位（不必为拿水位再读一次）；只有「写完复核失败」那种兜底情形下它是空串，
+  此时客户端要当作「水位未知」，下次保存不带比对。
+  `/api/upload` 走表单字段 `ifContentHash`，语义相同，但「同名已存在且未勾选覆盖」的 `409 文件已存在: …`
+  排在它前面 —— 两种 409 文案不同，客户端要分开提示。
+  CORS 相应放行：`Access-Control-Allow-Headers` 含 `If-Content-Hash`，
+  并且 `Access-Control-Expose-Headers: X-Content-Hash`（不放行的话跨源 fetch 根本读不到这个头）。
 - **git 失败分类**：响应额外带 `category`，正文仍是脱敏 + 截断后的 git 输出。
 
 | category | HTTP | 触发文案（大小写不敏感，节选） |
@@ -124,12 +137,11 @@
 | `timeout` | 504 | **不来自 git 文案**，是护栏直接给的结论：一次远端操作跑满 `JUST_EDIT_GIT_REMOTE_TIMEOUT`（默认 5 分钟；`10m` / `90s` / `600` 裸秒数；`0` 或负数 = 不限）被**按进程组中止**。`error` 里带上限时长、怎么调，以及被中止前 git 的最后输出 |
 
   最后两行不参与文案匹配：状态码与 `category` 在护栏那一层就定好了（见「远端操作的三层护栏」），分类表不再介入；
-  其余 git 失败仍旧照表走，正文组成一字不变。
+  其余 git 失败仍旧照表走。
   认不出就落 `500 / unknown`，宁可多报也不误判；这张表就是对外契约的一部分（`git_test.go` 里有表驱动用例钉住，
   改它要同步 `api_test.go` 的契约用例与本节）。另外：凭据三接口与「是不是仓库」无关（非仓库也能设 / 看 / 清），
   `/api/git/status` 在非仓库下仍是 200 `{"isRepo":false}`。
-- **`error` 不能是空串**：git 失败但 stderr / stdout 都为空时（被信号杀掉的典型），正文不再是空字符串，
-  会补一句进程结果 —— 都以 `[git 没有输出任何信息]` 开头：远端操作补 `进程结果：<exec 的错误>`（如 `signal: killed`），
+- **`error` 不能是空串**：git 失败但 stderr / stdout 都为空时（被信号杀掉的典型），正文会补一句进程结果 —— 都以 `[git 没有输出任何信息]` 开头：远端操作补 `进程结果：<exec 的错误>`（如 `signal: killed`），
   其它 git 接口补 `退出细节见服务器日志里同一时刻的 [git] 行`。字段与状态码都不受影响。
 - **提交身份**：`POST /api/git/ident` `{name?,email}` 设 / 清一次内存里的身份：`email` 必需（它决定归因，
   我们不替你猜），`name` 可省，回退顺序「登录账户名 → email 的 @ 前缀」，`nameSource` 会写明是
@@ -171,8 +183,39 @@
   N 来自 `JUST_EDIT_GIT_LOW_SPEED`（默认 **30 秒**；`0` = 关闭，这时只有硬超时兜底；填负数或认不出的值按默认 30 秒并警告一行）。
   看门狗与截止时间都只挂在真会走网络的命令上（判据是第一个真子命令：`fetch` / `pull` / `push` / `clone` /
   `ls-remote` 这类；`git status`、`git -c user.name=… commit` 不加）。
-  实测同一个「TCP 连上但对端不说话」的远端：**不加看门狗 60 秒仍在等**；加 `http.lowSpeedTime=5` 就 5 秒回
-  `502 / network`，正文是 `fatal: unable to access …: Operation too slow. Less than 1024 bytes/sec transferred the last 5 seconds`。
+  看门狗触发时回 `502 / network`，正文是 git 原话（`fatal: unable to access …: Operation too slow. Less than 1024 bytes/sec transferred the last N seconds`）。
+
+## 单文件 diff：`GET /api/git/diff`
+
+只读接口，给「Git 改动文件」列表逐行看差异用。它**不进单飞锁**（不与远端操作 / 提交互相挡）、
+不加硬超时（不走网络），也不在 `op-status` 的历史里留痕。
+
+`GET /api/git/diff?path=<稿件相对路径>[&staged=1]`，守卫顺序：方法 → 是否 Git 仓库 → 参数。
+
+成功 `200`，恰好十个字段：
+
+```json
+{"ok":true,"file":"ch01.md","target":"HEAD","staged":false,"untracked":false,
+ "binary":false,"truncated":false,"bytes":0,"truncatedBytes":0,"diff":""}
+```
+
+| 字段 | 含义 |
+| ---- | ---- |
+| `file` | 纯稿件相对路径（`\` 与多余空白已归一），永不拼 `:HEAD` / `:INDEX` |
+| `target` | `HEAD` = 工作区 vs 上一次提交（缺省口径）；`INDEX` = vs 暂存区（`staged=1`）。未跟踪文件也回 `HEAD` |
+| `staged` | 与 `target` 一致：`true` ⇔ `INDEX`。`staged` 只认 `1`，其它写法（缺省 / `0` / 空 / `yes`）按 `false` |
+| `untracked` | porcelain 里是 `??` 的文件为 `true`，此时 diff 由服务端拼（`--- /dev/null` / `+++ b/<path>` / `@@ -0,0 +1,N @@`，末尾无换行按 git 写法补 `\ No newline at end of file` 且这半行计入 N；空文件只给两个文件头） |
+| `binary` | 内容含 NUL → `true`，此时 `diff` 恒为 `""`，`bytes` 是给不了的那份内容的真实字节数 |
+| `truncated` / `bytes` / `truncatedBytes` | diff 超过 `200 KiB`（`maxGitDiffBytes`）按字节截断：保留**头部**，截断点退到 UTF-8 字符边界；`bytes` 是脱敏后、截断**前**的字节数，`truncatedBytes` 是被丢掉的字节数（没截断时恒为 0） |
+| `diff` | unified diff 文本；无改动 = `""`（仍 200）。已按 `redactCred` 脱敏（`https://user:token@` → `https://***@`） |
+
+错误分支（都用现成文案，不新造句子）：非 GET → `405 "GET only"`；非仓库 → `400 "当前稿件目录不是 Git 仓库"`；
+缺 / 只含空白的 path → `400 "missing ?path="`；穿越出根 → `400 "path escapes root"`；
+`.just-edit/`、`.git/` 任意写法 → `400 "reserved path"`；根外符号链接 → `400 "path escapes root"`；
+git pathspec magic（`:(exclude)…`、`!x`、以 `-` 或 `/` 开头、含 CR/LF/NUL、超 1024 B）→
+`400 "文件路径不合法（…）：<path>"`；稿件不在盘上 → `404 "manuscript not found"`；
+git 自身失败 → 走上面的分类表（`{"error","category"}`）。
+交给 git 的 pathspec 一律带 `:(literal)` 前缀，`?path=*.md` 只会拿到这一个名字的稿件，不会把全仓库的 diff 捞出来。
 
 ## 现场与日志接口：`GET /api/git/op-status`、`GET /api/logs`
 

@@ -1093,3 +1093,113 @@ func TestDisabledHooksPath_isNotCreated(t *testing.T) {
 		t.Errorf("这个路径必须是「不存在」的（git 找不到 hook 就当没有），err = %v", err)
 	}
 }
+
+// ---------------- /api/git/diff 的纯逻辑：?? 判定、未跟踪拼 diff、字节上限、响应形状 ----------------
+
+// 测：未跟踪判定按行扫 porcelain。整段先 TrimSpace 会把首行 " M x" 的 X 列削掉（同一个文件
+// 一会儿算已跟踪一会儿算未跟踪，就是这里最容易写错的地方）。
+func TestGitStatusUntracked(t *testing.T) {
+	for _, c := range []struct {
+		out  string
+		want bool
+	}{
+		{"", false},
+		{" M ch01.md\n", false},
+		{"M  ch01.md\nA  ch02.md\nD  ch03.md\n", false},
+		{"R  old.md -> new.md\n", false},
+		{"!! ignored.md\n", false},
+		{"?? new.md\n", true},
+		{"?? \"带空格 new.md\"\n", true}, // 带空格 / 非 ASCII 的路径 git 会加引号，前缀仍是 ??
+		{" M ch01.md\r\n?? new.md\r\n", true},
+		{"?? new.md", true},   // 末行没有换行
+		{"?", false},          // 半行不算
+		{"??ch01.md\n", true}, // 少见但确实是以 ?? 开头的行
+	} {
+		if got := gitStatusUntracked(c.out); got != c.want {
+			t.Errorf("gitStatusUntracked(%q) = %v, want %v", c.out, got, c.want)
+		}
+	}
+}
+
+// 测：未跟踪文件拼出来的「全是新增」diff。
+// 关键口径：N 按 \n 数，末尾没有换行的那半行**也算一行**并补 `\ No newline at end of file`
+// （不替用户补换行，也不省掉这一行）；空文件没有任何行可加，只给两个文件头、不给 @@ 段。
+func TestUntrackedDiff(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		rel  string
+		data string
+		want string
+	}{
+		{
+			"多行含中文", "第一卷/ch01.md", "# 第一章\n正文一行\n",
+			"--- /dev/null\n+++ b/第一卷/ch01.md\n@@ -0,0 +1,2 @@\n+# 第一章\n+正文一行\n",
+		},
+		{
+			"末尾没有换行", "tail.md", "一行\n最后半行",
+			"--- /dev/null\n+++ b/tail.md\n@@ -0,0 +1,2 @@\n+一行\n+最后半行\n\\ No newline at end of file\n",
+		},
+		{
+			"只有一行且没有换行", "one.md", "就一行",
+			"--- /dev/null\n+++ b/one.md\n@@ -0,0 +1,1 @@\n+就一行\n\\ No newline at end of file\n",
+		},
+		{"空文件", "empty.md", "", "--- /dev/null\n+++ b/empty.md\n"},
+		{"只有一个换行", "nl.md", "\n", "--- /dev/null\n+++ b/nl.md\n@@ -0,0 +1,1 @@\n+\n"},
+		{"末尾空行也算一行", "blank.md", "a\n\n", "--- /dev/null\n+++ b/blank.md\n@@ -0,0 +1,2 @@\n+a\n+\n"},
+		{"CRLF 稿件", "crlf.md", "a\r\nb\r\n", "--- /dev/null\n+++ b/crlf.md\n@@ -0,0 +1,2 @@\n+a\r\n+b\r\n"},
+		{"以换行结尾的单行", "one.md", "a\n", "--- /dev/null\n+++ b/one.md\n@@ -0,0 +1,1 @@\n+a\n"},
+	} {
+		if got := untrackedDiff(c.rel, c.data); got != c.want {
+			t.Errorf("%s: untrackedDiff(%q, %q) =\n%q\nwant\n%q", c.name, c.rel, c.data, got, c.want)
+		}
+	}
+}
+
+// 测：capDiffBytes 保留头部，且绝不拦腰截断 UTF-8 字符（三字节汉字、四字节 emoji 都试）。
+// 上限本身也是契约（前端与文档都按 200 KiB 写）。
+func TestCapDiffBytes(t *testing.T) {
+	if got, cut := capDiffBytes("短\n", 100); got != "短\n" || cut {
+		t.Errorf("没到上限不该动: %q cut=%v", got, cut)
+	}
+	if got, cut := capDiffBytes("123456", 6); got != "123456" || cut {
+		t.Errorf("正好等于上限不该算截断: %q cut=%v", got, cut)
+	}
+	if got, cut := capDiffBytes("1234567", 6); got != "123456" || !cut {
+		t.Errorf("ASCII 边界: %q cut=%v", got, cut)
+	}
+	long := strings.Repeat("x", 5) + "长短" // 字节 5/6/7 是一个汉字
+	if got, cut := capDiffBytes(long, 6); got != "xxxxx" || !cut {
+		t.Errorf("边界切进三字节汉字中间要整个退掉: %q cut=%v", got, cut)
+	}
+	if got, cut := capDiffBytes(long, 8); got != "xxxxx长" || !cut {
+		t.Errorf("边界落在汉字之前要留着: %q cut=%v", got, cut)
+	}
+	if got, cut := capDiffBytes("ab😀x", 3); got != "ab" || !cut {
+		t.Errorf("边界切进四字节 emoji 要整个退掉: %q cut=%v", got, cut)
+	}
+	if maxGitDiffBytes != 200<<10 {
+		t.Errorf("diff 上限 = %d, want 200 KiB（改它要同步 API.md 与前端）", maxGitDiffBytes)
+	}
+}
+
+// 测：成功响应的九个字段恰好是契约（两条出口都走这里，不会各写歪一次）。
+func TestGitDiffBody_contractFields(t *testing.T) {
+	v := gitDiffBody("ch01.md", "INDEX", true, false, false, true, 205000, "D")
+	needKeys(t, v, "ok", "file", "target", "staged", "untracked", "binary", "truncated", "bytes", "truncatedBytes", "diff")
+	if v["ok"] != true || v["file"] != "ch01.md" || v["target"] != "INDEX" || v["staged"] != true ||
+		v["untracked"] != false || v["binary"] != false || v["truncated"] != true ||
+		v["bytes"] != 205000 || v["diff"] != "D" {
+		t.Fatalf("字段不对: %#v", v)
+	}
+	// 截断时 truncatedBytes = 被丢掉的字节数；没截断时恒为 0（界面直接拿它写「另有 N 字节未显示」）。
+	if v["truncatedBytes"] != 205000-len("D") {
+		t.Errorf("truncatedBytes = %#v, want %d", v["truncatedBytes"], 205000-len("D"))
+	}
+	if plain := gitDiffBody("ch01.md", "HEAD", false, false, false, false, 18, "abc"); plain["truncatedBytes"] != 0 {
+		t.Errorf("没截断时 truncatedBytes = %#v, want 0", plain["truncatedBytes"])
+	}
+	// target 的两个取值本身就是对外契约（前端标题按它写「与上一次提交比对 / 与暂存区比对」）。
+	if gitDiffTargetHead != "HEAD" || gitDiffTargetIndex != "INDEX" {
+		t.Errorf("target 取值漂了: %q / %q（改它要同步 API.md 与前端）", gitDiffTargetHead, gitDiffTargetIndex)
+	}
+}

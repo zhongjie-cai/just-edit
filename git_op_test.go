@@ -671,3 +671,45 @@ func TestHostOfGitURL(t *testing.T) {
 		t.Error("host 里绝不能出现令牌")
 	}
 }
+
+// 测：GET /api/git/diff 是**只读**接口，不归单飞与超时那套护栏管。
+// 三件事一起钉：
+//   - 有一次远端操作正在进行时，看 diff 照样 200（读一个文件的 diff 不会与 push/pull 打架）；
+//   - 它自己不占用单飞、也不在操作历史里留痕（否则「刚才那次 push 成没成」的现场会被搅混）；
+//   - status / diff 都不是走网络的命令，所以 gitExec 那层的自动截止对它们是空转（不加超时是对的）。
+func TestHandleGitDiff_NotGatedBySingleFlightAndLeavesNoTrace(t *testing.T) {
+	withFreshOps(t)
+	dir := t.TempDir()
+	withRootDir(t, dir)
+	withGitRepo(t, true)
+	if err := os.WriteFile(filepath.Join(dir, "ch01.md"), []byte("x\n"), 0o644); err != nil {
+		t.Fatalf("写稿件失败: %v", err)
+	}
+	op, ok := remoteOps.start("pull", "origin", "main", time.Minute)
+	if !ok {
+		t.Fatal("先占住一次 pull（模拟另一个人正在同步）")
+	}
+
+	m := gomocker.NewMocker(t)
+	m.Mock(runGit).Expects("status", "--porcelain", "--", ":(literal)ch01.md").Returns("", "", nil).Once()
+	m.Mock(runGit).Expects("diff", "--", ":(literal)ch01.md").Returns("DIFF\n", "", nil).Once()
+
+	rec := gitDiffCall(t, http.MethodGet, "?path=ch01.md")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("有人在做远端操作时看 diff 应照样 200，got %d: %s", rec.Code, rec.Body.String())
+	}
+	if v := decodeJSONMap(t, rec); v["diff"] != "DIFF\n" {
+		t.Fatalf("响应不对: %#v", v)
+	}
+	if got := remoteOps.peekActive(); got != op {
+		t.Errorf("diff 不该换掉或顶掉进行中的操作（前 %v / 后 %v）", op, got)
+	}
+	if recent, _ := remoteOps.snapshot()["recent"].([]map[string]any); len(recent) != 0 {
+		t.Errorf("只读的 diff 不该在操作历史里留痕: %v", recent)
+	}
+	for _, args := range [][]string{{"status", "--porcelain", "--", "x"}, {"diff", "--", "x"}, {"diff", "--cached", "--", "x"}} {
+		if isNetworkGitCommand(args) {
+			t.Errorf("%v 不该被判成走网络的命令（那才会挂上截止与现场）", args)
+		}
+	}
+}

@@ -55,13 +55,13 @@ Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本�
 测试分六层：Go 单元层（每个 `.go` 一份同名 `_test.go`）、API 契约层（`api_test.go` / `api_helpers_test.go`）、
 跨模块集成层（`integration_test.go`）、**模糊测试层**（`pathguard_fuzz_test.go`，见下）、
 前端 JS 自测层（`jsunit/`）、浏览器端到端层（`e2e/`）。
-Go 三层合计 **593 个 Test**（Windows 侧实测跑 593 条；Linux 侧 601 条 —— `frpc_guard_linux_test.go` 的 3 条与
+Go 三层合计 **635 个 Test**（Windows 侧实测跑 635 条；Linux 侧 643 条 —— `frpc_guard_linux_test.go` 的 3 条与
 `frpc_guard_other_test.go` 的 2 条、`childproc_unix_test.go` 那一组（12 条 vs 6 条）、`pathcase_unix_test.go` 与
 `symlink_unix_test.go`（各 1 条，只在非 Windows 侧跑）按 build tag 互斥，见本节末尾「平台分界」）：
 Windows 与 Linux 两侧整包语句覆盖率都是 **100.0%**（两侧的差异分支靠参数化处理，
 `gitExec` 里「按进程组杀」与「只 Kill 直接子进程」两路在两侧各钉一次）。
-JS 自测层 **52 个 test**（`markdown` 20 + `annotations` 6 + `app-gitops` 26：纯字符串进、纯字符串出的规则），
-e2e 层 **20 条用例**（真浏览器点真界面）。
+JS 自测层 **65 个 test**（`markdown` 20 + `annotations` 6 + `app-gitops` 39：纯字符串进、纯字符串出的规则），
+e2e 层 **23 条用例**（真浏览器点真界面）。
 用例总数就数 `-v` 输出里顶层的 `--- PASS/FAIL/SKIP`（缩进的子测试不计）：
 
 ```powershell
@@ -120,7 +120,7 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
   于是 `saveAnnotations` 写完之后会把 mtime 显式推到「比上一次更靠后」（`stampAfterWrite`：取
   `max(now, 上次水位+1ms)`；显式 `Chtimes` 之后 `Stat` 立刻可见，两个平台都验过），
   `annotations_test.go` 里连写 200 次钉死它。不这么做的话「别处改过一次 → 409」那条契约用例会在
-  Windows CI 上偶发红（真红过一次，这条就是这么发现的）。写盘已改成「不重名临时文件 + rename」，水位语义不变（rename 之后照样 stampAfterWrite），那 200 次连写的回归锁照绿。
+  Windows CI 上偶发红。写盘走「不重名临时文件 + rename」，水位语义不变（rename 之后照样 stampAfterWrite），那 200 次连写的回归锁照绿。
 - **平台分界（两侧都要跑才算完整）**：`frpc_guard_other.go` 与它的测试带 `//go:build !linux`；
   `frpc_guard_linux.go`（PDEATHSIG 那套）与它的测试带 `//go:build linux`，只在 Linux 编译。
   子进程那半边也一样分：`childproc_unix.go` 带 `//go:build !windows`（`Setpgid` + 按进程组 `kill(-pgid)`、
@@ -164,10 +164,9 @@ go test -gcflags=all=-l -run XnoneX -fuzz FuzzResolveKeepsPathsInsideRoot -fuzzt
 （`je-modcache` 是模块缓存卷；手边拉不到 `golang:1.27` 时用本地已有的 go1.27 镜像即可。）
   实测两侧每个函数都是 100.0%：Linux 跑得到 `frpc_guard_linux.go` 的 `startFrpcProcess`，
   Windows 跑得到 `frpc_guard_other.go` 的那份（两者按 build tag 互斥，各自不出现在对方的 cover 表里）。
-  唯一一处天然的平台差异是「frpc 可执行文件叫什么名字」：原先代码就地比较 `filepath.Separator`，
-  那是编译期常量，Linux 上 `== '\\'` 这条分支物理不可达，**打桩也救不了**（没有可拦截的调用入口）。
-  现在把它参数化成 `frpcBinNames(sep rune)`，`frpcFindBin` 传 `filepath.Separator`，
-  测试再分别用 `'\\'` 和 `'/'` 各调一次，两个分支在一次跑测里都真的执行 —— 覆盖率的红线因此能提到 100.0%。
+  唯一一处天然的平台差异是「frpc 可执行文件叫什么名字」：`filepath.Separator` 是编译期常量，Linux 上 `== '\\'` 这条分支物理不可达，**打桩也救不了**（没有可拦截的调用入口），
+  所以参数化成 `frpcBinNames(sep rune)`，`frpcFindBin` 传 `filepath.Separator`，
+  测试再分别用 `'\\'` 和 `'/'` 各调一次，两个分支在一次跑测里都真的执行 —— 覆盖率的红线因此能钉在 100.0%。
   测试里凡是要真起子进程的地方都按 `runtime.GOOS` 选哑进程（Windows 用 `ping`，Linux 用 `/bin/true`），
   并在收尾用没被打桩的 `(*os.Process).Wait` 收尸，避免 Linux 上留僵尸。
 
@@ -176,11 +175,11 @@ go test -gcflags=all=-l -run XnoneX -fuzz FuzzResolveKeepsPathsInsideRoot -fuzzt
   （与 `main.go` 的链只差最外层的 `withAccessLog`：它只写日志、不改响应，所以契约层不挂它，它的行为在 `logging_test.go` 里单独锁；
   `withRecovery` 同理挂在 `recovery_test.go` 里锁，契约层不挂也不打桩，因为它是「炸了也不影响别人」的一层）起真服务打真路由表，锁「方法 × 状态码 × JSON 字段集合 × 错误语义」，
   并核对路由表与 `main.go` 源码不漂移
-  （30 条接口 + `/` 兜底 + `/api/` 未知接口兜底，多一条或少一条都失败）；
+  （31 条接口 + `/` 兜底 + `/api/` 未知接口兜底，多一条或少一条都失败；清单、条数断言、逐路径探针表三处必须同长度）；
   契约层里凡是要核对**磁盘上文件名**的地方（`.just-edit/` 下的标注文件）都必须自己独立复刻一遍命名规则
   （见 `api_helpers_test.go` 的 `annotationNameContract`），绝不调用被测实现 —— 否则改名规则一漂移就自证通过。
   `integration_test.go` 是**跨模块场景层**，把「稿件文件 / 标注 / 导出 / 上传 / git / 登录」串成真实流程，
-  核三处视图一致（响应 == 磁盘 == 再读一次）、并发写靠 `savedAt` 水位挡住、
+  核三处视图一致（响应 == 磁盘 == 再读一次）、并发写靠两套互不相干的水位挡住（正文 = 内容哈希 `If-Content-Hash`，标注 = mtime `ifSavedAt`）、
   以及「一个模块失败不污染另一个模块的数据」——每个坏路径用例都对整个稿件根做前后快照比对，
   多出或少掉任何一个文件都算失败。git / frpc 一律打桩，测试不联网、不真起进程。
 - **登录这条契约单独锁**（`auth_test.go`）：单元层覆盖配置读取（两个环境变量都非空才启用、只配一个会警告并关闭、
@@ -237,7 +236,7 @@ go test -gcflags=all=-l -run XnoneX -fuzz FuzzResolveKeepsPathsInsideRoot -fuzzt
   加本机无头 Chrome / Chromium / Edge，用 Node 内置的 `WebSocket` 直接说 Chrome DevTools Protocol 点真实界面，
   零 npm 依赖、只连 127.0.0.1。**整套用例默认就开着登录跑**：服务带 `JUST_EDIT_LOGIN_USER` / `JUST_EDIT_LOGIN_PASS`
   （中文用户名 + 带空格的口令）起来，启动阶段先在真实表单里登录一次，所以每条用例都走带凭据的路径。
-  20 条用例覆盖：首屏（遮罩 → 登录 → 列表填充）、加载稿件、选区标注条
+  23 条用例覆盖：首屏（遮罩 → 登录 → 列表填充）、加载稿件、选区标注条
   （出现 / 五个按钮文案 / 位于选区下方且不相交 / 换选区贴着新选区跟随 / `pointerdown` 不塌选区 /
   背景 alpha 与 `--menu-alpha` 一致 + 模糊）、点按钮落标注并同步顶栏类型、落盘与重载后还原、
   卡片「修改」（`created_at` 不变 `updated_at` 变）、标记解决与删除、编辑模式下不出标注条 + 保存写回磁盘
@@ -260,6 +259,14 @@ go test -gcflags=all=-l -run XnoneX -fuzz FuzzResolveKeepsPathsInsideRoot -fuzzt
   日志区按 `?since=` 游标增量刷、自动滚到底、自动刷新可停、关掉模态必须停轮询；一次「跑满上限」的 push 用页内
   `fetch` 桩压成几秒（真等 5 分钟不现实），断言界面上「上限」「504」「timeout」的写法一字不差）、
   最后一条是全程零 console 错误。
+   其中三条较新的用例钉的是这次的两个功能：正文水位（Node 侧直接改盘模拟「Obsidian 里改过」→ 保存被 409 拦下、
+   盘上一字不动，弹窗三个出口各自的文案与后果，「仍要覆盖」不带水位重发，「载入服务器版本」前那次原生 confirm
+   确实弹过，连续两次保存第二次不再 409，且这一轮没有多余的 `GET /api/file`）、上传带水位
+   （说明行在「只挑文件、子目录与另存名都留空」时也要说话；水位 409 与「没勾覆盖」409 两句文案分开、都不动盘）、
+   Git 单文件 diff（临时 `git init` + 一次基线提交：三列表头、整行可点、`+ / - / @@ / meta` 上色、
+   diff 文本里的 `<script>` 与 `<img onerror>` 必须只是文本、3220 字符长行横向滚在块内不撑破布局、
+   复制到剪贴板、深浅主题对比度 ≥ 4.5、只有切暂存区才带 `staged=1`、未跟踪 / 已删除 / 无差异三种状态文案，
+   收尾把 `.git` 删干净）。
   跑法：`.\build.ps1 -Target e2e` / `./build.sh e2e`；需要 Node ≥ 21 与本机浏览器，
   `JE_E2E_BROWSER` 可强制指定浏览器可执行文件。已知抖动：无头页起手是未聚焦态，第一次程序化 `addRange`
   偶发不派发 `selectionchange`，脚本会重放同一段选区并把这件事记进观察记录，判定不受影响。
@@ -273,6 +280,9 @@ just-edit/                 全部 .go 都在同一个 package main，按职责�
   API.md                   接口参考：每条 REST 接口的入参 / 响应形状 / 下载头 / 状态码与错误语义
   DESIGN.md                设计与取舍：标注交互与定位、Markdown 渲染与链接分类、主题配色、Git 凭据流转、frp 实现
   DEVELOP.md               这份：测试六层、覆盖率怎么生成怎么卡线、徽章守护、构建脚本目标、目录结构
+   HISTORY.md               留档：从上面四份文档里搬走的「实现经过、修前修后对照、版本更迭」原文。
+                            它是**只写入**的归档：日常开发与改代码时不读它，也不把它的内容当作当前行为的依据；
+                            当前行为一律以 README / API / DESIGN / DEVELOP 为准。
   main.go                  启动：参数/环境变量、日志装配（级别 / 文件 / 环形缓冲）、go:embed 静态资源、路由表、
                            withAccessLog(withRecovery(withCORS(withAuth(mux)))) 这条中间件链、
                             退出时的信号处理（Shutdown 上限 5s → 等监听 goroutine 收摊 → 收 frpc → Exit 0）、
@@ -320,7 +330,7 @@ just-edit/                 全部 .go 都在同一个 package main，按职责�
   jsunit/                    前端 JS 自测：load.cjs（用 node:vm 把浏览器脚本装进空 window）、
                              markdown.test.cjs / annotations.test.cjs / app-gitops.test.cjs（node --test，零 npm 依赖）、
                              coverage.cjs（把 NODE_V8_COVERAGE 聚合成行覆盖率并卡下限）、README.md（怎么跑、怎么写新测试）
-  e2e/                       浏览器端到端：run.cjs（入口 + 20 条用例，走 CDP）、cdp.cjs（CDP 客户端与
+  e2e/                       浏览器端到端：run.cjs（入口 + 23 条用例，走 CDP）、cdp.cjs（CDP 客户端与
                              端口 / 进程工具）、fixtures.cjs（夹具稿件）、README.md（怎么跑、怎么加用例）
   .github/workflows/       ci.yaml：ubuntu + windows 跑 gofmt / vet / node --check / node --test jsunit /
                            go test -gcflags=all=-l（卡整包覆盖率 = 100.0%），外加一个 e2e job 跑无头浏览器端到端

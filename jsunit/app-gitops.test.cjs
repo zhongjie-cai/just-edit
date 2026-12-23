@@ -1,11 +1,16 @@
-// jsunit/app-gitops.test.cjs —— app.js 里「Git 远端操作 / 诊断」那一堆纯函数的自测。
+// jsunit/app-gitops.test.cjs —— app.js 里「Git 远端操作 / 诊断」「稿件正文并发水位」「单文件 diff」
+// 这三堆纯函数的自测。
 //
 // 只钉字符串（或接口 JSON）进、字符串出的部分：app.js 把判定折叠在 window.JE 上（见文件末尾）。
 // 为什么这几条值得钉而不是丢给浏览器：
 //   1) 「这份 op-status 现场算不算我刚点的那一次」是本次报障的核心防线。判错一次，
 //      界面上就会拿上一轮失败留下的现场冒充本轮 —— 比什么都不显示更坑。
 //   2) category → 指引文案、时长 / 时间格式，全是被人手改文案时容易顺手改坏的。
-// 对话框真的有没有把这几行显示出来、轮询有没有停下来，那些要真 DOM，归 e2e/ 的用例 19。
+//   3) 409 有三家（稿件正文 / 标注 / Git），状态码一样、含义相反：谁把它改成只看状态码，
+//      标注的 409 就会弹出「载入服务器版本」的确认框。isManuscriptConflict 就是这个分流的存证。
+//   4) diff 面板把 git 的正文写进 DOM：转义只能在 diffRowsHtml 这一层钉死，
+//      一句 <script> 必须变成可见文本（本项目的 XSS 口径）。
+// 对话框真的有没有把这几行显示出来、轮询有没有停下来、diff 面板开没开，那些要真 DOM，归 e2e/ 的用例 19+。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -290,4 +295,187 @@ test('frpRiskText / frpRiskFix：警示文案点破「谁都能读写」，并�
   assert.match(JE.frpRiskFix, /JUST_EDIT_LOGIN_PASS/);
   // 文案里绝不能出现口令内容之类的具体值（只有开关名）
   assert.doesNotMatch(JE.frpRiskFix, /p@ss|secret|口令是/);
+});
+
+// ---------- 稿件正文的并发水位（乐观锁）：409 / 400 的分流 ----------
+// 这一组是「哪种 409 归正文这套确认框接管」的唯一判据。这个服务里有三种 409：
+//   稿件正文 "manuscript changed concurrently, reload first"
+//   标注     "annotations changed concurrently, reload first"（已有自己的一套提示）
+//   Git      带 category（conflict / busy / 克隆冲突），正文往往是 git 原话
+// 状态码一模一样，所以只能按 body.error 那句话分。谁哪天「顺手」把它改成看 res.status，
+// 标注的 409 就会弹出一套「载入服务器版本」的确认框，把别人的正文读进编辑器 —— 比不接管更糟。
+test('isManuscriptConflict：只有 409 + 稿件那一句才算正文撞车；标注与 Git 的 409 不接管', function () {
+  assert.equal(JE.isManuscriptConflict(409, 'manuscript changed concurrently, reload first'), true);
+  assert.equal(JE.isManuscriptConflict(409, 'Manuscript CHANGED concurrently'), true, '大小写不敏感：后端换个写法不该漏判');
+  assert.equal(JE.isManuscriptConflict(409, 'annotations changed concurrently, reload first'), false,
+    '标注那句也含 changed concurrently —— 只看状态码就在这里翻车');
+  assert.equal(JE.isManuscriptConflict(409, 'another git operation is running'), false);
+  assert.equal(JE.isManuscriptConflict(409, 'remote rejected the push'), false, 'Git 的 conflict 走 gitErrText 那套指引');
+  assert.equal(JE.isManuscriptConflict(400, 'manuscript changed concurrently, reload first'), false, '状态码不对就不算');
+  assert.equal(JE.isManuscriptConflict(409, ''), false);
+  assert.equal(JE.isManuscriptConflict(409, undefined), false);
+  assert.equal(JE.isManuscriptConflict(undefined, undefined), false);
+});
+
+test('isBadContentHash：400 + invalid content hash 才算「本地水位形状非法」', function () {
+  assert.equal(JE.isBadContentHash(400, 'invalid content hash'), true);
+  assert.equal(JE.isBadContentHash(400, 'Invalid Content Hash'), true);
+  assert.equal(JE.isBadContentHash(409, 'invalid content hash'), false);
+  assert.equal(JE.isBadContentHash(400, 'path escapes root'), false, '别的 400 不该被这里接管');
+  assert.equal(JE.isBadContentHash(400, null), false);
+});
+
+test('manuscriptConflictText：状态栏那句点明「已阻止覆盖」，不把后端英文抬上来', function () {
+  assert.match(JE.manuscriptConflictText, /稿件在别处被改过/);
+  assert.match(JE.manuscriptConflictText, /已阻止覆盖/);
+  assert.doesNotMatch(JE.manuscriptConflictText, /manuscript|reload/i);
+});
+
+// 上传那半边：水位只有「当前打开的那篇」拿得到，所以先拼出目标路径才知道这次带不带。
+test('uploadTargetPath：dir + 文件名拼成稿件根下的相对路径（决定要不要带 ifContentHash）', function () {
+  assert.equal(JE.uploadTargetPath('', 'ch01.md'), 'ch01.md');
+  assert.equal(JE.uploadTargetPath('chapters', 'ch01.md'), 'chapters/ch01.md');
+  assert.equal(JE.uploadTargetPath('chapters/', 'ch01.md'), 'chapters/ch01.md');
+  assert.equal(JE.uploadTargetPath('/chapters/', 'ch01.md'), 'chapters/ch01.md', '头上的 / 不算子目录');
+  assert.equal(JE.uploadTargetPath('chapters', 'sub/ch01.md'), 'chapters/ch01.md', '服务端只取 basename，这里同口径');
+  assert.equal(JE.uploadTargetPath('chapters', ''), 'chapters');
+  assert.equal(JE.uploadTargetPath('chapters\\sub', 'ch01.md'), 'chapters/sub/ch01.md',
+    'Windows 上顺手写的反斜杠也要归一化：否则与 state.path 对不上，白丢一次水位保护');
+  assert.equal(JE.uploadTargetPath(null, null), '');
+});
+
+test('uploadConflictText / uploadBadHashText：点名是哪个文件，并说明下一步', function () {
+  const t = JE.uploadConflictText('chapters/ch01.md');
+  assert.ok(t.indexOf('chapters/ch01.md') >= 0, t);
+  assert.match(t, /已阻止覆盖/);
+  assert.doesNotMatch(t, /manuscript changed concurrently/, '后端那句英文不该直接给用户看');
+  assert.match(JE.uploadConflictText(''), /目标文件/, '路径拼不出来也要说清拦了什么');
+  assert.match(JE.uploadBadHashText('a.md'), /水位形状不合法/);
+  assert.ok(JE.uploadBadHashText('a.md').indexOf('a.md') >= 0);
+});
+
+// 服务端判「同名已存在且没勾覆盖」排在水位之前，两种 409 的意思正好相反：
+// 这一种是「你还没同意覆盖」，那一种是「同意了，但别人改过」。混成一句话，人就会去勾覆盖再点一次，
+// 恰好把别人的改动顶掉 —— 所以这两句必须分开，且分开只能靠文案。
+test('isUploadExistsConflict：409 +「文件已存在」才是没勾覆盖；水位那句不算这里', function () {
+  assert.equal(JE.isUploadExistsConflict(409, '文件已存在: chapters/ch01.md（勾选覆盖才会替换）'), true);
+  assert.equal(JE.isUploadExistsConflict(409, 'manuscript changed concurrently, reload first'), false);
+  assert.equal(JE.isUploadExistsConflict(400, '文件已存在: a.md'), false, '状态码不对就不算');
+  assert.equal(JE.isUploadExistsConflict(409, ''), false);
+  assert.equal(JE.isUploadExistsConflict(undefined, undefined), false);
+  const t = JE.uploadExistsText('chapters/ch01.md');
+  assert.ok(t.indexOf('chapters/ch01.md') >= 0, t);
+  assert.match(t, /同名文件存在时覆盖/);
+  assert.doesNotMatch(t, /manuscript changed concurrently/);
+});
+
+// ---------- 单文件 diff（GET /api/git/diff?path=…&staged=0|1）----------
+// 面板有没有真的打开、切「已暂存」有没有重取、复制按钮能不能写进剪贴板 —— 那些要真 DOM，归 e2e。
+// 这里钉的是最容易写坏的两件事：上色只看行前缀；以及「先转义再进 DOM」。
+// diff 的内容是用户写进稿件里的，一句 <script> 也只能是可见文本。
+test('buildDiffRows：行前缀决定类型（+ 绿 / - 红 / @@ 灰 / 文件头归 meta / 其余原样）', function () {
+  const rows = JE.buildDiffRows([
+    'diff --git a/chapters/ch01.md b/chapters/ch01.md',
+    'index 1111111..2222222 100644',
+    'new file mode 100644',
+    'rename from old.md',
+    '--- a/chapters/ch01.md',
+    '+++ b/chapters/ch01.md',
+    '@@ -1,3 +1,4 @@',
+    ' 正文里没变的一行',
+    '+新增的一行',
+    '-删掉的一行',
+    '\\ No newline at end of file',
+    ''
+  ].join('\n'));
+  // 跨 vm 的数组只能按字段比（deepEqual 会去比原型，必红）—— 与本文件上面 frpView 那条同一个道理。
+  assert.equal(rows.map(function (r) { return r.cls; }).join('|'),
+    'meta|meta|meta|meta|del|add|hunk|ctx|add|del|meta|ctx');
+  assert.equal(rows[8].text, '+新增的一行', '文本原样留着：上色靠 class，不往内容里塞标记');
+  assert.equal(rows[11].text, '', '结尾那个换行也算一行（面板上靠 .diff-line 的 min-height 撑出空行）');
+});
+
+test('buildDiffRows：空 diff 给空数组（面板据此显示「与上一版没有差异」）；行尾 \\r 被削掉', function () {
+  assert.equal(JE.buildDiffRows('').length, 0);
+  assert.equal(JE.buildDiffRows(null).length, 0);
+  assert.equal(JE.buildDiffRows(undefined).length, 0);
+  const rows = JE.buildDiffRows('-a\r\n+b\r\n');
+  assert.equal(rows.length, 3);
+  assert.equal(rows[0].text, '-a',
+    '行尾的 \\r 不削掉，复制出去的文本就多一个看不见的字符：' + JSON.stringify(rows[0].text));
+  assert.equal(rows[1].cls, 'add');
+});
+
+test('diffRowsHtml：diff 行里的 <script> / <img> / & 一律转义成可见文本', function () {
+  const html = JE.diffRowsHtml(JE.buildDiffRows([
+    '+<script>alert(1)</script>',
+    '-<img src=x onerror=alert(1)>',
+    '@@ <a b="c"> 段落 @@',
+    '+ 稿子里本来就写着的 &lt; 也算内容'
+  ].join('\n')));
+  assert.ok(html.indexOf('<script>') < 0, '不转义的话这行会真的插进一个 script 标签：' + html);
+  assert.ok(html.indexOf('&lt;script&gt;') >= 0, html);
+  assert.ok(html.indexOf('<img') < 0);
+  assert.ok(html.indexOf('&quot;') >= 0);
+  assert.ok(html.indexOf('&amp;lt;') >= 0, '正文里原有的 &lt; 要再转一层，否则显示出来会被解掉一次');
+  assert.match(html, /class="diff-line diff-add"/);
+  assert.match(html, /class="diff-line diff-hunk"/);
+  assert.equal(JE.diffRowsHtml([]), '');
+  assert.equal(JE.diffRowsHtml(null), '');
+});
+
+test('diffSummaryText：untracked / binary / truncated / 空 diff 那几句，能叠加', function () {
+  assert.equal(JE.diffSummaryText({ diff: '+a' }), '');
+  assert.equal(JE.diffSummaryText({ diff: '' }), '与上一版没有差异');
+  assert.equal(JE.diffSummaryText({}), '与上一版没有差异', '响应里没有 diff 字段也按「没有差异」说');
+  assert.equal(JE.diffSummaryText({ untracked: true, diff: '+全文' }), '未跟踪：全文按新增展示');
+  assert.equal(JE.diffSummaryText({ binary: true, diff: '' }), '二进制文件不显示 diff',
+    'binary 时 diff 是空串，但不该跟着说「没有差异」——那是两回事');
+  // truncated 必须把「返回了多少」与「还有多少没显示」一起报，只报一个就没法判断看到的是不是全部
+  assert.equal(JE.diffSummaryText({ truncated: true, bytes: 204800, truncatedBytes: 8192, diff: '半截' }),
+    'diff 过大已截断（返回 204800 字节，另有 8192 字节未显示）');
+  assert.equal(JE.diffSummaryText({ truncated: true, diff: 'x' }),
+    'diff 过大已截断（返回 0 字节，另有 0 字节未显示）', '缺字节数就说 0，不编一个数');
+  assert.equal(JE.diffSummaryText({ untracked: true, truncated: true, bytes: 4096, truncatedBytes: 64, diff: '+a' }),
+    '未跟踪：全文按新增展示 ｜ diff 过大已截断（返回 4096 字节，另有 64 字节未显示）');
+  assert.equal(JE.diffSummaryText(null), '');
+});
+
+test('diffScopeText：口径按响应的 target 说（HEAD=上一次提交 / INDEX=暂存区）', function () {
+  const head = JE.diffScopeText('HEAD', false), idx = JE.diffScopeText('INDEX', true);
+  assert.match(head, /与上一次提交比对/);
+  assert.match(idx, /与暂存区比对/);
+  assert.notEqual(head, idx, '两份 diff 差在哪最常被人问，标题必须一眼看得出不同');
+  assert.match(head, /git diff\b/);
+  assert.match(idx, /--cached/);
+  assert.equal(JE.diffScopeText(' index ', false), idx, 'target 两侧空格与大小写不该改变口径');
+  // 请求还没回来（或老响应没有 target）：按本轮的 staged 兜底，那一行不能空着
+  assert.equal(JE.diffScopeText('', true), idx);
+  assert.equal(JE.diffScopeText(null, false), head);
+  // 后端哪天给个没见过的基准：照实说，不硬套 HEAD 那句话
+  assert.match(JE.diffScopeText('HEAD~1', false), /与 HEAD~1 比对/);
+});
+
+test('diffBytesText：面板上显示 diff 字节数；缺字段 / 负数说成 0（不编数）', function () {
+  assert.equal(JE.diffBytesText(1234), 'diff 1234 字节');
+  assert.equal(JE.diffBytesText(0), 'diff 0 字节');
+  assert.equal(JE.diffBytesText('500'), 'diff 500 字节', 'JSON 里给成字符串也得认');
+  assert.equal(JE.diffBytesText(-3), 'diff 0 字节');
+  assert.equal(JE.diffBytesText(undefined), 'diff 0 字节');
+  assert.equal(JE.diffBytesText(NaN), 'diff 0 字节');
+});
+
+test('diffErrText：400 那几种意思分开说，404 与带 category 各一句；不甩 JSON', function () {
+  assert.equal(JE.diffErrText(400, '当前稿件目录不是 Git 仓库', ''), '看不了 diff：当前稿件目录不是 Git 仓库');
+  assert.equal(JE.diffErrText(400, 'path escapes root', ''), '看不了 diff：这个路径落在稿件根目录之外');
+  assert.equal(JE.diffErrText(400, 'reserved path', ''), '看不了 diff：保留目录里的东西不给看 diff');
+  assert.equal(JE.diffErrText(400, 'missing ?path=', ''), '看不了 diff：没带上文件路径');
+  assert.equal(JE.diffErrText(404, 'manuscript not found', ''), '看不了 diff：服务器上找不到这个稿件文件');
+  assert.equal(JE.diffErrText(400, 'staged 只认 true / 1 / yes', ''), '看不了 diff：staged 只认 true / 1 / yes',
+    '认不出的 400 留着后端那句中文原话，至少不指错方向');
+  assert.equal(JE.diffErrText(500, 'fatal: bad revision', 'timeout'), '读取 diff 失败：fatal: bad revision（timeout）',
+    'git 出错带 category：分类也写出来，一行讲完');
+  assert.equal(JE.diffErrText(0, '', ''), '读取 diff 失败：HTTP ?', '连状态码都读不到也要留一句完整的话');
+  assert.equal(JE.diffErrText(undefined, undefined, undefined), '读取 diff 失败：HTTP ?');
+  assert.doesNotMatch(JE.diffErrText(400, 'reserved path', ''), /[{"]/, '响应体不该整段抬进界面');
 });

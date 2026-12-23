@@ -4,7 +4,7 @@
 // 零第三方依赖：只用 Node 内置模块 + Node >= 21 的内置 WebSocket，直接说 Chrome DevTools Protocol。
 // 流程：go build 出被测二进制 → 起 just-edit（临时稿件目录 + 空闲端口 + 开启登录的两个环境变量）
 // → 起 headless Chrome/Edge → 连 page target 的 CDP → 在「就绪」阶段走真实登录表单解锁界面
-// → 跑 20 个用例（每条独立 PASS/FAIL；其中一条会在中途把服务按原端口换口令重启）→ 收尾杀进程、删临时目录。
+// → 跑 23 个用例（每条独立 PASS/FAIL；其中一条会在中途把服务按原端口换口令重启）→ 收尾杀进程、删临时目录。
 //
 // 任何一条 FAIL 就退出码非 0。等待一律「轮询条件 + 超时」，超时给明确失败信息。
 
@@ -82,17 +82,26 @@ let serverStopping = false; // 用例 16 主动重启服务时，别把「进程
 
 // JS_COV_FLOORS：浏览器层的行覆盖率下限（口径与 jsunit/coverage.cjs 一致：只统计有内容的行）。
 // 本机实测（登录整链 + 凭据轮换 + 导出下载名两条退路 + Git 克隆菜单/失败回滚/克隆进度轮询 + 提交身份 +
-// 远端操作进度区与「服务器日志 / 诊断」面板 + frp 徽标的鉴权缺口警示（含详情弹窗），20 条）：
-//   app.js 81.62%、annotations.js 93.58%、markdown.js 97.66%。
-// 下限按「实测往下留 4~7 个点」取：app.js 64 → 70 → 72 → 76（这一轮加了远端操作的现场渲染、
-// op-status 轮询 / 收尾补读（含「停在第几步」）、以及诊断面板的三块（现场 / recent 表含最后一步 / 日志增量）
-// 与复选框暂停恢复、关窗停轮询，全都是以前点不到的路径；
+// 远端操作进度区与「服务器日志 / 诊断」面板 + frp 徽标的鉴权缺口警示（含详情弹窗）+
+// 稿件正文水位的三个出口 + 上传带水位（含弹窗三条说明行与两类 409）+ Git 单文件 diff 面板
+// （状态表、上色、转义、长行、复制、口径切换、未跟踪 / 读不到 / 没有差异），23 条）：
+//   app.js 86.83%、annotations.js 93.58%、markdown.js 97.85%。
+// 下限按「实测往下留 4~7 个点」取：app.js 64 → 70 → 72 → 76 → 80（这一轮新增的三条把以前点不到的
+// 一整片路径都点开了：saveFile 的水位分支 reportSaveFailure / openManuscriptConflict /
+// overwriteManuscript / reloadServerCopy，上传整块 openUpload / uploadWatermark /
+// syncUploadHashNote / 三条说明行与两类 409 的文案，以及 Git 状态表 + 整个 diff 面板
+// （gitStatusPanel / openFileDiff / showDiff / fail / 复制 / diffRowClass / buildDiffRows /
+// diffRowsHtml / diffScopeText / diffSummaryText / diffErrText）——app.js 从 73.71% 抬到 86.83%；
 // 下限跟着抬才有「用例被删就变红」的效力）；
 // annotations.js / markdown.js 维持 90 / 95（这两份的浏览器层没变化，抬太高会让 Linux CI / Edge 的抖动变红）。
-// app.js 剩下没被点到的路径主要是 提交/分支/上传/上一个下一个稿件 那几块（frp 详情面板本轮起被点开了）。
+// app.js 剩下没被点到的 294 行主要是：新建分支 / 切换分支 / 提交变更 / fetch / pull / push 那几个弹窗、
+// 上一个·下一个稿件（stepFile）、新建稿件的 prompt 路径、标注读取失败与标注保存失败那两个 catch、
+// 水位形状非法（400 invalid content hash）那两条、diff 的 binary / truncated / 未知 target / 复制失败退路，
+// 外加两处刻意留着的：attemptLogin 的网络异常 catch（要传输层失败才走得到）与
+// filenameFromDisposition 里「filename= 不带引号」那条正则（现代服务端不会这么发）。
 // 想抬数字就往 run.cjs 里加用例；确认是有意少点了哪块，就同步改这里并写清原因。
 const JS_COV_FLOORS = {
-  'app.js': 76,
+  'app.js': 80,
   'annotations.js': 90,
   'markdown.js': 95
 };
@@ -122,6 +131,18 @@ function assertNear(actual, expected, tol, msg) {
 function clip(s, n) {
   s = String(s == null ? '' : s);
   return s.length > (n || 120) ? s.slice(0, n || 120) + '…' : s;
+}
+// assertSameText：两段长文字（稿件正文 / 盘上字节）不等时，失败信息给出**从第几个字符起**不同，
+// 光把两份几千字的正文整份打出来既看不清、也会被上层的 clip 截掉，等于没给信息。
+function assertSameText(actual, expected, msg) {
+  const a = String(actual == null ? '' : actual);
+  const b = String(expected == null ? '' : expected);
+  if (a === b) return;
+  let i = 0;
+  while (i < a.length && i < b.length && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+  const around = function (s) { return JSON.stringify(s.slice(Math.max(0, i - 50), i + 50)); };
+  throw new Error(msg + ' —— 两段文字长度 ' + a.length + ' vs ' + b.length + '，从第 ' + i + ' 个字符起不同：' +
+    '实际 …' + around(a) + '… ／ 期望 …' + around(b) + '…');
 }
 
 // ---------------- 页内执行 ----------------
@@ -342,6 +363,22 @@ function takeDownloadEvents(sinceIndex) {
   return downloadEvents.slice(sinceIndex);
 }
 
+// Browser.downloadWillBegin 是从 browser 端点异步推过来的，可能比页内那句 setStatus 晚到几十到几百毫秒
+// （用例 13 就出现过「状态栏已经写出下载名、事件还没来」的偶发红）。先等它推过来再判条数与文件名，
+// 判定本身（恰好一次、名字、blob: URL、落盘内容）一点没放松。
+async function waitDownloadBegin(sinceIndex, timeoutMs, label) {
+  const limit = timeoutMs || 10000;
+  const deadline = Date.now() + limit;
+  let begun = [];
+  while (Date.now() < deadline) {
+    begun = takeDownloadEvents(sinceIndex).filter(function (e) { return e.kind === 'begin'; });
+    if (begun.length) return begun;
+    await sleep(80);
+  }
+  throw new Error('等 Browser.downloadWillBegin 超时（' + limit + 'ms）：' + (label || '') +
+    ' —— 这一段里的下载事件 ' + clip(fmt(takeDownloadEvents(sinceIndex)), 300));
+}
+
 // ---------------- 页内请求头的观察（Network 域，只读不拦） ----------------
 // 服务端现在只对「导航请求」发 WWW-Authenticate（auth.go wantsLoginChallenge），
 // 页内 fetch 的 401 能正常回到 JS，所以以前那套「Request 阶段截获 + Node 重放 + fulfillRequest」
@@ -382,13 +419,31 @@ function netRequests(url) {
 function netRequestsLike(sub) {
   return netReq.filter(function (x) { return String(x.url).indexOf(sub) >= 0; });
 }
+// 等观察到的请求都带上状态码再判：Network.responseReceived 回填 status 会比页内那句 setStatus 慢上
+// 几十毫秒，「这一轮发了几条、各回什么」这种断言要是抢在那之前读，就会看到 status:0（用例 21 红过一次）。
+async function waitNetSettled(sub, minCount, timeoutMs) {
+  const limit = timeoutMs || 8000;
+  const deadline = Date.now() + limit;
+  let list = [];
+  while (Date.now() < deadline) {
+    list = netRequestsLike(sub);
+    if (list.length >= (minCount || 1) && list.every(function (r) { return r.status !== 0; })) return list;
+    await sleep(100);
+  }
+  throw new Error('等 Network 观察里「' + sub + '」的状态码回填超时（' + limit + 'ms，至少 ' + (minCount || 1) +
+    ' 条）：' + clip(fmt(list), 300));
+}
 
 // 页内 fetch 读标注（同源，走真实接口；凭据由 installFetchAuthWrapper 装的包装器补上）
+// 顺手把非 200 的响应体带回来：标注接口偶尔回 500（errAnnUnreadable + 具体原因），
+// 只断状态码的话下一次红还是查不到为什么。
 async function fetchAnnotations(relPath) {
   return js(
     "const r = await fetch('/api/annotations?path=' + encodeURIComponent(" + JSON.stringify(relPath) + "));" +
-    "const d = await r.json();" +
-    "return { status: r.status, savedAt: d.savedAt, annotations: d.annotations };"
+    "const t = await r.text();" +
+    "let d = {}; try { d = JSON.parse(t); } catch (e) { /* 非 JSON 的响应走 body 那份 */ }" +
+    "return { status: r.status, savedAt: d.savedAt, annotations: d.annotations," +
+    " body: r.status === 200 ? '' : t.slice(0, 300) };"
   );
 }
 
@@ -1148,7 +1203,7 @@ testCase(8, '标记解决与删除：卡片状态变化，删除后卡片/span/�
   const gone = await waitServerAnnotations('ch01.md', function (d) {
     return (d.annotations || []).length === 0;
   }, 8000, '服务端标注清空');
-  assertEq(gone.status, 200, 'GET /api/annotations 状态码不对');
+  assertEq(gone.status, 200, 'GET /api/annotations 状态码不对（服务端响应体：' + clip(gone.body, 300) + '）');
   const snap = await cardSnapshot();
   assertEq(snap.barShown, false, '删除标注不该弹出标注条');
 });
@@ -1508,7 +1563,7 @@ testCase(13, '导出：接口 200 + 下载头正确；点真实按钮走 Blob �
       await js('document.querySelector(' + JSON.stringify(c.btn) + ').click(); return true;');
       const st2 = await waitStatusEntry('已导出 ', 8000, c.btn + '（' + c.doc + '）点完之后');
       assertEq(st2, '已导出 ' + c.real, c.btn + ' 导出 ' + c.doc + ' 之后状态栏里的下载名不对');
-      const begun = takeDownloadEvents(evFrom).filter(function (e) { return e.kind === 'begin'; });
+      const begun = await waitDownloadBegin(evFrom, 12000, c.btn + ' 导出 ' + c.doc);
       assert(begun.length === 1, c.btn + ' 导出 ' + c.doc + ' 应当只产生一次下载，实际 ' + begun.length);
       assertEq(begun[0].name, c.real, c.doc + ' 在浏览器里最终的下载名（downloadWillBegin.suggestedFilename）不对');
       assert(/^blob:/.test(begun[0].url), c.doc + ' 的下载 URL 不是 blob:：' + begun[0].url);
@@ -1583,7 +1638,7 @@ testCase(13, '导出：接口 200 + 下载头正确；点真实按钮走 Blob �
         assertEq(rewritten, 1, '导出响应（mode=' + mode + '）没有被截到并改写响应头：rewritten=' + rewritten);
         const stx = await waitStatusEntry('已导出 ', 8000, '改写响应头（' + mode + '）之后的下载名');
         assertEq(stx, '已导出 ' + expectName, 'mode=' + mode + ' 时前端取到的下载名不对');
-        const evx = takeDownloadEvents(evFrom).filter(function (e) { return e.kind === 'begin'; });
+        const evx = await waitDownloadBegin(evFrom, 12000, 'mode=' + mode + ' 的导出');
         assertEq(evx.length, 1, 'mode=' + mode + ' 的导出应当只产生一次下载，实际 ' + evx.length);
         assertEq(evx[0].name, expectName, 'mode=' + mode + ' 时浏览器里的下载名不对');
         const fx = await waitDownloadFile(expectName, 20000, beforeFiles);
@@ -2262,6 +2317,156 @@ async function switchTheme(mode) {
   );
 }
 
+// ---------------- 用例 21 / 22 / 23 的现成工具 ----------------
+// 「别处改过稿件」最真实的模拟就是绕过接口直接改盘上的文件（Obsidian 干的正是这件事）。
+// 断言那头也一样：结果对不对，看的是盘上那一份字节，不是接口回没回 200。
+function docAbs(rel) { return path.join(docsDir, String(rel).split('/').join(path.sep)); }
+function readDocFile(rel) { return fs.readFileSync(docAbs(rel), 'utf8'); }
+function writeDocFile(rel, text) { fs.writeFileSync(docAbs(rel), text, 'utf8'); return text; }
+
+// 页内改 #source 的正文：走真实 input 事件，markDirty 才会把标题栏打成「path *」。
+// 内容在 Node 侧算好再整份塞进去，盘上比对时拿同一个字符串比，不靠「大概包含」。
+async function setSourceText(text) {
+  const got = await js(
+    "const ta = document.querySelector('#source');" +
+    "ta.value = " + JSON.stringify(text) + ";" +
+    "ta.dispatchEvent(new Event('input', { bubbles: true }));" +
+    "return ta.value;"
+  );
+  assertEq(got, text, '页内 #source 没吃下这段正文');
+  return got;
+}
+
+// loadDocAndWait：走真实「下拉 + 加载」按钮，并且等 loadFile 真的走到底。
+// 为什么不能只信现成的 loadDocViaUI：它等的是 #docTitle 变成目标路径，而 loadFile 在**中段**
+// 就把 title 写上了（正文与标注还在路上）。如果当前显示的本来就是同一篇稿件，那条等待会当场返回，
+// 于是接下来写进 #source 的正文会被还没结束的 loadFile 顶回去（用例 21 第一次就是这么红的）。
+// 真正的收尾标志是 loadFile 最后那次 setStatus：「已加载 N 条标注」。
+async function loadDocAndWait(rel, timeoutMs) {
+  await startStatusRecorder();
+  await loadDocViaUI(rel);
+  await waitStatusMatch(/^已加载 \d+ 条标注$/, timeoutMs || 12000,
+    'loadFile 走完一遍（状态栏出现「已加载 N 条标注」）');
+}
+
+// 在状态栏变更记录里等一条**匹配正则**的文案（用例 21/22/23 的「已覆盖保存 N 字节」这类
+// 带数字的文案没法前缀匹配；setStatus 又会被后面几次调用顶掉，只能看记录）。
+async function waitStatusMatch(re, timeoutMs, label) {
+  const limit = timeoutMs || 8000;
+  const deadline = Date.now() + limit;
+  let last = null;
+  while (Date.now() < deadline) {
+    last = await statusLog();
+    const hit = (last || []).filter(function (s) { return re.test(String(s)); });
+    if (hit.length) return hit[hit.length - 1];
+    await sleep(100);
+  }
+  throw new Error('等待状态栏匹配 ' + re + ' 超时（' + limit + 'ms）：' + (label || '') +
+    ' —— 实际变更记录 ' + clip(fmt(last), 400));
+}
+
+// 读弹窗上几处可见文案（标题 / 主按钮 / 取消 / 正文里的按钮 / 正文说明）。
+async function modalTexts(extraSelectors) {
+  const wanted = extraSelectors || {};
+  const lines = [
+    'const root = document.querySelector("#modalRoot");',
+    'if (!root || !root.querySelector(".modal")) return null;',
+    'const q = function (sel) { const el = root.querySelector(sel); return el ? el.textContent.trim() : null; };',
+    'const out = {',
+    '  head: q(".modal-head span"),',
+    '  ok: q(".modal-ok"),',
+    '  cancel: q(".modal-cancel"),',
+    '  body: q(".modal-body").replace(/\\s+/g, " "),',
+    '  modalClass: root.querySelector(".modal").className',
+    '};'
+  ];
+  for (const key of Object.keys(wanted)) {
+    lines.push('out[' + JSON.stringify(key) + '] = q(' + JSON.stringify(wanted[key]) + ');');
+  }
+  lines.push('return out;');
+  return js(lines.join(' '));
+}
+
+// 给 <input type=file> 塞一个磁盘上的真文件（CDP 的 DOM.setFileInputFiles）。
+// 这是「用户在文件选择框里挑了这份文件」唯一的非骗人做法：文件内容真从盘上读进来，
+// 上传请求的 multipart 也就是真的。顺手补一次 change（CDP 不保证派发），
+// 前端的联动说明行（#upHash）就是挂在 change 上的。
+async function setFileInput(selector, absPaths) {
+  await page.send('DOM.enable');
+  const doc = await page.send('DOM.getDocument', { depth: -1 });
+  const q = await page.send('DOM.querySelector', {
+    nodeId: (doc.root && doc.root.nodeId) || 1, selector: selector
+  });
+  if (!q || !q.nodeId) throw new Error('DOM.querySelector 找不到 ' + selector + '（弹窗没打开？）');
+  await page.send('DOM.setFileInputFiles', { nodeId: q.nodeId, files: absPaths });
+  const probe = await js(
+    'const f = document.querySelector(' + JSON.stringify(selector) + ');' +
+    "f.dispatchEvent(new Event('change', { bubbles: true }));" +
+    'return { n: f.files.length, name: f.files[0] ? f.files[0].name : "", size: f.files[0] ? f.files[0].size : -1 };'
+  );
+  assertEq(probe.n, absPaths.length, selector + ' 上没有收到文件（DOM.setFileInputFiles 没生效？）');
+  return probe;
+}
+
+// 剪贴板授权：复制 diff 走 navigator.clipboard.writeText，无头浏览器默认不给 permission。
+// grant 不接受这两个权限名时不判死，记进观察记录（那时前端会退到 execCommand 那条路）。
+async function grantClipboard() {
+  if (!browser) {
+    observations.push('没有 browser 端点，跳过剪贴板授权');
+    return false;
+  }
+  try {
+    await browser.send('Browser.grantPermissions', {
+      origin: 'http://127.0.0.1:' + appPort,
+      permissions: ['clipboard-read', 'clipboard-write']
+    });
+    return true;
+  } catch (e) {
+    observations.push('Browser.grantPermissions 不接受剪贴板权限（复制 diff 走前端退路）：' + e.message);
+    return false;
+  }
+}
+
+// 真实鼠标点一下（Input.dispatchMouseEvent）：给需要「用户激活」的动作用（写剪贴板）。
+async function trustedClick(selector) {
+  const box = await js(
+    'const el = document.querySelector(' + JSON.stringify(selector) + ');' +
+    'if (!el) throw new Error(' + JSON.stringify('没有元素 ' + selector) + ');' +
+    'el.scrollIntoView({ block: "center", inline: "center" });' +
+    'const r = el.getBoundingClientRect();' +
+    'return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2),' +
+    ' w: Math.round(r.width), h: Math.round(r.height) };'
+  );
+  assert(box.w > 0 && box.h > 0, selector + ' 在屏幕上没有尺寸：' + fmt(box));
+  await page.send('Input.dispatchMouseEvent', {
+    type: 'mousePressed', x: box.x, y: box.y, button: 'left', buttons: 1, clickCount: 1
+  });
+  await page.send('Input.dispatchMouseEvent', {
+    type: 'mouseReleased', x: box.x, y: box.y, button: 'left', buttons: 1, clickCount: 1
+  });
+  return box;
+}
+
+// 页内现算「某元素的文字色 vs 底色」的 WCAG 对比度（与用例 19 那套同一算法）。
+async function contrastOf(selector) {
+  const body = [
+    'const el = document.querySelector(' + JSON.stringify(selector) + ');',
+    'if (!el) return null;',
+    'const cs = getComputedStyle(el);',
+    'const lum = function (c) {',
+    '  const m = /rgba?\\(([^)]+)\\)/.exec(String(c));',
+    '  if (!m) return null;',
+    '  const p = m[1].split(/[ ,]+/).map(function (x) { return parseFloat(x); });',
+    '  const lin = p.slice(0, 3).map(function (v) { v = v / 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); });',
+    '  return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];',
+    '};',
+    'const lt = lum(cs.color), lb = lum(cs.backgroundColor);',
+    'return { color: cs.color, bg: cs.backgroundColor,',
+    '  contrast: (lt === null || lb === null) ? -1 : Number(((Math.max(lt, lb) + 0.05) / (Math.min(lt, lb) + 0.05)).toFixed(2)) };'
+  ].join(' ');
+  return js(body);
+}
+
 testCase(19, 'frp 徽标的鉴权缺口警示：隧道已连 + 未启用登录 → 顶栏出现「/api/* 任何人可读可写」警示态（深浅主题都可读、点进去有修法），登录恢复后自动收起', async function () {
   const before = await frpBadgeState();
   assert(before, '#frpStatus 不存在（index.html 顶栏被改了？）');
@@ -2366,6 +2571,592 @@ testCase(20, '全程零 console 错误 / 零未捕获异常', async function () 
   const logs = problems.filter(function (p) { return p.kind !== 'exception'; });
   assertEq(logs.length, 0, 'console error/warning 不为 0：' + clip(fmt(logs), 600));
   assertEq(bad.length, 0, '未捕获异常不为 0：' + clip(fmt(bad), 600));
+});
+
+// ---------------- 用例 21：稿件正文的并发水位（乐观锁） ----------------
+// 被测事实：GET /api/file 带 X-Content-Hash，app.js 把它记成 state.contentHash；
+// 保存经 If-Content-Hash 回带，对不上服务端 409（不写盘），前端把这一类 409 翻成
+// 「稿件在别处被改过，已阻止覆盖」+ 一个三个出口的确认框。
+// 每条断言都落在用户看得见 / 摸得着的东西上：状态栏文案、弹窗文案、盘上那一份字节、标题栏的星号。
+testCase(21, '稿件正文水位：外面改过就 409 拦住（不写盘、三个出口各有结果），水位从保存响应里刷新且不回头 GET', async function () {
+  const DOC = 'ch01.md';
+  await loadDocAndWait(DOC);
+  const loaded = readDocFile(DOC);
+  assert(loaded.length > 200, '夹具正文太短，比不出「谁把谁盖了」：' + loaded.length);
+  const localA = loaded + '\n\n## 编辑器里这一笔 e21-local-A\n\n这一段绝不该被写进盘上。\n';
+  const externalA = loaded + '\n\n## 外面改的这一笔 e21-external-A\n\n这一段是「Obsidian」写的。\n';
+
+  // ---- 1) 本地改一笔 → Node 侧直接改盘（= 别处改过）→ 页内点保存：被拦下，且一个字没写 ----
+  await setSourceText(localA);
+  await jsWait(
+    "return document.querySelector('#docTitle').textContent.trim() === " + JSON.stringify(DOC + ' *') + ';',
+    4000, '改动后 #docTitle 带上未保存星号'
+  );
+  writeDocFile(DOC, externalA);
+
+  await startStatusRecorder();
+  await js("document.querySelector('#btnSave').click(); return true;");
+  const blocked = await waitStatusMatch(/^稿件在别处被改过，已阻止覆盖$/, 10000, '点保存之后状态栏该说明被水位拦下');
+  assertEq(await js("return document.querySelector('#status').textContent.trim();"), blocked,
+    '状态栏最后停着的不是那句水位提示');
+  await jsWait("return !!document.querySelector('#modalRoot .modal');", 6000, '稿件冲突确认框出现');
+  const dlg = await modalTexts({ overwrite: '#mcOverwrite' });
+  assert(dlg, '状态栏已经说了被拦下，弹窗却不在：#modalRoot 里没有任何 .modal');
+  assertEq(dlg.head, '稿件在别处被改过', '确认框标题不对');
+  assertEq(dlg.ok, '载入服务器版本', '确认框主按钮（默认那一个）文案不对');
+  assertEq(dlg.cancel, '取消', '确认框「取消」文案不对');
+  assertEq(dlg.overwrite, '仍要覆盖（顶掉服务器那版）', '正文里那颗「仍要覆盖」文案不对');
+  assert(dlg.body.indexOf('没有写盘') >= 0, '确认框正文该明说这次没写盘：' + clip(dlg.body, 300));
+  assertSameText(readDocFile(DOC), externalA, '被 409 拦下的保存动了盘：盘上应还是外面写的那一份');
+  // 撞车本身也不该碰编辑器：先把内容拍下来，等点完「取消」再比一次，
+  // 才知道「内容变了」到底发生在 409 那一刻还是发生在关掉弹窗那一步。
+  const atConflict = await js(
+    "return { source: document.querySelector('#source').value," +
+    " title: document.querySelector('#docTitle').textContent.trim() };"
+  );
+  assertSameText(atConflict.source, localA, '409 那一刻编辑器内容就该原样留着');
+  assertEq(atConflict.title, DOC + ' *', '409 那一刻标题栏仍应带着未保存星号');
+
+  // ---- 2) 取消：编辑器内容一字不动，标题上那颗 * 也还在（= 仍是未保存） ----
+  await js("document.querySelector('#modalRoot .modal-cancel').click(); return true;");
+  await jsWait("return document.querySelector('#modalRoot').innerHTML === '';", 4000, '点「取消」之后弹窗整块清空');
+  const kept = await js(
+    "return { source: document.querySelector('#source').value," +
+    " title: document.querySelector('#docTitle').textContent.trim() };"
+  );
+  assertSameText(kept.source, localA, '「取消」之后编辑器里的内容不该被动');
+  assertEq(kept.title, DOC + ' *', '「取消」之后标题栏仍应带着未保存星号');
+  assertSameText(readDocFile(DOC), externalA, '「取消」这一路不该写盘');
+
+  // ---- 3) 仍要覆盖：不带水位重发一次，盘上换成编辑器那一份，星号收回 ----
+  await js("document.querySelector('#btnSave').click(); return true;"); // 本地水位还是过期那份 → 再次 409
+  await jsWait("return !!document.querySelector('#mcOverwrite');", 8000, '第二次 409 的确认框（带「仍要覆盖」）');
+  await startStatusRecorder();
+  await js("document.querySelector('#mcOverwrite').click(); return true;");
+  const overwritten = await waitStatusMatch(/^已覆盖保存 \d+ 字节$/, 12000, '「仍要覆盖」之后的状态栏');
+  assertSameText(readDocFile(DOC), localA, '「仍要覆盖」之后盘上该换成编辑器里那一份');
+  await jsWait(
+    "return document.querySelector('#docTitle').textContent.trim() === " + JSON.stringify(DOC) + ';',
+    6000, '覆盖保存之后标题栏不该再带星号'
+  );
+  const afterOver = await js("return document.querySelector('#status').textContent.trim();");
+  assertEq(afterOver, overwritten, '覆盖保存之后，状态栏最后停着的文案该还是那句「已覆盖保存 …」');
+
+  // ---- 4) 载入服务器版本：先 confirm；这次点「取消」→ 本地改动保住、盘上不动 ----
+  const localB = localA + '\n\n## 编辑器里又写了一笔 e21-local-B\n';
+  const externalB = localA + '\n\n## 外面又改的一笔 e21-external-B\n';
+  await setSourceText(localB);
+  await jsWait(
+    "return document.querySelector('#docTitle').textContent.trim() === " + JSON.stringify(DOC + ' *') + ';',
+    4000, '改动后 #docTitle 带上未保存星号'
+  );
+  writeDocFile(DOC, externalB);
+  await js("document.querySelector('#btnSave').click(); return true;");
+  await jsWait("return !!document.querySelector('#mcOverwrite');", 8000, '第三次 409 的确认框');
+  // 走 confirm 这条路的前提是「编辑器里确实有未保存改动」：先钉住那颗星号还在，
+  // 再钉住原生 confirm 真的弹出来了（弹没弹，Node 侧从 Page.javascriptDialogOpening 记账里看得见）。
+  const tBeforeOk = await js("return document.querySelector('#docTitle').textContent.trim();");
+  assertEq(tBeforeOk, DOC + ' *', '点「载入服务器版本」之前标题栏该还带着未保存星号（没有星号就不会弹 confirm）');
+  const dialogsBefore = dialogLog.length;
+  planDialog({ accept: false }); // 原生 confirm：未保存改动会被丢掉 → 这一轮选「取消」
+  await startStatusRecorder();
+  await js("document.querySelector('#modalRoot .modal-ok').click(); return true;");
+  const dialogDeadline = Date.now() + 8000;
+  while (dialogLog.length === dialogsBefore && Date.now() < dialogDeadline) await sleep(100);
+  assert(dialogLog.length > dialogsBefore,
+    '点「载入服务器版本」时该弹一次原生 confirm「编辑器里有未保存的改动，载入服务器版本会丢掉它们，继续？」，' +
+    '但整个跑到现在没看到新的原生对话框；最后一次记录 ' + clip(fmt(dialogLog.slice(-2)), 300));
+  const kept2 = await waitStatusMatch(/^已保留本地未保存的改动/, 10000, 'confirm 里选「取消」之后状态栏该说没丢');
+  assertEq(kept2, '已保留本地未保存的改动（' + DOC + '）', 'confirm 取消后的状态栏文案不对');
+  const kept3 = await js(
+    "return { source: document.querySelector('#source').value," +
+    " title: document.querySelector('#docTitle').textContent.trim() };"
+  );
+  assertSameText(kept3.source, localB, 'confirm 里选「取消」之后编辑器内容不该被服务器版本顶掉');
+  assertEq(kept3.title, DOC + ' *', 'confirm 里选「取消」之后仍应带着未保存星号');
+  assertSameText(readDocFile(DOC), externalB, 'confirm 里选「取消」既不该写盘也不该改盘');
+
+  // ---- 4b) 同一处再撞一次，这次 confirm 选「继续」→ 编辑器换成服务器那版 ----
+  await js("document.querySelector('#btnSave').click(); return true;");
+  await jsWait("return !!document.querySelector('#mcOverwrite');", 8000, '第四次 409 的确认框');
+  const tBeforeOk2 = await js("return document.querySelector('#docTitle').textContent.trim();");
+  assertEq(tBeforeOk2, DOC + ' *', 'confirm 选「取消」之后本地改动仍在，标题上的星号不该收');
+  const dialogsBefore2 = dialogLog.length;
+  planDialog({ accept: true });
+  await startStatusRecorder();
+  await js("document.querySelector('#modalRoot .modal-ok').click(); return true;");
+  const dialogDeadline2 = Date.now() + 8000;
+  while (dialogLog.length === dialogsBefore2 && Date.now() < dialogDeadline2) await sleep(100);
+  assert(dialogLog.length > dialogsBefore2, '这一轮同样该先问一句 confirm（编辑器里还是有未保存改动）');
+  await jsWait(
+    "return document.querySelector('#source').value === " + JSON.stringify(externalB) + ';',
+    12000, '编辑器内容换成服务器那一份'
+  );
+  const reloaded = await waitStatusMatch(/^已加载 \d+ 条标注$/, 12000, '载入服务器版本之后状态栏');
+  await jsWait(
+    "return document.querySelector('#docTitle').textContent.trim() === " + JSON.stringify(DOC) + ';',
+    6000, '载入服务器版本之后不该再带未保存星号'
+  );
+  assertSameText(readDocFile(DOC), externalB, '「载入服务器版本」只是读，不该动盘');
+
+  // ---- 5) 水位是从保存响应里的 contentHash 刷新的：连点两次保存，第二次不该 409，
+  //        而且这一整轮一次 GET /api/file 都不许多发 ----
+  await startRequestHeaderProbe();
+  await startStatusRecorder();
+  const localC = externalB + '\n\n## 存一次 e21-save-C\n';
+  const localD = localC + '\n\n## 再存一次 e21-save-D\n';
+  await setSourceText(localC);
+  await js("document.querySelector('#btnSave').click(); return true;");
+  const saved1 = await waitStatusMatch(/^已保存 \d+ 字节$/, 12000, '第一次保存');
+  await startStatusRecorder(); // 各清一次：否则第二次会在同一条记录里撞上第一次那句「已保存 …」
+  await setSourceText(localD);
+  await js("document.querySelector('#btnSave').click(); return true;");
+  const saved2 = await waitStatusMatch(/^已保存 \d+ 字节$/, 12000, '第二次保存（水位该从上一次响应里刷新，不该再撞 409）');
+  assertEq(await js("return document.querySelector('#modalRoot').innerHTML;"), '',
+    '第二次保存不该再弹冲突确认框（水位没从响应里刷新？）');
+  await waitNetSettled('/api/file?path=' + DOC, 2, 10000);
+  const fileReqs = netRequestsLike('/api/file?path=' + DOC);
+  const gets = fileReqs.filter(function (r) { return r.method === 'GET'; });
+  const posts = fileReqs.filter(function (r) { return r.method === 'POST'; });
+  assertEq(gets.length, 0, '保存之后不该为了拿水位回头 GET /api/file：' + fmt(gets.map(function (r) { return r.url; })));
+  assertEq(posts.length, 2, '这两次保存应各发一条 POST /api/file：' + fmt(posts.map(function (r) { return r.status; })));
+  assert(posts.every(function (r) { return r.status === 200; }), '两条保存请求里出现了非 200：' + fmt(posts));
+  assertSameText(readDocFile(DOC), localD, '第二次保存没把编辑器内容写进盘上');
+  await stopRequestHeaderProbe();
+
+  observations.push('稿件正文水位跑通：外部改盘后点保存 →「' + blocked + '」+ 确认框三个出口（' +
+    dlg.ok + ' / ' + dlg.overwrite + ' / ' + dlg.cancel + '），被拦下的两次一个字没写进盘上；' +
+    '「仍要覆盖」→「' + overwritten + '」且盘上换成编辑器那份；confirm 选「取消」→「' + kept2 + '」（本地那份还在、星号还在），' +
+    '选「继续」→ 编辑器换成服务器那份 +「' + reloaded + '」；两次连点保存 →「' + saved1 + '」「' + saved2 +
+    '」，这一轮 GET /api/file ' + gets.length + ' 次、POST ' + posts.length + ' 次');
+});
+
+// ---------------- 用例 22：上传带水位 ----------------
+// 被测事实：上传弹窗在「勾了覆盖 + 目标就是当前打开的稿件 + 本地记到了水位」三条同时成立时
+// 带上 ifContentHash；服务端两类 409（没勾覆盖 / 水位过期）在前端必须是两句不同的话。
+testCase(22, '上传带水位：说明行跟着目标走；水位过期就拦住不覆盖、没勾覆盖是另一句；上传成功后保存不再 409', async function () {
+  const DOC = 'ch01.md';
+  const NOTE_NO_OVERWRITE = '没勾「覆盖」：目标位置上已有同名文件时服务器会拒绝这次上传，不会动它。';
+  const NOTE_WATERMARK = '目标是当前打开的稿件，会带上它的内容水位：服务器上的正文已经变过时，这次上传会被拦下，不会覆盖。';
+  const NOTE_OTHER_TARGET = '不是当前打开的那篇稿件';
+
+  await loadDocAndWait(DOC);
+  const diskAtOpen = readDocFile(DOC);
+
+  // 上传源文件放在稿件根目录之外（tmpRoot 下），免得 /api/files 里冒出一份不该有的稿件。
+  const srcDir = path.join(tmpRoot, 'upload-src');
+  fs.mkdirSync(srcDir, { recursive: true });
+  const srcFile = path.join(srcDir, DOC); // 与当前打开的稿件同名
+  const UP = '# 上传进来的那一份 e22\n\n这份正文由端到端测试通过 #upFile 挑进来，内容与盘上那一份一眼不同，好看出谁赢了。\n';
+  fs.writeFileSync(srcFile, UP, 'utf8');
+  const OTHER_NAME = 'zz-e22-other-name.md'; // 与当前稿件不同名的一份（只用来验说明行，从不上传）
+  const srcFileOther = path.join(srcDir, OTHER_NAME);
+  fs.writeFileSync(srcFileOther, '# 另一份稿件 e22\n\n这份只是拿来验「目标不是当前稿件」那一句说明，不会真上传上去。\n', 'utf8');
+
+  const openUploadModal = async function (stepLabel) {
+    await js("document.querySelector('#ddFile').click();" +
+      "document.querySelector('#ddFileMenu button[data-act=\"upload\"]').click(); return true;");
+    await jsWait(
+      "return !!document.querySelector('#upFile') && !!document.querySelector('#upOver') &&" +
+      " !!document.querySelector('#upHash') && !!document.querySelector('#upMsg');",
+      6000, stepLabel + '：上传弹窗四件套齐全（#upFile / #upOver / #upHash / #upMsg）'
+    );
+  };
+  const setField = async function (sel, value) {
+    await js('const el = document.querySelector(' + JSON.stringify(sel) + ');' +
+      'el.value = ' + JSON.stringify(value) + ';' +
+      "el.dispatchEvent(new Event('input', { bubbles: true }));" +
+      "el.dispatchEvent(new Event('change', { bubbles: true })); return el.value;");
+  };
+  const setChecked = async function (sel, on) {
+    await js('const el = document.querySelector(' + JSON.stringify(sel) + ');' +
+      'el.checked = ' + (on ? 'true' : 'false') + ';' +
+      "el.dispatchEvent(new Event('change', { bubbles: true })); return el.checked;");
+  };
+  const noteText = async function () {
+    return js("return document.querySelector('#upHash').textContent.trim();");
+  };
+
+  // ---- 1) 说明行：算不出目标时不说话；挑了文件就必须说话，且与发请求那一路同一个 target ----
+  // 弹窗刚开、什么也没挑、「目标子目录 / 另存文件名」都留空 → 目标算不出来，说明行就该空着
+  // （不许瞎猜一个目标吓唬用户）。
+  await openUploadModal('第一次打开');
+  const picked0 = await js(
+    "return { over: document.querySelector('#upOver').checked, rename: document.querySelector('#upRename').value," +
+    " dir: document.querySelector('#upDir').value, files: document.querySelector('#upFile').files.length };"
+  );
+  assertEq(picked0.over, false, '「同名文件存在时覆盖」默认不该勾着');
+  assertEq(picked0.files, 0, '弹窗刚开时文件框该是空的');
+  assertEq(await noteText(), '', '什么都没挑、两个字段也留空时，说明行不该瞎说话');
+
+  // 自然形状（这才是用户实际会走的那条路）：只挑一份与当前稿件同名的文件，
+  // 「目标子目录 / 另存文件名」一概留空。以前这一路说明行是空的（syncUploadHashNote 拿空串算目标），
+  // 现在钉住：说明行必须说话，并且说的就是发请求那一路真正会用的那个目标。
+  const f = await setFileInput('#upFile', [srcFile]);
+  assertEq(f.name, DOC, 'DOM.setFileInputFiles 挑进来的文件名不对：' + fmt(f));
+  assert(f.size > 20, '挑进来的文件太小：' + fmt(f));
+  const blankFields = await js(
+    "return { rename: document.querySelector('#upRename').value, dir: document.querySelector('#upDir').value };"
+  );
+  assertEq(blankFields.rename + '|' + blankFields.dir, '|', '这一段钉的就是「两个字段都留空」的自然形状');
+  const noteBlank = await noteText();
+  assert(noteBlank !== '', '只挑了同名文件、两个字段留空时说明行必须说话：' + fmt(noteBlank));
+  assertEq(noteBlank, NOTE_NO_OVERWRITE, '同一形状下没勾覆盖，说明行该是「服务器会拒绝这次上传」那句');
+  await setChecked('#upOver', true);
+  assertEq(await noteText(), NOTE_WATERMARK, '同一形状下勾上覆盖，说明行该换成「会带上它的内容水位」那句');
+
+  // 换成一份与当前稿件**不同名**的文件（两个字段照旧留空）→ 说明行必须点名那个新目标
+  const fOther = await setFileInput('#upFile', [srcFileOther]);
+  assertEq(fOther.name, OTHER_NAME, '挑第二份（不同名的）文件失败：' + fmt(fOther));
+  const noteOther = await noteText();
+  assertEq(noteOther, '目标是 ' + OTHER_NAME + '：它不是当前打开的那篇稿件，本地没有它的内容水位，' +
+    '这次覆盖会直接写（不带比对）。', '目标是别的稿件时说明行不对：' + fmt(noteOther));
+  assert(noteOther.indexOf(NOTE_OTHER_TARGET) >= 0, '说明行里要有「不是当前打开的那篇稿件」这句实话：' + fmt(noteOther));
+  await setChecked('#upOver', false);
+  assertEq(await noteText(), NOTE_NO_OVERWRITE, '同一个目标下把覆盖取消掉，说明行必须换成另一句（两种 409 才不会被互相接管）');
+  await setChecked('#upOver', true);
+
+  // 「另存文件名」填了就赢过挑中的文件名（发请求那一路也是 rename || 文件名 这个口径）
+  await setField('#upRename', 'zz-e22-renamed.md');
+  const noteRenamed = await noteText();
+  assert(noteRenamed.indexOf('zz-e22-renamed.md') >= 0,
+    '填了「另存文件名」之后说明行要点名那个改名后的目标：' + fmt(noteRenamed));
+  assert(noteRenamed.indexOf(OTHER_NAME) < 0, '改名赢过挑中的文件名，别把两个名字混在一句里：' + fmt(noteRenamed));
+  await setField('#upRename', ''); // 清空，回到自然形状
+  await setFileInput('#upFile', [srcFile]); // 换回同名那份（后面几步都在它上面跑）
+  assertEq(await noteText(), NOTE_WATERMARK, '换回同名文件、两个字段留空之后，说明行该仍是水位那句');
+
+  // ---- 2) 外面先把盘改掉（本地水位过期）→ 上传被拦下，且不动盘 ----
+  const external = diskAtOpen + '\n\n外面在 Obsidian 里补的一笔 e22-external\n';
+  writeDocFile(DOC, external);
+  await startRequestHeaderProbe();
+  await startStatusRecorder();
+  await js("document.querySelector('#modalRoot .modal-ok').click(); return true;");
+  const upBlocked = await waitStatusMatch(/^稿件在别处被改过，已阻止覆盖$/, 12000, '上传撞水位之后的状态栏');
+  const upMsg1 = await js("return document.querySelector('#upMsg').textContent;");
+  assert(upMsg1.indexOf('已阻止覆盖：') === 0, '#upMsg 该以「已阻止覆盖：」开头：' + clip(upMsg1, 300));
+  assert(upMsg1.indexOf(DOC) >= 0, '#upMsg 里该点名是哪个文件被拦下：' + clip(upMsg1, 300));
+  assert(upMsg1.indexOf('先在左侧加载它') >= 0, '#upMsg 里该给下一步：' + clip(upMsg1, 300));
+  assertEq(await js("return !!document.querySelector('#upMsg');"), true, '上传被拦下时弹窗不该自己关掉');
+  assertSameText(readDocFile(DOC), external, '被水位拦下的上传动了盘：盘上应还是外面写的那一份');
+  const ups1 = await waitNetSettled('/api/upload', 1, 10000);
+  assertEq(ups1.length, 1, '这次上传应当只发一条 /api/upload：' + fmt(ups1.map(function (r) { return r.status; })));
+  assertEq(ups1[0].status, 409, '带过期水位的上传应被 409 拦下：' + fmt(ups1));
+
+  // ---- 3) 不勾覆盖 + 同名 → 另一句 409（两种 409 没被互相接管） ----
+  await setChecked('#upOver', false);
+  assertEq(await noteText(), NOTE_NO_OVERWRITE, '把覆盖取消掉之后说明行要跟着换回去');
+  await startStatusRecorder();
+  await js("document.querySelector('#modalRoot .modal-ok').click(); return true;");
+  const existsBlocked = await waitStatusMatch(/^上传被拦下：目标位置已有同名文件（没勾覆盖）$/, 12000, '没勾覆盖撞上同名文件的状态栏');
+  const upMsg2 = await js("return document.querySelector('#upMsg').textContent;");
+  assert(upMsg2.indexOf('同名文件存在时覆盖') >= 0, '#upMsg 里要说清勾哪一颗才允许盖：' + clip(upMsg2, 300));
+  assert(upMsg2.indexOf('已阻止覆盖：') < 0, '「没勾覆盖」这条 409 不该被水位那句文案接管：' + clip(upMsg2, 300));
+  assert(upMsg1.indexOf('没勾「同名文件存在时覆盖」') < 0, '反过来，水位那条也不该套用没勾覆盖的说法：' + clip(upMsg1, 300));
+  assertSameText(readDocFile(DOC), external, '没勾覆盖被拦下时也不该动盘');
+  const ups2 = await waitNetSettled('/api/upload', 2, 10000);
+  assertEq(ups2.length, 2, '两次上传各一条 /api/upload：' + fmt(ups2.map(function (r) { return r.status; })));
+  assertEq(ups2[1].status, 409, '没勾覆盖撞同名应回 409：' + fmt(ups2));
+
+  // ---- 4) 重新加载稿件把水位刷新 → 上传成功（盘上换成上传那一份）→ 随后保存不再 409 ----
+  await js("document.querySelector('#modalRoot .modal-cancel').click(); return true;");
+  await jsWait("return document.querySelector('#modalRoot').innerHTML === '';", 4000, '关掉上传弹窗');
+  await loadDocAndWait(DOC); // 本地水位 = 盘上这一份的哈希
+  assertSameText(readDocFile(DOC), external, '重新加载稿件不该改盘');
+  await openUploadModal('第二轮打开');
+  await setFileInput('#upFile', [srcFile]); // 两个字段照旧留空：走的一直是自然形状
+  await setChecked('#upOver', true);
+  assertEq(await noteText(), NOTE_WATERMARK, '第二轮上传的说明行该是水位那句');
+  const blank2 = await js(
+    "return { rename: document.querySelector('#upRename').value, dir: document.querySelector('#upDir').value };"
+  );
+  assertEq(blank2.rename + '|' + blank2.dir, '|', '第二轮也没填「另存文件名 / 目标子目录」');
+  await startStatusRecorder();
+  await js("document.querySelector('#modalRoot .modal-ok').click(); return true;");
+  const uploaded = await waitStatusMatch(/^已上传 ch01\.md$/, 15000, '上传成功的状态栏');
+  assertEq(uploaded, '已上传 ' + DOC, '上传成功的文案该点名落到哪份稿件');
+  assertSameText(readDocFile(DOC), UP, '上传成功后盘上该是挑进来的那一份');
+  assertEq(await js("return document.querySelector('#modalRoot').innerHTML;"), '', '上传成功后弹窗应自动关掉');
+
+  // 水位已由上传响应同步：编辑器里还是 external 那份，点保存应当正常落盘，不再吃 409
+  await startStatusRecorder();
+  await js("document.querySelector('#btnSave').click(); return true;");
+  const afterUp = await waitStatusMatch(/^已保存 \d+ 字节$/, 15000, '上传之后紧接着保存');
+  assertSameText(readDocFile(DOC), external, '上传之后的那次保存应把编辑器里那份写回盘上');
+  assertEq(await js("return document.querySelector('#modalRoot').innerHTML;"), '',
+    '上传之后紧接着保存不该弹冲突确认框（说明水位没从上传响应里刷新回来）');
+
+  await stopRequestHeaderProbe();
+  observations.push('上传带水位跑通：说明行在「只挑文件、目标子目录与另存文件名都留空」这个自然形状下就说话' +
+    '（没勾覆盖 →「' + clip(NOTE_NO_OVERWRITE, 34) + '」；勾上覆盖 →「' + clip(NOTE_WATERMARK, 34) + '…」；' +
+    '换不同名文件 → 点名 ' + OTHER_NAME + ' 并说「不是当前打开的那篇稿件」；填了另存文件名 → 目标跟着换成改名后那份）；' +
+    '水位过期 →「' + upBlocked + '」+ #upMsg「已阻止覆盖：…」、盘上不动；' +
+    '没勾覆盖 →「' + existsBlocked + '」+ #upMsg 另一句（两条 409 文案互不接管）、盘上也不动；' +
+    '重新加载稿件后上传 →「' + uploaded + '」，紧接着点保存 →「' + afterUp + '」（水位已同步）');
+});
+
+// ---------------- 用例 23：Git 单文件 diff 面板 ----------------
+// 夹具要临时 git init + 一次提交，收尾删 .git（稿件根本来就不是仓库，用例 17 也只碰了失败路径）。
+// 表里三行都是这条用例自己造的：改过的 ch01.md、从没 add 过的新稿件、删掉的 unsafe.md。
+testCase(23, 'Git 单文件 diff 面板：整行可点、上色与转义、口径切暂存区、复制、长行不撑破、没差异 / 未跟踪 / 读不到各有说法', async function () {
+  const MOD = 'ch01.md';
+  const NEW = 'zz-e23-untracked.md';
+  const DEL = 'unsafe.md';
+  const XSS_A = '<script>alert(1)</script>';
+  const XSS_B = '<img src=x onerror=alert(1)>';
+  const LONG_UNIT = 'e23-long-line 长行撑破布局测试 ';
+  const longLine = LONG_UNIT.repeat(140); // 23 字符 × 140 = 3220 字符：一行足够宽，横向滚才装得下
+  const themeBefore = await js("return document.querySelector('#theme').value;");
+
+  // ---- 夹具：git init + 基线提交，然后造出三种状态 ----
+  const repo = fixtures.gitInitRepo(docsDir);
+  const committed = readDocFile(MOD);
+  const lines = committed.split('\n');
+  let victim = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].trim() !== '' && lines[i].charAt(0) !== '#') { victim = i; break; }
+  }
+  assert(victim > 0, '夹具里找不到一段可改掉的正文，diff 造不出删除行：' + fmt(lines.slice(0, 4)));
+  const xssLine = '这一行故意放载荷 ' + XSS_A + ' 与 ' + XSS_B + '，看面板会不会把它当标签执行';
+  lines[victim] = xssLine; // 同一行换掉 → diff 里既有 - 也有 +
+  const modified = lines.join('\n') + '\n' + longLine + '\n新增的一行 e23-added\n';
+  writeDocFile(MOD, modified);
+  writeDocFile(NEW, '# 从没 add 过的稿件 e23\n\n未跟踪文件在 git status 里是 ??，服务端要自己拼一份「全是新增」的 diff。\n');
+  fs.rmSync(docAbs(DEL)); // 已跟踪但被删掉 → 状态 D，盘上已没有这个文件
+  observations.push('用例 23 的 Git 夹具：临时 git init（分支 ' + repo.branch + '）+ 一次基线提交，改动 ' +
+    MOD + '（含 XSS 载荷与 ' + longLine.length + ' 字符的长行）、新建 ' + NEW + '（未跟踪）、删掉 ' + DEL);
+
+  const diffURL = function (rel, staged) {
+    return appUrl() + 'api/git/diff?path=' + encodeURIComponent(rel) + (staged ? '&staged=1' : '');
+  };
+  const openStatusPanel = async function () {
+    await js("document.querySelector('#ddGit').click();" +
+      "document.querySelector('#ddGitMenu button[data-act=\"git-status\"]').click(); return true;");
+    await jsWait("return !!document.querySelector('#modalRoot .git-status-table');", 10000,
+      'Git 状态面板出现（含改动文件表）；不是仓库的话这里不会有表');
+  };
+  const closePanel = async function (expectOkText) {
+    const btn = await js("var b = document.querySelector('#modalRoot .modal-ok'); return b ? b.textContent.trim() : '';");
+    assertEq(btn, expectOkText, '弹窗右下角那颗按钮文案不对');
+    await js("document.querySelector('#modalRoot .modal-ok').click(); return true;");
+    await jsWait("return document.querySelector('#modalRoot').innerHTML === '';", 6000, '关闭之后 #modalRoot 该是空的');
+  };
+
+  // ---- 1) 状态表：三列表头 + 三行入口 ----
+  await openStatusPanel();
+  const head = await js(
+    "return Array.prototype.slice.call(document.querySelectorAll('.git-status-table thead th'))" +
+    ".map(function (t) { return t.textContent.trim(); });"
+  );
+  assertEq(head.join('|'), '状态|文件|差异', '状态表的三列表头不对：' + fmt(head));
+  const rows = await js(
+    "return Array.prototype.slice.call(document.querySelectorAll('.git-status-table tbody tr'))" +
+    ".map(function (tr) { return { file: tr.getAttribute('data-diff-file'), status: (tr.querySelector('td') || {}).textContent || ''," +
+    " btn: !!tr.querySelector('button.diff-btn') }; });"
+  );
+  const rowOf = function (rel) { return rows.filter(function (r) { return r.file === rel; })[0]; };
+  assert(!!rowOf(MOD), '改动列表里没有 ' + MOD + '：' + fmt(rows));
+  assertEq(rowOf(MOD).btn, true, MOD + ' 那一行该有 diff 按钮');
+  assertEq(rowOf(MOD).status.trim(), 'M', MOD + ' 的状态列应是 M：' + fmt(rowOf(MOD)));
+  assert(!!rowOf(NEW), '改动列表里没有未跟踪的 ' + NEW + '：' + fmt(rows));
+  assertEq(rowOf(NEW).status.trim(), '??', NEW + ' 的状态列应是 ??：' + fmt(rowOf(NEW)));
+  assert(!!rowOf(DEL), '改动列表里没有被删掉的 ' + DEL + '：' + fmt(rows));
+  assertEq(rowOf(DEL).status.trim(), 'D', DEL + ' 的状态列应是 D：' + fmt(rowOf(DEL)));
+  const hint = await js("var tr = document.querySelector('tr[data-diff-file=\"ch01.md\"]');" +
+    "return tr ? tr.getAttribute('title') : '';");
+  assert(hint.indexOf('diff') >= 0, '整行可点这件事得写在行上的 title 里：' + fmt(hint));
+
+  // ---- 2) 点整行打开面板：标题、宽版、口径、字节数 ----
+  await startRequestHeaderProbe();
+  await js("document.querySelector('tr[data-diff-file=\"ch01.md\"]').click(); return true;");
+  await jsWait("var s = document.querySelector('#modalRoot .modal-head span');" +
+    "return !!s && s.textContent === " + JSON.stringify('diff · ' + MOD) + ';', 8000, 'diff 面板标题是 diff · ch01.md');
+  // diff 是异步读的：先等 #dfMeta 落地，再一次性掏面板上的各处文案，
+  // 否则读到的还是「正在读取…」那一份现场。
+  await jsWait("var m = document.querySelector('#dfMeta');" +
+    "return !!m && /^diff \\d+ 字节$/.test(m.textContent) &&" +
+    " document.querySelectorAll('#dfBody .diff-line').length > 0;",
+    15000, 'diff 读完了（#dfMeta 变成「diff N 字节」、正文区有行）');
+  const panel = await js(
+    "return { cls: document.querySelector('#modalRoot .modal').className," +
+    " scope: document.querySelector('#dfScope').textContent," +
+    " meta: document.querySelector('#dfMeta').textContent," +
+    " staged: (function (c) { return c ? (c.type + '|' + c.checked) : ''; })(document.querySelector('#dfStaged'))," +
+    " copy: (function (b) { return b ? b.textContent.trim() : ''; })(document.querySelector('#dfCopy')) };"
+  );
+  assert(/modal-wide/.test(panel.cls), 'diff 面板要走宽版，长行才挤不成一竖条：' + panel.cls);
+  assert(panel.scope.indexOf('口径：与上一次提交比对') === 0, '口径行该说「与上一次提交比对」：' + fmt(panel.scope));
+  assert(/^diff \d+ 字节$/.test(panel.meta), '#dfMeta 该是「diff N 字节」：' + fmt(panel.meta));
+  assertEq(panel.staged, 'checkbox|false', '#dfStaged 默认不该勾着');
+  assertEq(panel.copy, '复制 diff 文本', '#dfCopy 文案不对');
+
+  // ---- 3) 上色：增 / 删 / hunk / 文件头 四类各至少一行 ----
+  const cls = await js(
+    "const counts = {};" +
+    "document.querySelectorAll('#dfBody .diff-line').forEach(function (d) {" +
+    "  Array.prototype.forEach.call(d.classList, function (c) { if (c.indexOf('diff-') === 0) counts[c] = (counts[c] || 0) + 1; });" +
+    "}); return counts;"
+  );
+  for (const need of ['diff-add', 'diff-del', 'diff-hunk', 'diff-meta']) {
+    assert((cls[need] || 0) >= 1, 'diff 正文里该至少有一行 ' + need + '：' + fmt(cls));
+  }
+
+  // ---- 4) 转义：载荷只许是可见文字，不许成为标签 ----
+  const xss = await js(
+    "const b = document.querySelector('#dfBody');" +
+    "const lines = Array.prototype.slice.call(b.querySelectorAll('.diff-line'));" +
+    "const hit = lines.filter(function (d) { return d.textContent.indexOf('onerror') >= 0; })[0];" +
+    "return { tags: b.querySelectorAll('script,img').length, text: b.textContent," +
+    " lineHtml: hit ? hit.innerHTML : '', lineText: hit ? hit.textContent : '' };"
+  );
+  assertEq(xss.tags, 0, 'diff 正文里出现了真标签（转义漏了）：script/img 共 ' + xss.tags + ' 个');
+  assert(xss.text.indexOf(XSS_A) >= 0, '载荷原文该按字面显示在 diff 里：' + clip(xss.text, 200));
+  assert(xss.text.indexOf(XSS_B) >= 0, '图片载荷也应按字面显示：' + clip(xss.text, 200));
+  assert(xss.lineText.indexOf(XSS_A) >= 0 && xss.lineText.indexOf(XSS_B) >= 0,
+    'diff 里找不到带着两个载荷的那一行：' + clip(xss.text, 300));
+  assert(xss.lineHtml.indexOf('&lt;script&gt;') >= 0, '那一行的 HTML 源码里该是转义过的一份：' + clip(xss.lineHtml, 300));
+  assert(xss.lineHtml.indexOf('<script') < 0 && xss.lineHtml.indexOf('<img') < 0,
+    '那一行的 HTML 源码里不该出现真标签：' + clip(xss.lineHtml, 300));
+
+  // ---- 5) 长行只在 diff 区里横向滚，不撑破页面 ----
+  const geom = await js(
+    "const b = document.querySelector('#dfBody');" +
+    "return { sw: b.scrollWidth, cw: b.clientWidth, docsw: document.documentElement.scrollWidth," +
+    " iw: window.innerWidth, lines: b.querySelectorAll('.diff-line').length };"
+  );
+  assert(geom.sw > geom.cw, '3500 字符那一行该让 diff 区横向滚起来（scrollWidth > clientWidth）：' + fmt(geom));
+  assert(geom.docsw <= geom.iw, '长行把整页撑出了横向滚动，弹窗宽度没兜住：' + fmt(geom));
+
+  // ---- 6) 复制：真鼠标点 + 剪贴板授权，状态栏给结论 ----
+  const granted = await grantClipboard();
+  await startStatusRecorder();
+  await trustedClick('#dfCopy');
+  const copied = await waitStatusMatch(/^已复制 diff/, 10000, '点「复制 diff 文本」之后的状态栏');
+  assert(/^已复制 diff（\d+ 字符）$/.test(copied), '复制成功的文案该带上字符数：' + fmt(copied));
+  assertEq(await js("return document.querySelector('#dfMsg').textContent;"), '', '复制成功时 #dfMsg 该清空');
+  const clipText = await js(
+    "if (!navigator.clipboard || !navigator.clipboard.readText) return { ok: false, text: '' };" +
+    "try { const t = await navigator.clipboard.readText(); return { ok: true, text: t }; }" +
+    "catch (e) { return { ok: false, text: String(e && e.name) }; }"
+  );
+  if (clipText.ok) {
+    assert(clipText.text.indexOf(longLine) >= 0, '剪贴板里那份文本该就是 diff 原文（含那条长行）：' + clip(clipText.text, 200));
+    assert(clipText.text.indexOf(XSS_A) >= 0, '剪贴板里的原文该带着载荷原样（复制的是文本，不是渲染结果）');
+  } else {
+    observations.push('剪贴板读不回来（' + clipText.text + '），复制这一路只钉了状态栏文案；clipboard 授权' + (granted ? '已 grant' : '没 grant 上'));
+  }
+
+  // ---- 7) 深浅两套主题下 add / del 两行都读得清（与用例 19 同一算法，≥4.5） ----
+  const perTheme = {};
+  for (const mode of ['dark', 'light']) {
+    await switchTheme(mode);
+    for (const sel of ['#dfBody .diff-add', '#dfBody .diff-del']) {
+      const c = await contrastOf(sel);
+      assert(!!c, mode + ' 主题下取不到 ' + sel + ' 的颜色（这一行的类名改了？）');
+      assert(c.contrast >= 4.5, mode + ' 主题下 ' + sel + ' 的对比度只有 ' + c.contrast +
+        '（color=' + c.color + ' bg=' + c.bg + '），要求 ≥ 4.5:1');
+      perTheme[mode + ' ' + sel] = c.contrast;
+    }
+  }
+  await switchTheme(themeBefore);
+
+  // ---- 8) 关闭：右下角那颗是「关闭」，关掉之后 #modalRoot 整块清空 ----
+  await closePanel('关闭');
+
+  // ---- 8b) 把改动 git add 上去：未暂存口径下没有差异，切到暂存区口径才有 diff ----
+  fixtures.gitRun(docsDir, ['add', MOD]);
+  await openStatusPanel();
+  await js("document.querySelector('tr[data-diff-file=\"ch01.md\"]').click(); return true;");
+  await jsWait("return /^diff \\d+ 字节$/.test(document.querySelector('#dfMeta').textContent);", 10000,
+    '第二次打开 diff 读完');
+  assertEq(await js("return document.querySelector('#dfMeta').textContent;"), 'diff 0 字节',
+    '改动已暂存时，与上一次提交比对的 diff 该是 0 字节');
+  const noDiff = await js(
+    "const n = document.querySelector('#dfNote');" +
+    "return { hidden: n.hidden, text: n.textContent.trim(), body: document.querySelector('#dfBody').textContent.trim() };"
+  );
+  assertEq(noDiff.hidden, false, '没有差异时 #dfNote 该显示出来');
+  assertEq(noDiff.text, '与上一版没有差异', '没有差异时的状态文案不对：' + fmt(noDiff));
+  // 正文区那一句与 #dfNote 是两套话：已经有一句状态说明时，正文区不重复「没有差异」
+  // （见 app.js showDiff 里的注释：两者会打架），这里钉的就是这个分工。
+  assertEq(noDiff.body, '（这里没有可显示的 diff 正文）', '正文区该说没有可显示的正文：' + fmt(noDiff));
+
+  await js("const c = document.querySelector('#dfStaged'); c.checked = true;" +
+    "c.dispatchEvent(new Event('change', { bubbles: true })); return c.checked;");
+  await jsWait("return /^diff [1-9]\\d* 字节$/.test(document.querySelector('#dfMeta').textContent);", 10000,
+    '切到「与暂存区比对」之后 diff 读出来');
+  const staged = await js(
+    "return { scope: document.querySelector('#dfScope').textContent," +
+    " note: (function (n) { return n.hidden ? '' : n.textContent.trim(); })(document.querySelector('#dfNote'))," +
+    " add: document.querySelectorAll('#dfBody .diff-add').length };"
+  );
+  assert(staged.scope.indexOf('口径：与暂存区比对') === 0, '口径行该换成「与暂存区比对」：' + fmt(staged.scope));
+  assertEq(staged.note, '', '有 diff 正文时不该再挂着状态说明：' + fmt(staged));
+  assert(staged.add >= 1, '暂存区口径下也该有新增行：' + fmt(staged));
+  assertEq(netRequests(diffURL(MOD, true)).length, 1, '勾上「看已暂存」应发一条带 &staged=1 的请求：' +
+    fmt(netRequestsLike('/api/git/diff').map(function (r) { return String(r.url).replace(appUrl(), ''); })));
+  await js("const c = document.querySelector('#dfStaged'); c.checked = false;" +
+    "c.dispatchEvent(new Event('change', { bubbles: true })); return c.checked;");
+  await jsWait("return document.querySelector('#dfMeta').textContent === 'diff 0 字节';", 10000, '切回未暂存口径');
+  const unstaged = netRequestsLike('/api/git/diff?path=' + MOD).filter(function (r) {
+    return String(r.url).indexOf('staged=') < 0;
+  });
+  assert(unstaged.length >= 2, '不勾「已暂存」的那几次请求 URL 里干脆不带 staged=：' +
+    fmt(netRequestsLike('/api/git/diff').map(function (r) { return String(r.url).replace(appUrl(), ''); })));
+  assertEq(netRequestsLike('staged=0').length, 0, '前端不该发 staged=0 这种写法（后端只认真/1/yes）');
+
+  // ---- 8c) 未跟踪的新稿件：#dfNote 说「未跟踪」，正文全是新增 ----
+  await closePanel('关闭');
+  await openStatusPanel();
+  await js('const tr = document.querySelector(\'tr[data-diff-file="' + NEW + '"]\'); tr.click(); return true;');
+  await jsWait("return /^diff [1-9]\\d* 字节$/.test(document.querySelector('#dfMeta').textContent);", 10000,
+    '未跟踪稿件的 diff 读出来（服务端自己拼的那一份）');
+  const unw = await js(
+    "return { head: document.querySelector('#modalRoot .modal-head span').textContent," +
+    " note: document.querySelector('#dfNote').textContent.trim(), hidden: document.querySelector('#dfNote').hidden," +
+    " add: document.querySelectorAll('#dfBody .diff-add').length," +
+    " del: document.querySelectorAll('#dfBody .diff-del').length };"
+  );
+  assertEq(unw.head, 'diff · ' + NEW, '未跟踪那行的弹窗标题不对：' + fmt(unw));
+  assertEq(unw.hidden, false, '未跟踪的说明该显示在 #dfNote 里');
+  assert(unw.note.indexOf('未跟踪') >= 0, '#dfNote 里要点明这是未跟踪文件：' + fmt(unw));
+  assert(unw.add >= 2, '未跟踪全文按新增展示，至少两行 +：' + fmt(unw));
+
+  // ---- 8d) 已跟踪但被删掉的文件：盘上没了 → 一行可读提示，不是后端 JSON ----
+  await closePanel('关闭');
+  await openStatusPanel();
+  await startStatusRecorder();
+  await js('const tr = document.querySelector(\'tr[data-diff-file="' + DEL + '"]\'); tr.click(); return true;');
+  const gone = await jsWait(
+    "const m = document.querySelector('#dfMsg');" +
+    "return (m && m.textContent.trim()) ? m.textContent.trim() : '';",
+    10000, '删掉的稿件点 diff 之后 #dfMsg 给一行提示'
+  );
+  assertEq(gone, '看不了 diff：服务器上找不到这个稿件文件', '文件不在盘上时的提示不对：' + fmt(gone));
+  assertEq(await js("return document.querySelector('#dfMeta').textContent;"), '读取失败', '读不到时 #dfMeta 该说读取失败');
+  assertEq(await js("return document.querySelector('#dfBody').textContent.trim();"), '（读不到 diff）',
+    '读不到时正文区该留一句人话：' + clip(await js("return document.querySelector('#dfBody').textContent;"), 200));
+  await waitStatusMatch(/^读取 diff 失败：/, 10000, '读不到的那次状态栏');
+  await waitNetSettled('/api/git/diff?path=' + DEL, 1, 10000);
+  const goneReq = netRequests(diffURL(DEL, false));
+  assertEq(goneReq.length, 1, '这一路只该发一条 diff 请求：' + fmt(goneReq));
+  assertEq(goneReq[0].status, 404, '盘上没有的稿件，diff 接口应回 404：' + fmt(goneReq));
+
+  // ---- 9) 收尾：删掉 .git，稿件根目录回到用例开始前 ----
+  await closePanel('关闭');
+  const rmGit = await fixtures.removeGitDir(docsDir);
+  assertEq(rmGit.ok, true, '用例结束时 .git 没删掉：' + fmt(rmGit.notes));
+  assertEq(await js("return document.querySelector('#modalRoot').innerHTML;"), '', '关掉 diff 面板之后 #modalRoot 该是空的');
+
+  observations.push('Git 单文件 diff 面板跑通：状态表三列（' + head.join('/') + '）里 ' + MOD + '=M、' + NEW + '=??、' +
+    DEL + '=D 三行都带 diff 按钮，点整行就开面板（标题 diff · ' + MOD + '，宽版 modal-wide）；' +
+    '上色 ' + fmt(cls).slice(0, 120) + '；XSS 载荷按字面显示、DOM 里 0 个 script/img；' +
+    '3220 字符那一行只在 #dfBody 里横向滚（scrollWidth ' + geom.sw + ' > clientWidth ' + geom.cw + '，整页 scrollWidth ' + geom.docsw +
+    ' <= innerWidth ' + geom.iw + '）；复制走真鼠标点击 + 剪贴板授权 →「' + copied + '」；' +
+    '对比度 ' + fmt(perTheme).replace(/[{}"]/g, '').slice(0, 220) + '；已暂存时未暂存口径「与上一版没有差异」，' +
+    '勾上 #dfStaged 后口径换成「与暂存区比对」且 URL 带 &staged=1、不勾时不带 staged=；' +
+    '未跟踪 → #dfNote「' + unw.note + '」；删掉的 → #dfMsg「' + gone + '」（接口那边是 404）；' +
+    '「关闭」按钮之后 #modalRoot 清空，收尾删掉 .git');
 });
 
 // ---------------- JS 覆盖率（浏览器侧，V8 精确覆盖率）----------------
@@ -2596,6 +3387,15 @@ async function main() {
     } else {
       console.log('[PASS] ' + c.num + '. ' + c.title);
     }
+    // planDialog 排的是「下一次原生对话框怎么答」，是一个跨用例的队列：
+    // 计划了却压根没弹（例如给 loadFile 预定了一次 confirm，而 loadFile 根本不问），
+    // 那条应答就会顶掉后面用例真正要的那一次 —— 用例 21 的 accept:false 就是这么被
+    // 用例 12 留下的一条 accept:true 吃掉的。每条用例结束都清一次并记进观察，队列不再跨用例。
+    if (dialogPlan.length) {
+      observations.push('用例 ' + c.num + ' 结束时还剩 ' + dialogPlan.length +
+        ' 条没用掉的原生对话框预定（计划了却没弹出来），已清掉，免得顶掉后面用例的应答');
+      dialogPlan.length = 0;
+    }
     // 每条用例后取一次覆盖率并累积：刷新页面前执行过的代码只存在于旧脚本实例里，
     // 等到最后一次性取会漏掉它们。
     if (coverageOn) {
@@ -2605,8 +3405,10 @@ async function main() {
   }
 
   console.log('');
-  console.log('原生对话框交互 ' + dialogLog.length + ' 次：' +
-    fmt(dialogLog.map(function (d) { return '[' + d.c.split('.')[0] + '] ' + d.type; })).slice(0, 400));
+  console.log('原生对话框交互 ' + dialogLog.length + ' 次：' + clip(fmt(dialogLog.map(function (d) {
+    return '[' + d.c.split('.')[0] + '] ' + d.type +
+      (d.type === 'confirm' ? (d.accept ? '(继续)' : '(取消)') : '(答:' + clip(d.promptText, 24) + ')');
+  })), 900));
   if (observations.length) {
     console.log('观察记录：');
     for (const o of observations) console.log('  - ' + o);

@@ -36,6 +36,7 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -58,7 +59,7 @@ import (
 
 // ---------------- 契约 1：路由表完整性 + CORS + 预检 ----------------
 
-// apiPathsWant：main.go 里注册的 30 个 API 路径（不含 "/" 静态兜底与 "/api/" 兜底）。
+// apiPathsWant：main.go 里注册的 31 个 API 路径（不含 "/" 静态兜底与 "/api/" 兜底）。
 // 这份清单会和 main.go 源码双向核对（见 TestAPI_RouteTable_EveryRegisteredPath…），
 // 线上少注册 / 多注册 / 清单漏一条都会失败。
 var apiPathsWant = []string{
@@ -74,6 +75,7 @@ var apiPathsWant = []string{
 	"/api/export/md",
 	"/api/upload",
 	"/api/git/status",
+	"/api/git/diff",
 	"/api/git/branches",
 	"/api/git/branch",
 	"/api/git/checkout",
@@ -101,7 +103,7 @@ const apiBogusPath = "/api/definitely-not-registered"
 const apiFallbackPattern = "/api/"
 
 // 锁契约 1：
-// a) main.go 注册的路由集合 == 清单里的 30 个 API 路径 + "/"（静态兜底）+ "/api/"（API 兜底，双向核对）；
+// a) main.go 注册的路由集合 == 清单里的 31 个 API 路径 + "/"（静态兜底）+ "/api/"（API 兜底，双向核对）；
 // b) 每条 API 路径都被路由到"自己"（mux 自省 pattern 等于路径本身，而不是兜底 pattern），
 // 并且响应是 application/json —— 静态兜底只会给 text/plain 的 "404 page not found"；
 // c) 未注册的路径落到 "/api/" 兜底 → 404 + JSON {"error":"unknown api endpoint"}（不再是静态兜底的 text/plain）；
@@ -110,8 +112,8 @@ const apiFallbackPattern = "/api/"
 //
 // d) 每个响应都带 CORS 三件套（apiEnv.send 里对每个请求统一断言）。
 func TestAPI_RouteTable_EveryRegisteredPathIsRoutedAndCarriesCORS(t *testing.T) {
-	if len(apiPathsWant) != 30 {
-		t.Fatalf("清单里的 API 路径数 = %d, want 30", len(apiPathsWant))
+	if len(apiPathsWant) != 31 {
+		t.Fatalf("清单里的 API 路径数 = %d, want 31", len(apiPathsWant))
 	}
 	registered := routePatternsFromSource(t)
 	count := map[string]int{}
@@ -157,6 +159,7 @@ func TestAPI_RouteTable_EveryRegisteredPathIsRoutedAndCarriesCORS(t *testing.T) 
 		{"/api/export/md", http.StatusBadRequest},                // resolve("") → empty path
 		{"/api/upload", http.StatusMethodNotAllowed},             // GET 打 POST-only
 		{"/api/git/status", http.StatusOK},                       // 只允许 GET；非仓库 → {"isRepo":false}
+		{"/api/git/diff", http.StatusBadRequest},                 // GET-only；非仓库守卫先赢 → 400（缺 ?path= 也在参数那一步 400）
 		{"/api/git/branches", http.StatusBadRequest},             // 无方法守卫；非仓库守卫 → 400
 		{"/api/git/branch", http.StatusMethodNotAllowed},
 		{"/api/git/checkout", http.StatusMethodNotAllowed},
@@ -621,7 +624,7 @@ func TestAPI_File_SaveThenReadRoundTripShapeAndByteFidelity(t *testing.T) {
 
 	saved := env.postRaw(url, strings.NewReader(body), "text/plain; charset=utf-8").needStatus(t, http.StatusOK)
 	obj := saved.needJSON(t)
-	needKeys(t, obj, "ok", "path", "saved_bytes")
+	needKeys(t, obj, "ok", "path", "saved_bytes", "contentHash")
 	if obj["ok"] != true {
 		t.Errorf("ok = %#v, want true", obj["ok"])
 	}
@@ -670,6 +673,107 @@ func TestAPI_File_SaveThenReadRoundTripShapeAndByteFidelity(t *testing.T) {
 
 // 锁契约 3：/api/annotations 的 GET 空列表是 []、savedAt 是空串；GET 不会顺手创建标注文件；
 // file 字段原样回显 path 参数。
+// 锁契约：稿件正文的并发水位（内容哈希乐观锁）。
+// 测试侧自己用 crypto/sha256 算哈希，**不**调 contentHashHex —— 否则实现一漂移测试跟着漂，等于没锁。
+func TestAPI_Contract_ManuscriptContentHashWatermark(t *testing.T) {
+	env := newAPIEnv(t)
+	const rel = "章节/第一章.md"
+	fileURL := "/api/file?" + apiQ(map[string]string{"path": rel})
+	hashOf := func(s string) string {
+		sum := sha256.Sum256([]byte(s))
+		return hex.EncodeToString(sum[:])
+	}
+	withWatermark := func(body, watermark string) *apiResp {
+		h := http.Header{}
+		if watermark != "" {
+			h.Set("If-Content-Hash", watermark)
+		}
+		return env.sendWithHeader(http.MethodPost, fileURL, strings.NewReader(body), "text/plain", h)
+	}
+
+	// 1) 新建稿件时带一个「对不上」的水位也要放行：盘上本来没有这篇，谈不上冲突。
+	first := withWatermark("第一版", hashOf("别的版本")).needStatus(t, http.StatusOK).needJSON(t)
+	if first["contentHash"] != hashOf("第一版") {
+		t.Errorf("新建成功的 contentHash = %#v, want %s", first["contentHash"], hashOf("第一版"))
+	}
+
+	// 2) GET 带出 X-Content-Hash，值与保存响应里那个一致（前端就是靠它记住水位的）。
+	got := env.get(fileURL).needStatus(t, http.StatusOK)
+	if h := got.header.Get("X-Content-Hash"); h != hashOf("第一版") {
+		t.Errorf("GET 的 X-Content-Hash = %q, want %s", h, hashOf("第一版"))
+	}
+	// 不存在的稿件没有这个头（没有内容可哈希）。
+	ghost := env.get("/api/file?"+apiQ(map[string]string{"path": "没有这篇.md"})).needStatus(t, http.StatusNotFound)
+	if h := ghost.header.Get("X-Content-Hash"); h != "" {
+		t.Errorf("404 不该带 X-Content-Hash, got %q", h)
+	}
+
+	// 3) 带着正确水位再存 → 200，响应给出新水位。
+	second := withWatermark("第二版", hashOf("第一版")).needStatus(t, http.StatusOK).needJSON(t)
+	if second["contentHash"] != hashOf("第二版") {
+		t.Errorf("再存一次的 contentHash = %#v", second["contentHash"])
+	}
+	// 4) 水位比较大小写不敏感（客户端可能把 hex 转成大写）。
+	third := withWatermark("第三版", strings.ToUpper(hashOf("第二版"))).needStatus(t, http.StatusOK).needJSON(t)
+	if third["contentHash"] != hashOf("第三版") {
+		t.Errorf("大写水位没被认下来: %#v", third)
+	}
+
+	// 5) 稿件在别处（Obsidian / 另一个标签页）被改过 → 旧水位 409，而且**一个字都不写**。
+	env.writeManuscript(rel, "外部编辑器改过的版本")
+	msg := withWatermark("我这边的版本", hashOf("第三版")).needError(t, http.StatusConflict, "manuscript changed concurrently")
+	if msg != "manuscript changed concurrently, reload first" {
+		t.Errorf("409 文案 = %q, want 与标注侧同风格的固定句", msg)
+	}
+	if env.readRoot(rel) != "外部编辑器改过的版本" {
+		t.Errorf("被拦下之后盘上内容被改掉了: %q", env.readRoot(rel))
+	}
+	if leftovers := tmpLeftovers(t, env.root); len(leftovers) != 0 {
+		t.Errorf("409 之前不该建临时文件: %v", leftovers)
+	}
+
+	// 6) 不带水位 = 强制覆盖（旧客户端语义一字不变）。
+	withWatermark("我这边的版本", "").needStatus(t, http.StatusOK)
+	if env.readRoot(rel) != "我这边的版本" {
+		t.Errorf("不带水位应当照旧覆盖, got %q", env.readRoot(rel))
+	}
+
+	// 7) 水位形状非法 → 400，且不写盘。
+	before := env.readRoot(rel)
+	for _, bad := range []string{hashOf("x")[:63], hashOf("x") + "0", strings.Repeat("z", 64), "不是哈希"} {
+		m := withWatermark("不该被写进去", bad).needError(t, http.StatusBadRequest, "invalid content hash")
+		if m != "invalid content hash" {
+			t.Errorf("非法水位 %q 的文案 = %q", bad, m)
+		}
+	}
+	if env.readRoot(rel) != before {
+		t.Errorf("非法水位的 400 竟然动了盘: %q", env.readRoot(rel))
+	}
+
+	// 8) 上传口径：先「同名已存在且未覆盖」的 409，再水位 409（顺序是既有契约，不能被新判定插队）。
+	env.upload("/api/upload", map[string]string{"dir": "章节"}, "第一章.md", []byte("撞上已有文件")).
+		needError(t, http.StatusConflict, "文件已存在")
+	env.upload("/api/upload", map[string]string{"dir": "章节", "overwrite": "true", "ifContentHash": hashOf("错的水位")},
+		"第一章.md", []byte("覆盖版")).needError(t, http.StatusConflict, "manuscript changed concurrently")
+	if env.readRoot(rel) != before {
+		t.Errorf("上传的水位 409 动了目标文件: %q", env.readRoot(rel))
+	}
+	// 带对的水位覆盖 → 200 + 新水位；表单里水位形状非法 → 400。
+	up := env.upload("/api/upload", map[string]string{"dir": "章节", "overwrite": "true", "ifContentHash": hashOf(before)},
+		"第一章.md", []byte("覆盖版")).needStatus(t, http.StatusOK).needJSON(t)
+	if up["contentHash"] != hashOf("覆盖版") {
+		t.Errorf("上传响应的 contentHash = %#v", up["contentHash"])
+	}
+	env.upload("/api/upload", map[string]string{"dir": "章节", "overwrite": "true", "ifContentHash": "zz"},
+		"第一章.md", []byte("又不该写")).needError(t, http.StatusBadRequest, "invalid content hash")
+	if env.readRoot(rel) != "覆盖版" {
+		t.Errorf("非法水位的上传动了盘: %q", env.readRoot(rel))
+	}
+	// 目标不存在时带过期水位也放行（与 /api/file 同口径）。
+	env.upload("/api/upload", map[string]string{"dir": "章节", "ifContentHash": hashOf("无意义")},
+		"新稿.md", []byte("新建")).needStatus(t, http.StatusOK)
+}
+
 func TestAPI_Annotations_GetIsEmptyArrayAndCreatesNothing(t *testing.T) {
 	env := newAPIEnv(t)
 	const rel = "ch/a.md"
@@ -1141,7 +1245,7 @@ func TestAPI_Upload_SuccessShapeDirRenameAndBaseNameStripping(t *testing.T) {
 
 	resp := env.upload("/api/upload", map[string]string{"dir": "ch"}, "笔记.md", []byte("正文 N")).needStatus(t, http.StatusOK)
 	obj := resp.needJSON(t)
-	needKeys(t, obj, "ok", "path", "size")
+	needKeys(t, obj, "ok", "path", "size", "contentHash")
 	if obj["ok"] != true || obj["path"] != "ch/笔记.md" || obj["size"] != float64(len("正文 N")) {
 		t.Fatalf("上传响应 = %#v, want {ok:true,path:\"ch/笔记.md\",size:%d}", obj, len("正文 N"))
 	}

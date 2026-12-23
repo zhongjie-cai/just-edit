@@ -4,6 +4,10 @@
 
   var state = {
     path: '',
+    // 正文的并发水位（乐观锁）：GET /api/file 响应头 X-Content-Hash 记在这里，保存时经
+    // If-Content-Hash 原样回带；对不上服务器就 409（不写盘）。只在内存里，与 state.path 同生同灭：
+    // 切稿件 / 重新载入都会换成新一份，保存成功后用响应里的 contentHash 刷新（不再回头 GET 一次）。
+    contentHash: '',
     annotations: [],
     annSavedAt: '', // 标注文件的 savedAt 水位（GET 时记下、保存后刷新）：保存时回带 ifSavedAt，对不上服务器就 409
     annUnsaved: false, // 标注保存被 409 挡下时为 true：本地列表还在，但没落盘，界面要提示
@@ -282,10 +286,19 @@
         throw e;
       }
       if (!res.ok) return res.json().catch(function () { return {}; }).then(function (b) {
-        var err = new Error((b && b.error) || ('HTTP ' + res.status));
+        var bodyErr = (b && b.error) || ('HTTP ' + res.status);
+        var err = new Error(bodyErr);
+        // status 也带上：调用方要按状态码分流（409 拦下覆盖、400 水位形状非法），
+        // 光有 message 就只能去猜后端那句英文。
+        err.status = res.status;
         // category 也带上：git 远端操作的正文往往是 git 原话，光看它不知道该干什么，
         // 要按分类补一句「下一步怎么办」（见 gitHint）。
         if (b && b.category) err.category = b.category;
+        // 这个服务里有好几种 409（稿件正文水位、标注水位、Git busy/conflict/clone 冲突…），
+        // 状态码完全一样。所以分流只看 body.error 那句话，不看状态码 ——
+        // 否则「标注改过了」会被正文那套确认框接管，Git 的 conflict 更会被当成稿件冲突。
+        if (isManuscriptConflict(res.status, b && b.error)) err.manuscriptConflict = true;
+        if (isBadContentHash(res.status, b && b.error)) err.badContentHash = true;
         throw err;
       });
       return res;
@@ -354,6 +367,69 @@
     });
   }
 
+  // ---------- 稿件正文的并发水位（乐观锁）：判定与文案是纯函数 ----------
+  // 后端契约（已定死）：GET /api/file 带响应头 X-Content-Hash；POST 可带请求头 If-Content-Hash。
+  //   对不上 → 409 {"error":"manuscript changed concurrently, reload first"}（不写盘）
+  //   形状非法 → 400 {"error":"invalid content hash"}
+  //   成功 → 响应里带 contentHash（盘上新内容的哈希）
+  // 409 在这个服务里有三处来源（稿件正文 / 标注 / Git），文案各不相同，所以判定必须落在
+  // body.error 那句话上而不是状态码上 —— 见 isManuscriptConflict 的注释。
+  var MANUSCRIPT_CONFLICT_TEXT = '稿件在别处被改过，已阻止覆盖';
+
+  // isManuscriptConflict：只认「稿件正文」那一句。
+  // 标注的 409 是 "annotations changed concurrently, reload first"（也含 changed concurrently），
+  // Git 的 409 带 category（conflict / busy …）且正文往往是 git 原话：两者都不该被这里接管。
+  function isManuscriptConflict(status, message) {
+    if (Number(status) !== 409) return false;
+    var m = String(message == null ? '' : message);
+    return /manuscript changed concurrently/i.test(m);
+  }
+
+  // isBadContentHash：水位形状非法（我们带出去的哈希服务器不认，多半是本地拿到的头不对）。
+  function isBadContentHash(status, message) {
+    if (Number(status) !== 400) return false;
+    var m = String(message == null ? '' : message);
+    return /invalid content hash/i.test(m);
+  }
+
+  // uploadTargetPath：把上传弹窗里的 dir + 文件名拼成稿件根下的相对路径（只为「这是不是当前打开的那篇」
+  // 这个判断服务；服务端自己还会再规范化一次，拼错了最多是不带水位，不会写错地方）。
+  function uploadTargetPath(dir, name) {
+    // dir 里的反斜杠也统一成 /：有人在 Windows 上顺手写 chapters\sub，
+    // 不归一化的话这里拼出来的路径与 state.path（服务端发的 / 形式）对不上，就白丢一次水位保护。
+    var d = String(dir == null ? '' : dir).trim().replace(/\\/g, '/').replace(/\/+$/, '').replace(/^\/+/, '');
+    var n = String(name == null ? '' : name).trim().replace(/\\/g, '/');
+    n = n.indexOf('/') >= 0 ? n.slice(n.lastIndexOf('/') + 1) : n; // 服务端取的是 basename
+    if (!n) return d;
+    return d ? d + '/' + n : n;
+  }
+
+  // 上传被水位拦下时不能把后端那句英文甩给用户：点名是哪个文件、下一步该干什么。
+  function uploadConflictText(target) {
+    return '已阻止覆盖：' + (target || '目标文件') + ' 在服务器上已经被改过（内容水位对不上）。' +
+      '先在左侧加载它看一眼，再决定要不要用这个文件覆盖。';
+  }
+
+  function uploadBadHashText(target) {
+    return '已阻止上传：本地记的 ' + (target || '目标文件') + ' 内容水位形状不合法（服务器不接受），' +
+      '请重新加载该稿件后再上传。';
+  }
+
+  // isUploadExistsConflict：上传的另一类 409。服务端先判「同名已存在且没勾覆盖」
+  // （文案是「文件已存在: …」），才判水位 —— 两种 409 的意思正好相反：
+  // 这一种是「你还没同意覆盖」，那一种是「同意了但别人改过」。
+  // 混成一句话的话，人会去勾「覆盖」再点一次，正好把别人的改动顶掉。
+  function isUploadExistsConflict(status, message) {
+    if (Number(status) !== 409) return false;
+    var m = String(message == null ? '' : message);
+    return /文件已存在/.test(m);
+  }
+
+  function uploadExistsText(target) {
+    return '目标 ' + (target || '位置') + ' 上已经有同名文件，而这次没勾「同名文件存在时覆盖」，没有落盘。' +
+      '要换掉它就勾上覆盖（勾上后会带上水位：服务器上的正文变过仍然会拦），或者改个名。';
+  }
+
   // ---------- 文件 ----------
   function loadFileList() {
     return api('/api/files').then(function (r) { return r.json(); }).then(function (data) {
@@ -397,14 +473,21 @@
 
   function loadFile(path) {
     if (!path) return;
-    return api('/api/file?path=' + encodeURIComponent(path)).then(function (r) { return r.text(); })
-      .then(function (md) {
+    // 正文与它的并发水位一起取回来：水位在响应头 X-Content-Hash 上（64 位 hex）。
+    // 老服务器不发这个头 → 空串，保存时就不带 If-Content-Hash，行为与从前一字不差。
+    return api('/api/file?path=' + encodeURIComponent(path)).then(function (r) {
+      return r.text().then(function (md) {
+        return { md: md, hash: r.headers.get('X-Content-Hash') || '' };
+      });
+    })
+      .then(function (f) {
         state.path = path;
         state.dirty = false;
+        state.contentHash = f.hash; // 这篇稿件的新水位：切稿件与重新载入都走这一行
         state.annSavedAt = ''; // 换稿件先把上一份的水位清掉，别把 A 稿的 ifSavedAt 带到 B 稿
-    state.annUnsaved = false;
-    updateAnnDirty();
-        els.source.value = md;
+        state.annUnsaved = false;
+        updateAnnDirty();
+        els.source.value = f.md;
         els.title.textContent = path;
         els.fileSel.value = path;
         return api('/api/annotations?path=' + encodeURIComponent(path)).then(function (r) { return r.json(); })
@@ -435,16 +518,95 @@
       .catch(function (e) { updateFileNav(); setStatus('加载失败: ' + e.message); });
   }
 
+  // putManuscript 是唯一的「写正文」出口：hash 非空就带上 If-Content-Hash（比对水位），
+  // 传空串就是不带这个头 = 强制覆盖（「仍要覆盖」那条路，也是老服务器的老行为）。
+  function putManuscript(text, hash) {
+    var headers = { 'Content-Type': 'text/plain; charset=utf-8' };
+    if (hash) headers['If-Content-Hash'] = hash;
+    return api('/api/file?path=' + encodeURIComponent(state.path), {
+      method: 'POST', headers: headers, body: text
+    }).then(function (r) { return r.json(); });
+  }
+
   function saveFile() {
     if (!state.path) { setStatus('请先选择或新建稿件'); return; }
-    return api('/api/file?path=' + encodeURIComponent(state.path), {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
-      body: els.source.value
-    }).then(function (r) { return r.json(); }).then(function (res) {
-      markClean(); // 正文落盘了，标题栏上的 * 也要去掉，否则一直显示「有未保存改动」
-      setStatus('已保存 ' + (res.saved_bytes || 0) + ' 字节');
-    }).catch(function (e) { setStatus('保存失败: ' + e.message); });
+    return putManuscript(els.source.value, state.contentHash)
+      .then(function (res) {
+        markClean(); // 正文落盘了，标题栏上的 * 也要去掉，否则一直显示「有未保存改动」
+        // 水位直接用响应里的 contentHash（盘上新内容的哈希），不为这个再 GET 一次。
+        // 后端拿不准盘上长什么样时刻意回空串 = 明确说「不知道」：这时本地水位也一并清掉，
+        // 下一轮保存退回「不带比对」，绝不拿旧哈希去锁下一轮乐观锁。
+        state.contentHash = (res && typeof res.contentHash === 'string') ? res.contentHash : '';
+        setStatus('已保存 ' + ((res && res.saved_bytes) || 0) + ' 字节');
+      })
+      .catch(function (e) { return reportSaveFailure(e); });
+  }
+
+  // reportSaveFailure：保存这条路上的三类失败。
+  // 只认 api() 打好的标记（manuscriptConflict / badContentHash），不认状态码 ——
+  // 标注的 409、Git 的 409（category=conflict / busy）走的是别的分支，不该被这里接管。
+  function reportSaveFailure(e) {
+    if (e && e.manuscriptConflict) {
+      setStatus(MANUSCRIPT_CONFLICT_TEXT);
+      openManuscriptConflict();
+      return;
+    }
+    if (e && e.badContentHash) {
+      // 我们带出去的哈希服务器不认：清掉本地水位，下次保存就是不带比对的普通保存。
+      state.contentHash = '';
+      setStatus('保存失败：本地内容水位无效（服务器不接受），已清掉；再保存一次将直接覆盖');
+      return;
+    }
+    setStatus('保存失败: ' + (e && e.message ? e.message : e));
+  }
+
+  // 409 之后的确认框：三个出口，全部走现成的 openModal（标题栏 × 与「取消」都是什么都不做，
+  // 编辑器里的内容原样留着、标题上的 * 也在 = 仍是未保存）。
+  //   确定按钮（主操作）＝「载入服务器版本」；正文里那颗红色按钮＝「仍要覆盖」。
+  function openManuscriptConflict() {
+    var html =
+      '<div class="modal-note">服务器上的这篇正文已经不是你读到的那一版（别人改过，或你在另一个标签页里存过）。' +
+      '这次保存<b>没有写盘</b>，编辑器里的内容原样留着。<br>' +
+      '「载入服务器版本」会把编辑器内容换成服务器那版（你有未保存改动时会先问一句）；' +
+      '「仍要覆盖」会不带水位再存一次，服务器那版就被顶掉。</div>' +
+      '<div class="modal-row"><button type="button" id="mcOverwrite" class="danger">仍要覆盖（顶掉服务器那版）</button></div>' +
+      '<div id="mcMsg" class="modal-msg"></div>';
+    var close = openModal('稿件在别处被改过', html, function (root, done) {
+      done();
+      reloadServerCopy();
+    }, '载入服务器版本');
+    var root = $('modalRoot');
+    if (!root) return;
+    // 正文里那颗按钮借 openModal 返回的 close 收场：确认框还是那一个组件，没另造一套。
+    var over = root.querySelector('#mcOverwrite');
+    if (over) over.onclick = function () { close(); overwriteManuscript(); };
+  }
+
+  // reloadServerCopy：把服务器那版读回编辑器。有未保存改动时先提醒一次，绝不静默吞掉。
+  function reloadServerCopy() {
+    if (!state.path) { setStatus('没有打开的稿件，载入不了服务器版本'); return; }
+    if (state.dirty && !confirm('编辑器里有未保存的改动，载入服务器版本会丢掉它们，继续？')) {
+      setStatus('已保留本地未保存的改动（' + state.path + '）');
+      return;
+    }
+    setStatus('正在载入服务器版本…');
+    loadFile(state.path); // 顺带把新的 X-Content-Hash 记回水位
+  }
+
+  // overwriteManuscript：用户明确选了「仍要覆盖」——不带 If-Content-Hash 重发一次保存。
+  function overwriteManuscript() {
+    setStatus('正在覆盖服务器版本…');
+    return putManuscript(els.source.value, '')
+      .then(function (res) {
+        markClean();
+        state.contentHash = (res && typeof res.contentHash === 'string') ? res.contentHash : '';
+        setStatus('已覆盖保存 ' + ((res && res.saved_bytes) || 0) + ' 字节');
+      })
+      .catch(function (e) {
+        // 覆盖这条路上再撞一次（例如又有人插进来存了一遍）：400 同样照实说，不再叠确认框。
+        if (e && e.manuscriptConflict) { setStatus(MANUSCRIPT_CONFLICT_TEXT + '（覆盖又被拦下一次）'); return; }
+        setStatus('覆盖保存失败: ' + (e && e.message ? e.message : e));
+      });
   }
 
   function persistAnnotations() {
@@ -885,35 +1047,332 @@
       '<label>目标子目录（相对稿件根，可空）<input type="text" id="upDir" placeholder="如 chapters"></label>' +
       '<label>另存文件名（重命名，留空 = 用原名）<input type="text" id="upRename" placeholder="如 ch01.md"></label>' +
       '<label class="chk"><input type="checkbox" id="upOver"> 同名文件存在时覆盖</label>' +
+      '<div class="modal-note" id="upHash"></div>' +
       '<div id="upMsg" class="modal-msg"></div>';
     openModal('上传稿件 (MD/JSON)', html, function (root, close) {
       var f = root.querySelector('#upFile').files[0];
       if (!f) { msg(root, '#upMsg', '请先选择文件'); return; }
+      var up = uploadWatermark(root, f.name);
       var fd = new FormData();
       fd.append('file', f);
       fd.append('dir', mval(root, '#upDir'));
       fd.append('rename', mval(root, '#upRename'));
       fd.append('overwrite', root.querySelector('#upOver').checked ? 'true' : 'false');
+      // 覆盖一篇「已经存在的文件」时带上并发水位（ifContentHash）。水位只有当前打开的那篇拿得到，
+      // 拿不到就不带 —— 不带 = 强制覆盖，与从前一字不差（服务端契约里空/不带就是这个语义）。
+      if (up.hash) fd.append('ifContentHash', up.hash);
       api('/api/upload', { method: 'POST', body: fd }).then(function (r) { return r.json(); })
-        .then(function (res) { setStatus('已上传 ' + res.path); close(); loadFileList(); })
-        .catch(function (e) { msg(root, '#upMsg', e.message); });
+        .then(function (res) {
+          // 盖掉的正是当前打开的稿件：本地水位换成盘上新那份，免得下一次保存凭空吃一个 409。
+          if (res && typeof res.contentHash === 'string' && res.path === state.path) {
+            state.contentHash = res.contentHash;
+          }
+          setStatus('已上传 ' + res.path);
+          close();
+          loadFileList();
+        })
+        .catch(function (e) {
+          // 三类失败分开说：水位撞车 / 水位形状非法 / 没勾覆盖。都翻成中文（后端那句英文
+          // 留在状态栏里没人看得懂），其余照旧显示 message。
+          if (e && e.manuscriptConflict) {
+            msg(root, '#upMsg', uploadConflictText(up.target));
+            setStatus(MANUSCRIPT_CONFLICT_TEXT);
+            return;
+          }
+          if (e && e.badContentHash) {
+            msg(root, '#upMsg', uploadBadHashText(up.target));
+            setStatus('上传被拦下：本地内容水位无效（服务器不接受）');
+            return;
+          }
+          if (e && isUploadExistsConflict(e.status, e.message)) {
+            msg(root, '#upMsg', uploadExistsText(up.target));
+            setStatus('上传被拦下：目标位置已有同名文件（没勾覆盖）');
+            return;
+          }
+          msg(root, '#upMsg', e && e.message ? e.message : String(e));
+        });
     }, '上传');
+    var root = $('modalRoot');
+    if (!root) return;
+    ['#upFile', '#upDir', '#upRename', '#upOver'].forEach(function (sel) {
+      var n = root.querySelector(sel);
+      if (!n) return;
+      n.addEventListener('change', function () { syncUploadHashNote(root); });
+      n.addEventListener('input', function () { syncUploadHashNote(root); });
+    });
+    syncUploadHashNote(root); // 打开时先说一句，用户点「上传」之前就知道这次会不会被拦
+  }
+
+  // uploadWatermark：这次上传要不要带水位、目标是哪个路径。
+  // 条件是「勾了覆盖」+「目标就是当前打开的那篇」+「本地记到了水位」三条同时成立。
+  function uploadWatermark(root, fileName) {
+    var target = uploadTargetPath(mval(root, '#upDir'), mval(root, '#upRename') || fileName || '');
+    var over = !!(root.querySelector('#upOver') && root.querySelector('#upOver').checked);
+    if (!over || !target || target !== state.path) return { target: target, hash: '' };
+    return { target: target, hash: state.contentHash || '' };
+  }
+
+  // uploadPickedName：弹窗里挑中的那个文件名（没挑就是空串）。
+  // 说明行必须和真正发请求那一路用同一个目标算法 —— 发请求时文件名取自 file 输入框，
+  // 说明行如果拿空串去算，「只挑文件、子目录与另存名都留空」这种最常见的形状就会算不出目标，
+  // 于是什么也不说（用户看不到「这次会被拦住吗」的提示）。
+  function uploadPickedName(root) {
+    var f = root.querySelector('#upFile');
+    return (f && f.files && f.files[0] && f.files[0].name) ? f.files[0].name : '';
+  }
+
+  // syncUploadHashNote：把上面那个判断结果写进弹窗里那句说明（改哪个字段都重算一遍）。
+  function syncUploadHashNote(root) {
+    var note = root.querySelector('#upHash');
+    if (!note) return;
+    var up = uploadWatermark(root, uploadPickedName(root));
+    if (!up.target) { note.textContent = ''; return; }
+    var t;
+    if (!root.querySelector('#upOver').checked) {
+      t = '没勾「覆盖」：目标位置上已有同名文件时服务器会拒绝这次上传，不会动它。';
+    } else if (up.target !== state.path) {
+      t = '目标是 ' + up.target + '：它不是当前打开的那篇稿件，本地没有它的内容水位，这次覆盖会直接写（不带比对）。';
+    } else if (!up.hash) {
+      t = '目标是当前打开的稿件，但本地没记到它的内容水位（读的时候服务器没给）：这次覆盖会直接写。';
+    } else {
+      t = '目标是当前打开的稿件，会带上它的内容水位：服务器上的正文已经变过时，这次上传会被拦下，不会覆盖。';
+    }
+    note.textContent = t;
   }
 
   function gitStatusPanel() {
     api('/api/git/status').then(function (r) { return r.json(); }).then(function (d) {
       if (!d.isRepo) { setStatus('当前稿件目录不是 Git 仓库'); return; }
       var changes = d.changes || [];
+      // 每一行都是个 diff 入口：路径放在 tr 的 data-diff-file 上（esc() 连引号一起转，
+      // 属性里塞什么都不会提前把标签收掉），行末再给一颗显眼的按钮做提示。
       var rows = changes.map(function (c) {
-        return '<tr><td>' + esc(c.status) + '</td><td>' + esc(c.file) + '</td></tr>';
-      }).join('') || '<tr><td colspan="2">工作区干净</td></tr>';
+        return '<tr class="git-change-row" data-diff-file="' + esc(c.file) + '" title="点这一行看它的 diff">' +
+          '<td>' + esc(c.status) + '</td><td>' + esc(c.file) + '</td>' +
+          '<td class="git-diff-cell"><button type="button" class="diff-btn" data-diff-file="' + esc(c.file) + '">diff</button></td>' +
+          '</tr>';
+      }).join('') || '<tr><td colspan="3">工作区干净</td></tr>';
       var recent = (d.recent || '').split('\n').filter(function (x) { return x.trim(); }).map(esc).join('<br>');
       var html =
-        '<div class="git-line">当前分支：<b>' + esc(d.branch || '') + '</b>　改动 ' + changes.length + ' 个文件</div>' +
-        '<table class="git-table"><thead><tr><th>状态</th><th>文件</th></tr></thead><tbody>' + rows + '</tbody></table>' +
+        '<div class="git-line">当前分支：<b>' + esc(d.branch || '') + '</b>　改动 ' + changes.length +
+        ' 个文件　<span class="git-hint">点文件那一行看 diff</span></div>' +
+        '<table class="git-table git-status-table"><thead><tr><th>状态</th><th>文件</th><th>差异</th></tr></thead>' +
+        '<tbody>' + rows + '</tbody></table>' +
         (recent ? '<div class="git-log"><b>最近提交</b><br>' + recent + '</div>' : '');
       openModal('Git 仓库状态', html, null, '关闭');
+      var root = $('modalRoot');
+      var table = root && root.querySelector('.git-status-table');
+      if (table) {
+        table.addEventListener('click', function (e) {
+          var tr = e.target.closest ? e.target.closest('tr[data-diff-file]') : null;
+          if (!tr) return;
+          openFileDiff(tr.getAttribute('data-diff-file'), false);
+        });
+      }
     }).catch(function (e) { setStatus('读取 Git 状态失败: ' + e.message); });
+  }
+
+  // ---------- 单文件 diff（GET /api/git/diff?path=…&staged=0|1）----------
+  // 后端契约：{ok,file,staged,untracked,binary,truncated,bytes,diff}；非仓库 400、稿件不存在 404、
+  // git 出错带 category。下面「一份 diff 文本进、行数组 / 文案 / HTML 出」的判定全是纯函数
+  // （挂在 window.JE 上，jsunit 那一层直接钉），面板只管 fetch 与往节点里塞。
+  var DIFF_META_RE = /^(?:diff --git |index |new file mode|old file mode|deleted file mode|similarity index|rename from|rename to|copy from|copy to)/;
+
+  // diffRowClass：上色只看行前缀。
+  //   + 绿 / - 红 / @@ 灰；`diff --git`、`index `、`new file mode` 这类文件头归 meta（灰、不加底色），
+  //   免得每个文件那两根 --- / +++ 之外还插一行彩色噪声；其余按原样（ctx）。
+  function diffRowClass(line) {
+    var s = String(line == null ? '' : line);
+    if (DIFF_META_RE.test(s)) return 'meta';
+    if (s.charAt(0) === '\\') return 'meta'; // \ No newline at end of file
+    if (s.indexOf('@@') === 0) return 'hunk';
+    if (s.charAt(0) === '+') return 'add';
+    if (s.charAt(0) === '-') return 'del';
+    return 'ctx';
+  }
+
+  // buildDiffRows：unified diff 文本 → [{cls,text}]。空文本给空数组（面板上据此说「没有差异」）。
+  // 行尾的 \r 单独削掉：CRLF 的 diff 在 <pre> 里不显眼，但复制出去的文本会多一个看不见的字符。
+  function buildDiffRows(text) {
+    var s = String(text == null ? '' : text);
+    if (!s) return [];
+    return s.split('\n').map(function (line) {
+      return { cls: diffRowClass(line), text: line.replace(/\r$/, '') };
+    });
+  }
+
+  // diffRowsHtml：每行一个 <div>，文本一律先 esc() 再拼进 HTML —— diff 的内容是用户写进稿件的，
+  // 里面出现 <script> 也只能是可见文本（和 diagRecentHtml 同一口径）。
+  function diffRowsHtml(rows) {
+    return (rows || []).map(function (r) {
+      return '<div class="diff-line diff-' + esc(r.cls) + '">' + esc(r.text) + '</div>';
+    }).join('');
+  }
+
+  // diffScopeText：标题下那句口径说明。基准以后端响应里的 target 为准（HEAD / INDEX），
+  // 请求还没回来（或老响应没有这个字段）时按本轮请求的 staged 兜底说一版。
+  // 两份口径差在哪最常被人问（「我刚存的改动怎么不在 diff 里」），所以两句必须一眼不同。
+  function diffScopeText(target, staged) {
+    var t = String(target == null ? '' : target).trim().toUpperCase();
+    if (t === 'INDEX') return '口径：与暂存区比对（已暂存内容 vs HEAD，git diff --cached）';
+    if (t === 'HEAD') return '口径：与上一次提交比对（工作区内容 vs HEAD，git diff）';
+    if (!t) {
+      return staged
+        ? '口径：与暂存区比对（已暂存内容 vs HEAD，git diff --cached）'
+        : '口径：与上一次提交比对（工作区内容 vs HEAD，git diff）';
+    }
+    return '口径：与 ' + t + ' 比对（按响应里的 target）'; // 后端哪天给新基准就照实说，不硬套 HEAD 那句话
+  }
+
+  // diffNum：字节数一律按整数说；缺字段 / 负数 / NaN 都说 0，不编一个看起来合法的数。
+  function diffNum(v) {
+    var n = Number(v);
+    return isFinite(n) && n > 0 ? Math.round(n) : 0;
+  }
+
+  // diffSummaryText：那几句状态文案（untracked / binary / truncated / 空 diff）。
+  // 一条 diff 可能同时是「未跟踪 + 被截断」，所以拼在一起而不是只挑一句。
+  // bytes 是「这次返回了多少字节」，truncatedBytes 是「还有多少没显示」——两个都得报，
+  // 只报一个的话，用户没法判断自己看到的是全部改动还是一小段。
+  function diffSummaryText(meta) {
+    if (!meta) return '';
+    var bits = [];
+    if (meta.binary) bits.push('二进制文件不显示 diff');
+    if (meta.untracked) bits.push('未跟踪：全文按新增展示');
+    if (meta.truncated) {
+      bits.push('diff 过大已截断（返回 ' + diffNum(meta.bytes) + ' 字节，另有 ' +
+        diffNum(meta.truncatedBytes) + ' 字节未显示）');
+    }
+    if (!bits.length && !String(meta.diff == null ? '' : meta.diff)) bits.push('与上一版没有差异');
+    return bits.join(' ｜ ');
+  }
+
+  function diffBytesText(bytes) {
+    return 'diff ' + diffNum(bytes) + ' 字节';
+  }
+
+  // diffErrText：失败要说成一行可读的话，不能把后端 JSON 甩出来。
+  // 400 在这个接口上有四五种意思（不是仓库 / 路径越界 / 保留目录 / 参数写法不对），
+  // 光看状态码会指错方向，所以先按 body.error 分，认不出的 400 就把原话留着（那几句本来就是中文）。
+  // category 优先：那是 git 自己出的事，信息比状态码多。
+  function diffErrText(status, message, category) {
+    var cat = String(category == null ? '' : category);
+    var m = String(message == null ? '' : message);
+    var code = Number(status) || 0;
+    if (cat) return '读取 diff 失败：' + (m || ('HTTP ' + (code || '?'))) + '（' + cat + '）';
+    if (/不是 Git 仓库/.test(m)) return '看不了 diff：当前稿件目录不是 Git 仓库';
+    if (/path escapes root/.test(m)) return '看不了 diff：这个路径落在稿件根目录之外';
+    if (/reserved path/.test(m)) return '看不了 diff：保留目录里的东西不给看 diff';
+    if (/missing \?path/.test(m)) return '看不了 diff：没带上文件路径';
+    if (code === 404 || /manuscript not found/.test(m)) return '看不了 diff：服务器上找不到这个稿件文件';
+    if (code === 400) return '看不了 diff：' + (m || '请求写法不被接受（400）');
+    return '读取 diff 失败：' + (m || ('HTTP ' + (code || '?')));
+  }
+
+  // openFileDiff：diff 面板。复用 openModal 那一个组件（标题栏 × 与「关闭」都是收尾，
+  // onOk=null 时「取消」按钮不出现），面板里再加两颗：切换口径的复选框 + 复制按钮。
+  function openFileDiff(file, staged) {
+    if (!file) { setStatus('没有选中文件，看不了 diff'); return; }
+    var html =
+      '<div class="diff-scope" id="dfScope">' + esc(diffScopeText('', !!staged)) + '</div>' +
+      '<div class="diff-bar">' +
+      '<span class="diff-bytes" id="dfMeta">正在读取…</span>' +
+      '<label class="chk diff-staged"><input type="checkbox" id="dfStaged"' + (staged ? ' checked' : '') +
+      ' title="同一条 diff 换成比较暂存区（git diff --cached）"> 看已暂存的改动 (--cached)</label>' +
+      '<button type="button" class="btn-line" id="dfCopy">复制 diff 文本</button>' +
+      '</div>' +
+      '<div class="diff-note" id="dfNote" hidden></div>' +
+      '<div class="diff-body" id="dfBody"><div class="diff-empty">（正在读取 diff…）</div></div>' +
+      '<div id="dfMsg" class="modal-msg"></div>';
+    openModal('diff · ' + file, html, null, '关闭');
+    var root = $('modalRoot');
+    if (!root) return;
+    var modal = root.querySelector('.modal');
+    if (modal) modal.classList.add('modal-wide'); // 520px 装不下一行 diff，长行会挤成一竖条
+    var lastText = ''; // 复制按钮用的就是这一份原文，不再从 DOM 里反读
+
+    var box = function (id) { return root.querySelector('#' + id); }; // 面板被别的弹窗顶掉时会是 null
+
+    var showDiff = function (d) {
+      var meta = box('dfMeta'), body = box('dfBody'), note = box('dfNote'), scope = box('dfScope');
+      if (!body) return;
+      lastText = String(d.diff == null ? '' : d.diff);
+      if (scope) scope.textContent = diffScopeText(d.target, !!d.staged);
+      if (meta) meta.textContent = diffBytesText(d.bytes);
+      var sum = diffSummaryText(d);
+      if (note) { note.textContent = sum; note.hidden = !sum; }
+      // 行是 diffRowsHtml 拼的，里面每一行都过过 esc —— 这里插的是我们自己生成的标签，不是原文。
+      // 没有一行时：已经有一句状态说明（binary / 空文件…）就别再补「没有差异」，两者会打架。
+      body.innerHTML = diffRowsHtml(buildDiffRows(lastText)) ||
+        '<div class="diff-empty">（' + (sum ? '这里没有可显示的 diff 正文' : '与上一版没有差异') + '）</div>';
+      body.scrollLeft = 0;
+      body.scrollTop = 0;
+    };
+
+    var fail = function (e) {
+      var body = box('dfBody'), meta = box('dfMeta');
+      if (body) body.innerHTML = '<div class="diff-empty">（读不到 diff）</div>';
+      if (meta) meta.textContent = '读取失败';
+      msg(root, '#dfMsg', diffErrText(e && e.status, e && e.message, e && e.category));
+      setStatus('读取 diff 失败：' + file);
+    };
+
+    var load = function (st) {
+      lastText = '';
+      msg(root, '#dfMsg', '');
+      var meta = box('dfMeta'), body = box('dfBody');
+      if (meta) meta.textContent = '正在读取…';
+      if (body) body.innerHTML = '<div class="diff-empty">（正在读取 diff…）</div>';
+      setStatus('正在读取 diff：' + file + (st ? '（已暂存）' : ''));
+      // staged 只在「看已暂存」时带 =1；不看的这一次干脆不带这个参数 ——
+      // 后端的 staged 只认真 / 1 / yes 这几个写法，缺省才是 false，写个 0 反而会被 400。
+      var url = '/api/git/diff?path=' + encodeURIComponent(file) + (st ? '&staged=1' : '');
+      api(url)
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+          d = d || {};
+          showDiff(d);
+          setStatus('diff：' + (d.file || file) + ' · ' + diffBytesText(d.bytes));
+        })
+        .catch(fail);
+    };
+
+    var ck = box('dfStaged');
+    if (ck) ck.onchange = function () { load(ck.checked); };
+    var copy = box('dfCopy');
+    if (copy) copy.onclick = function () {
+      if (!lastText) { msg(root, '#dfMsg', '没有 diff 文本可复制'); return; }
+      copyDiffText(lastText).then(function (ok) {
+        if (ok) { msg(root, '#dfMsg', ''); setStatus('已复制 diff（' + lastText.length + ' 字符）'); }
+        else { msg(root, '#dfMsg', '复制失败：浏览器不让脚本写剪贴板，请在下面选中后手动 Ctrl+C'); }
+      });
+    };
+
+    load(!!staged);
+  }
+
+  // copyDiffText：优先走 navigator.clipboard（http://127.0.0.1 与 https 都算安全上下文，拿得到）。
+  // 不行的话退回一个离屏 textarea + execCommand('copy')：NAS 上用 http://内网IP 访问时
+  // 剪贴板 API 是 undefined，没有这条路就只有「复制失败」了。返回 Promise<boolean>。
+  function copyDiffText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text).then(function () { return true; }, function () { return legacyCopy(text); });
+    }
+    return Promise.resolve(legacyCopy(text));
+  }
+
+  function legacyCopy(text) {
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-1200px';
+    document.body.appendChild(ta);
+    ta.select();
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+    ta.remove();
+    return !!ok;
   }
 
   function openNewBranch() {
@@ -1922,7 +2381,25 @@
     frpRiskText: FRP_RISK_TEXT,      // 警示文案本体：界面与测试都按它对齐
     frpRiskFix: FRP_RISK_FIX,        // 一句「怎么修」
     labels: OP_LABEL,
-    silentMs: SILENT_MS
+    silentMs: SILENT_MS,
+    // 稿件正文的并发水位（乐观锁）：409 / 400 的分流判定与那几句文案。
+    // 「哪种 409 该被正文这套确认框接管」只能在这里钉 —— 界面那半边（确认框、覆盖重发）归 e2e。
+    isManuscriptConflict: isManuscriptConflict,
+    isBadContentHash: isBadContentHash,
+    manuscriptConflictText: MANUSCRIPT_CONFLICT_TEXT,
+    uploadTargetPath: uploadTargetPath,   // dir + 文件名 → 稿件根下的相对路径（判断「盖的是不是当前那篇」）
+    uploadConflictText: uploadConflictText,
+    uploadBadHashText: uploadBadHashText,
+    isUploadExistsConflict: isUploadExistsConflict, // 上传的另一类 409：没勾覆盖，别和水位撞车混成一句话
+    uploadExistsText: uploadExistsText,
+    // 单文件 diff 面板：一份 unified diff 文本 → 行数组 → 已转义的 HTML，以及那几句状态文案
+    diffRowClass: diffRowClass,
+    buildDiffRows: buildDiffRows,
+    diffRowsHtml: diffRowsHtml,
+    diffScopeText: diffScopeText,
+    diffSummaryText: diffSummaryText,
+    diffBytesText: diffBytesText,
+    diffErrText: diffErrText
   };
 
   document.addEventListener('DOMContentLoaded', init);

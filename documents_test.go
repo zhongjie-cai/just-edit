@@ -678,9 +678,10 @@ func TestHandleFile_postSuccessSavesAtomically(t *testing.T) {
 		t.Fatalf("状态码 = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
 	}
 	var resp struct {
-		OK         bool   `json:"ok"`
-		Path       string `json:"path"`
-		SavedBytes int64  `json:"saved_bytes"`
+		OK          bool   `json:"ok"`
+		Path        string `json:"path"`
+		SavedBytes  int64  `json:"saved_bytes"`
+		ContentHash string `json:"contentHash"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("响应体不是合法 JSON: %v (%s)", err, rec.Body.String())
@@ -697,6 +698,10 @@ func TestHandleFile_postSuccessSavesAtomically(t *testing.T) {
 	}
 	if string(data) != "新内容" {
 		t.Fatalf("落盘内容 = %q", data)
+	}
+	// 复核成功时 contentHash 必须给出，且与盘上正文一致（前端下一轮保存就拿它当水位）。
+	if resp.ContentHash != contentHashHex(data) {
+		t.Fatalf("contentHash = %q, want 盘上正文的哈希 %q", resp.ContentHash, contentHashHex(data))
 	}
 	if leftovers := tmpLeftovers(t, root); len(leftovers) != 0 {
 		t.Fatalf("成功后不该留下临时文件: %v", leftovers)
@@ -732,13 +737,18 @@ func TestHandleFile_postSuccessNilStatInfoYieldsBodyBytes(t *testing.T) {
 		t.Fatalf("状态码 = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
 	}
 	var resp struct {
-		SavedBytes int64 `json:"saved_bytes"`
+		SavedBytes  int64  `json:"saved_bytes"`
+		ContentHash string `json:"contentHash"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("响应体不是合法 JSON: %v (%s)", err, rec.Body.String())
 	}
 	if resp.SavedBytes != int64(len("内容")) {
 		t.Fatalf("info 为 nil 时 saved_bytes 应兜底成请求体长度 %d, got %d", len("内容"), resp.SavedBytes)
+	}
+	// 复核连文件信息都没拿到 → contentHash 刻意留空串（宁缺勿假，见 handleFile 注释）。
+	if resp.ContentHash != "" {
+		t.Fatalf("复核失败时 contentHash 应为空串, got %q", resp.ContentHash)
 	}
 }
 
@@ -1154,9 +1164,10 @@ func TestHandleUpload_successToSubdirWithRename(t *testing.T) {
 		t.Fatalf("状态码 = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
 	}
 	var resp struct {
-		OK   bool   `json:"ok"`
-		Path string `json:"path"`
-		Size int64  `json:"size"`
+		OK          bool   `json:"ok"`
+		Path        string `json:"path"`
+		Size        int64  `json:"size"`
+		ContentHash string `json:"contentHash"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("响应体不是合法 JSON: %v (%s)", err, rec.Body.String())
@@ -1167,6 +1178,10 @@ func TestHandleUpload_successToSubdirWithRename(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(root, "sub", "renamed.md"))
 	if err != nil || string(data) != "hello" {
 		t.Fatalf("落盘内容不对: %q (%v)", data, err)
+	}
+	// 成功响应新增 contentHash：对拷进临时文件的字节算（Rename 后就是盘上正文），不回读。
+	if resp.ContentHash != contentHashHex(data) {
+		t.Fatalf("contentHash = %q, want 上传字节的哈希 %q", resp.ContentHash, contentHashHex(data))
 	}
 }
 
@@ -1552,4 +1567,489 @@ func TestHandleUpload_copyErrorThenCloseError(t *testing.T) {
 	if msg := decodeErrBody(t, rec); rec.Code != http.StatusInternalServerError || msg != "copy boom" {
 		t.Fatalf("状态码 = %d, error = %q, want 500 + copy boom", rec.Code, msg)
 	}
+}
+
+// ---------------- 稿件正文并发水位（X-Content-Hash / If-Content-Hash / ifContentHash） ----------------
+
+// 测：GET 成功额外带出 X-Content-Hash（= 响应正文**字节**的 SHA-256，64 位小写十六进制）；
+// 状态码、Content-Type、正文一字不改；空稿件带空字节的哈希；404 不带水位头。
+func TestHandleFile_getSetsXContentHashHeader(t *testing.T) {
+	root := t.TempDir()
+	docRoot(t, root)
+	const content = "\ufeff# 第一章\r\n主角推开门。\r\n" // BOM + CRLF：哈希按字节算，不是按字符
+	mustWrite(t, filepath.Join(root, "ch01.md"), content)
+
+	rec := httptest.NewRecorder()
+	handleFile(rec, httptest.NewRequest(http.MethodGet, "/api/file?path=ch01.md", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d, want 200", rec.Code)
+	}
+	if got := rec.Header().Get("Content-Type"); got != "text/markdown; charset=utf-8" {
+		t.Fatalf("Content-Type = %q，一字不许改", got)
+	}
+	if rec.Body.String() != content {
+		t.Fatalf("正文被改写了: %q", rec.Body.String())
+	}
+	if got, want := rec.Header().Get("X-Content-Hash"), contentHashHex([]byte(content)); got != want {
+		t.Fatalf("X-Content-Hash = %q, want %q", got, want)
+	}
+
+	mustWrite(t, filepath.Join(root, "empty.md"), "")
+	rec2 := httptest.NewRecorder()
+	handleFile(rec2, httptest.NewRequest(http.MethodGet, "/api/file?path=empty.md", nil))
+	if got, want := rec2.Header().Get("X-Content-Hash"), contentHashHex(nil); got != want {
+		t.Fatalf("空稿件 X-Content-Hash = %q, want 空字节哈希 %q（e3b0…，不是缺省）", got, want)
+	}
+
+	rec3 := httptest.NewRecorder()
+	handleFile(rec3, httptest.NewRequest(http.MethodGet, "/api/file?path=ghost.md", nil))
+	if rec3.Code != http.StatusNotFound || rec3.Header().Get("X-Content-Hash") != "" {
+		t.Fatalf("404 不该带水位头: status=%d header=%q", rec3.Code, rec3.Header().Get("X-Content-Hash"))
+	}
+}
+
+// 测：POST 带正确水位 → 200，响应 contentHash 与盘上正文一致（新水位的闭环：前端拿它存下一轮）。
+func TestHandleFile_postFreshWatermarkReturnsDiskContentHash(t *testing.T) {
+	root := t.TempDir()
+	docRoot(t, root)
+	mustWrite(t, filepath.Join(root, "note.md"), "旧正文")
+
+	req := httptest.NewRequest(http.MethodPost, "/api/file?path=note.md", strings.NewReader("新正文"))
+	req.Header.Set("If-Content-Hash", contentHashHex([]byte("旧正文")))
+	rec := httptest.NewRecorder()
+	handleFile(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		SavedBytes  int64  `json:"saved_bytes"`
+		ContentHash string `json:"contentHash"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("响应体不是合法 JSON: %v (%s)", err, rec.Body.String())
+	}
+	data, err := os.ReadFile(filepath.Join(root, "note.md"))
+	if err != nil || string(data) != "新正文" {
+		t.Fatalf("落盘不对: %q (%v)", data, err)
+	}
+	if resp.ContentHash != contentHashHex(data) || resp.ContentHash != contentHashHex([]byte("新正文")) {
+		t.Fatalf("contentHash = %q, want 盘上正文的哈希", resp.ContentHash)
+	}
+	if resp.SavedBytes != int64(len("新正文")) {
+		t.Fatalf("saved_bytes = %d，原有字段不许变", resp.SavedBytes)
+	}
+	if leftovers := tmpLeftovers(t, root); len(leftovers) != 0 {
+		t.Fatalf("留下临时文件: %v", leftovers)
+	}
+}
+
+// 测：过期水位 → 409 恰好那句文案；盘上内容仍旧；没有任何 *.tmp-* 残留
+// （检查排在 MkdirAll / CreateTemp 之前：绝不写盘、绝不建临时文件）。
+func TestHandleFile_postStaleWatermark409TouchesNothing(t *testing.T) {
+	root := t.TempDir()
+	docRoot(t, root)
+	mustWrite(t, filepath.Join(root, "note.md"), "旧正文")
+
+	req := httptest.NewRequest(http.MethodPost, "/api/file?path=note.md", strings.NewReader("覆盖尝试"))
+	req.Header.Set("If-Content-Hash", contentHashHex([]byte("我当初读到的正文")))
+	rec := httptest.NewRecorder()
+	handleFile(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("状态码 = %d, want 409 (body: %s)", rec.Code, rec.Body.String())
+	}
+	if msg := decodeErrBody(t, rec); msg != "manuscript changed concurrently, reload first" {
+		t.Fatalf("error = %q, want 恰好 manuscript changed concurrently, reload first", msg)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "note.md")); err != nil || string(data) != "旧正文" {
+		t.Fatalf("409 时动了稿件: %q (%v)", data, err)
+	}
+	if leftovers := tmpLeftovers(t, root); len(leftovers) != 0 {
+		t.Fatalf("409 留下了临时文件: %v", leftovers)
+	}
+}
+
+// 测：不带水位（或头值为空串）→ 行为与从前一字不差；成功响应同样新增 contentHash。
+func TestHandleFile_postWithoutWatermarkStillWorks(t *testing.T) {
+	root := t.TempDir()
+	docRoot(t, root)
+	mustWrite(t, filepath.Join(root, "note.md"), "旧正文")
+
+	rec := httptest.NewRecorder()
+	handleFile(rec, httptest.NewRequest(http.MethodPost, "/api/file?path=note.md", strings.NewReader("新正文")))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("不带水位状态码 = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		ContentHash string `json:"contentHash"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("响应体不是合法 JSON: %v", err)
+	}
+	if resp.ContentHash != contentHashHex([]byte("新正文")) {
+		t.Fatalf("contentHash = %q, want 新正文的哈希", resp.ContentHash)
+	}
+
+	// 头在但值为空串 = 当作没带（向后兼容口径）。
+	req2 := httptest.NewRequest(http.MethodPost, "/api/file?path=note.md", strings.NewReader("又一轮"))
+	req2.Header.Set("If-Content-Hash", "")
+	rec2 := httptest.NewRecorder()
+	handleFile(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("空串水位状态码 = %d, want 200 (body: %s)", rec2.Code, rec2.Body.String())
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "note.md")); err != nil || string(data) != "又一轮" {
+		t.Fatalf("空串水位下没照常保存: %q (%v)", data, err)
+	}
+}
+
+// 测：水位形状不是 64 位十六进制 → 400 invalid content hash，且在任何磁盘操作之前收手：
+// 已存在的稿件一字不动、不存在的稿件绝不因 400 被创建、不留临时文件。
+func TestHandleFile_postMalformedWatermark400BeforeAnyDiskTouch(t *testing.T) {
+	root := t.TempDir()
+	docRoot(t, root)
+	mustWrite(t, filepath.Join(root, "note.md"), "旧正文")
+
+	const good = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	bad := []struct{ in, why string }{
+		{"abc", "太短"},
+		{good[:63], "63 位"},
+		{good + "a", "65 位"},
+		{"z3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "64 位但含非 hex 字符"},
+		{good[:20] + " " + good[21:], "64 字节里混空格"},
+	}
+	for _, c := range bad {
+		for _, p := range []string{"note.md", "fresh.md"} { // 已存在 / 不存在：都必须 400 且没碰磁盘
+			req := httptest.NewRequest(http.MethodPost, "/api/file?path="+p, strings.NewReader("正文"))
+			req.Header.Set("If-Content-Hash", c.in)
+			rec := httptest.NewRecorder()
+			handleFile(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("path=%s（%s）状态码 = %d, want 400 (body: %s)", p, c.why, rec.Code, rec.Body.String())
+			}
+			if msg := decodeErrBody(t, rec); msg != "invalid content hash" {
+				t.Errorf("path=%s（%s）error = %q, want 恰好 invalid content hash", p, c.why, msg)
+			}
+		}
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "note.md")); err != nil || string(data) != "旧正文" {
+		t.Fatalf("400 动了已存在的稿件: %q (%v)", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "fresh.md")); !os.IsNotExist(err) {
+		t.Fatalf("400 竟然创建了新稿件: %v", err)
+	}
+	if leftovers := tmpLeftovers(t, root); len(leftovers) != 0 {
+		t.Fatalf("400 留下了临时文件: %v", leftovers)
+	}
+}
+
+// 测：新建稿件带任意（形状合法、甚至明显对不上）的水位 → 照常成功：没有旧版本就谈不上并发覆盖。
+func TestHandleFile_postNewFileIgnoresWatermark(t *testing.T) {
+	root := t.TempDir()
+	docRoot(t, root)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/file?path=sub/fresh.md", strings.NewReader("新稿件"))
+	req.Header.Set("If-Content-Hash", contentHashHex([]byte("某个根本不存在的旧正文")))
+	rec := httptest.NewRecorder()
+	handleFile(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	data, err := os.ReadFile(filepath.Join(root, "sub", "fresh.md"))
+	if err != nil || string(data) != "新稿件" {
+		t.Fatalf("新稿件没落盘: %q (%v)", data, err)
+	}
+	var resp struct {
+		ContentHash string `json:"contentHash"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("响应体不是合法 JSON: %v", err)
+	}
+	if resp.ContentHash != contentHashHex([]byte("新稿件")) {
+		t.Fatalf("contentHash = %q, want 盘上正文的哈希", resp.ContentHash)
+	}
+}
+
+// 测：水位比较大小写不敏感——全大写且相等 → 200；全大写但已过期 → 仍是 409（形状合法，不混进 400）。
+func TestHandleFile_postWatermarkComparisonIsCaseInsensitive(t *testing.T) {
+	root := t.TempDir()
+	docRoot(t, root)
+	mustWrite(t, filepath.Join(root, "note.md"), "正文A")
+
+	req := httptest.NewRequest(http.MethodPost, "/api/file?path=note.md", strings.NewReader("正文C"))
+	req.Header.Set("If-Content-Hash", strings.ToUpper(contentHashHex([]byte("正文A"))))
+	rec := httptest.NewRecorder()
+	handleFile(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("全大写且相等的应放行: 状态码 = %d (body: %s)", rec.Code, rec.Body.String())
+	}
+
+	// 此刻盘上已是「正文C」；再拿「正文A」的大写水位去存 → 不等，409。
+	req2 := httptest.NewRequest(http.MethodPost, "/api/file?path=note.md", strings.NewReader("正文D"))
+	req2.Header.Set("If-Content-Hash", strings.ToUpper(contentHashHex([]byte("正文A"))))
+	rec2 := httptest.NewRecorder()
+	handleFile(rec2, req2)
+	if rec2.Code != http.StatusConflict {
+		t.Fatalf("大写过期水位状态码 = %d, want 409 (body: %s)", rec2.Code, rec2.Body.String())
+	}
+	if msg := decodeErrBody(t, rec2); msg != "manuscript changed concurrently, reload first" {
+		t.Fatalf("error = %q", msg)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "note.md")); err != nil || string(data) != "正文C" {
+		t.Fatalf("409 时动了稿件: %q (%v)", data, err)
+	}
+}
+
+// 测：水位合法，但已存在的稿件读不出内容（权限、杀软占用）→ 500 带原话：
+// 核验不了水位就绝不盲写；也不回 409——「并发改过」是没证据的结论。
+// POST 这条流程里 handler 只在水位这一步用 os.ReadFile，打桩它即可。
+func TestHandleFile_postWatermarkUnreadableExistingManuscript500(t *testing.T) {
+	root := t.TempDir()
+	docRoot(t, root)
+	mustWrite(t, filepath.Join(root, "note.md"), "旧正文")
+
+	m := gomocker.NewMocker(t)
+	m.Stub(os.ReadFile).Returns(nil, errors.New("read boom: 拒绝访问")).Once()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/file?path=note.md", strings.NewReader("盲写覆盖"))
+	req.Header.Set("If-Content-Hash", contentHashHex([]byte("旧正文")))
+	rec := httptest.NewRecorder()
+	handleFile(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("状态码 = %d, want 500 (body: %s)", rec.Code, rec.Body.String())
+	}
+	if msg := decodeErrBody(t, rec); msg != "read boom: 拒绝访问" {
+		t.Fatalf("error = %q, want 读失败的原话", msg)
+	}
+	// 事后查盘必须绕开打桩：gomocker v2 的 Stub 超数时按钳制重复最后一组返回值（原函数到用例
+	// 收尾才还原），这里再调 os.ReadFile 读到的会是桩——改用 os.Open 亲自看盘上是什么样。
+	f, oerr := os.Open(filepath.Join(root, "note.md"))
+	if oerr != nil {
+		t.Fatalf("核验失败后打不开稿件: %v", oerr)
+	}
+	data, rerr := io.ReadAll(f)
+	_ = f.Close()
+	if rerr != nil || string(data) != "旧正文" {
+		t.Fatalf("核验失败时动了稿件: %q (%v)", data, rerr)
+	}
+	if leftovers := tmpLeftovers(t, root); len(leftovers) != 0 {
+		t.Fatalf("500 留下了临时文件: %v", leftovers)
+	}
+}
+
+// 测：写盘成功但复核那一步 os.Stat 报错 → 仍 200、saved_bytes 走既有兜底，
+// 而 contentHash 刻意留空串：那一刻对盘上正文没把握，报一个「看起来很合法」的哈希
+// 会让前端拿它当水位去存下一轮，把假保证锁进乐观锁里。（打桩姿势同 NilStatInfo 用例：
+// MkdirAll / Rename 先 stub 成 no-op，免得被 MkdirAll 内部的 os.Stat 抢先消耗。）
+func TestHandleFile_postVerificationFailureLeavesContentHashEmpty(t *testing.T) {
+	root := t.TempDir()
+	docRoot(t, root)
+	mustWrite(t, filepath.Join(root, "note.md"), "旧")
+
+	m := gomocker.NewMocker(t)
+	m.Stub(os.MkdirAll).Returns(nil).Once()
+	m.Stub(os.Rename).Returns(nil).Once()
+	m.Stub(os.Stat).Returns(nil, errors.New("stat boom: 拒绝访问")).Once()
+
+	rec := httptest.NewRecorder()
+	handleFile(rec, httptest.NewRequest(http.MethodPost, "/api/file?path=note.md", strings.NewReader("新正文")))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		SavedBytes  int64  `json:"saved_bytes"`
+		ContentHash string `json:"contentHash"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("响应体不是合法 JSON: %v", err)
+	}
+	if resp.SavedBytes != int64(len("新正文")) {
+		t.Fatalf("saved_bytes = %d, want 按请求体兜底 %d", resp.SavedBytes, len("新正文"))
+	}
+	if resp.ContentHash != "" {
+		t.Fatalf("复核失败时 contentHash 应为空串（宁缺勿假）, got %q", resp.ContentHash)
+	}
+}
+
+// 测：上传带正确水位 + overwrite → 200；contentHash = 上传字节的哈希（与盘上一致）；原有字段不变。
+func TestHandleUpload_freshWatermarkOverwriteReturnsContentHash(t *testing.T) {
+	root := t.TempDir()
+	docRoot(t, root)
+	mustWrite(t, filepath.Join(root, "dup.md"), "old")
+
+	req := multipartUploadRequest(t, "/api/upload",
+		map[string]string{"overwrite": "true", "ifContentHash": contentHashHex([]byte("old"))}, "dup.md", "new")
+	rec := httptest.NewRecorder()
+	handleUpload(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		OK          bool   `json:"ok"`
+		Path        string `json:"path"`
+		Size        int64  `json:"size"`
+		ContentHash string `json:"contentHash"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("响应体不是合法 JSON: %v", err)
+	}
+	if !resp.OK || resp.Path != "dup.md" || resp.Size != int64(len("new")) {
+		t.Fatalf("原有字段被改动: %#v", resp)
+	}
+	data, err := os.ReadFile(filepath.Join(root, "dup.md"))
+	if err != nil || string(data) != "new" {
+		t.Fatalf("覆盖失败: %q (%v)", data, err)
+	}
+	if resp.ContentHash != contentHashHex(data) || resp.ContentHash != contentHashHex([]byte("new")) {
+		t.Fatalf("contentHash = %q, want 上传字节（=盘上正文）的哈希", resp.ContentHash)
+	}
+}
+
+// 测：上传带过期水位（即便勾选了 overwrite）→ 409 同一句文案；目标不动、不留临时文件。
+// 乐观锁压在「覆盖」之上：勾选覆盖 ≠ 放弃水位。
+func TestHandleUpload_staleWatermark409TouchesNothing(t *testing.T) {
+	root := t.TempDir()
+	docRoot(t, root)
+	mustWrite(t, filepath.Join(root, "dup.md"), "old")
+
+	req := multipartUploadRequest(t, "/api/upload",
+		map[string]string{"overwrite": "true", "ifContentHash": contentHashHex([]byte("别人的版本"))}, "dup.md", "new")
+	rec := httptest.NewRecorder()
+	handleUpload(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("状态码 = %d, want 409 (body: %s)", rec.Code, rec.Body.String())
+	}
+	if msg := decodeErrBody(t, rec); msg != "manuscript changed concurrently, reload first" {
+		t.Fatalf("error = %q, want 恰好 manuscript changed concurrently, reload first", msg)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "dup.md")); err != nil || string(data) != "old" {
+		t.Fatalf("409 时动了目标: %q (%v)", data, err)
+	}
+	if leftovers := tmpLeftovers(t, root); len(leftovers) != 0 {
+		t.Fatalf("409 留下了临时文件: %v", leftovers)
+	}
+}
+
+// 测：两种 409 并存时，「同名已存在且未覆盖」的判定优先（它的先后顺序没被水位动过）。
+func TestHandleUpload_existsConflict409PrecedesWatermark409(t *testing.T) {
+	root := t.TempDir()
+	docRoot(t, root)
+	mustWrite(t, filepath.Join(root, "dup.md"), "old")
+
+	req := multipartUploadRequest(t, "/api/upload",
+		map[string]string{"ifContentHash": contentHashHex([]byte("错水位"))}, "dup.md", "new")
+	rec := httptest.NewRecorder()
+	handleUpload(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("状态码 = %d, want 409 (body: %s)", rec.Code, rec.Body.String())
+	}
+	if msg := decodeErrBody(t, rec); !strings.Contains(msg, "文件已存在") {
+		t.Fatalf("error = %q, 应优先老文案「文件已存在」（水位判定不许抢它的顺序）", msg)
+	}
+}
+
+// 测：上传水位形状非法 → 400 invalid content hash；目标存在与否都止步于任何落盘动作之前。
+func TestHandleUpload_malformedWatermark400(t *testing.T) {
+	root := t.TempDir()
+	docRoot(t, root)
+	mustWrite(t, filepath.Join(root, "dup.md"), "old")
+
+	for _, name := range []string{"dup.md", "fresh.md"} {
+		req := multipartUploadRequest(t, "/api/upload",
+			map[string]string{"overwrite": "true", "ifContentHash": "not-a-hash"}, name, "new")
+		rec := httptest.NewRecorder()
+		handleUpload(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: 状态码 = %d, want 400 (body: %s)", name, rec.Code, rec.Body.String())
+		}
+		if msg := decodeErrBody(t, rec); msg != "invalid content hash" {
+			t.Errorf("%s: error = %q, want 恰好 invalid content hash", name, msg)
+		}
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "dup.md")); err != nil || string(data) != "old" {
+		t.Fatalf("400 动了已存在目标: %q (%v)", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "fresh.md")); !os.IsNotExist(err) {
+		t.Fatalf("400 创建了不存在的目标: %v", err)
+	}
+	if leftovers := tmpLeftovers(t, root); len(leftovers) != 0 {
+		t.Fatalf("400 留下了临时文件: %v", leftovers)
+	}
+}
+
+// 测：目标不存在 + 过期（形状合法）水位 → 放行：新建上传没有可被并发覆盖的旧版本；
+// 成功响应同样带 contentHash。
+func TestHandleUpload_missingTargetIgnoresStaleWatermark(t *testing.T) {
+	root := t.TempDir()
+	docRoot(t, root)
+
+	req := multipartUploadRequest(t, "/api/upload",
+		map[string]string{"ifContentHash": contentHashHex([]byte("不存在的旧版本"))}, "fresh.md", "新稿件")
+	rec := httptest.NewRecorder()
+	handleUpload(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	data, err := os.ReadFile(filepath.Join(root, "fresh.md"))
+	if err != nil || string(data) != "新稿件" {
+		t.Fatalf("新上传没落盘: %q (%v)", data, err)
+	}
+	var resp struct {
+		ContentHash string `json:"contentHash"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("响应体不是合法 JSON: %v", err)
+	}
+	if resp.ContentHash != contentHashHex([]byte("新稿件")) {
+		t.Fatalf("contentHash = %q, want 上传字节的哈希", resp.ContentHash)
+	}
+}
+
+// 测：上传水位同样大小写不敏感（全大写相等 → 放行）；
+// 目标已存在但读不出内容 + 带水位 → 500，与 /api/file 一条口径。
+func TestHandleUpload_watermarkCaseInsensitiveAndUnreadableTarget(t *testing.T) {
+	t.Run("大写相等水位放行", func(t *testing.T) {
+		root := t.TempDir()
+		docRoot(t, root)
+		mustWrite(t, filepath.Join(root, "dup.md"), "old")
+
+		req := multipartUploadRequest(t, "/api/upload",
+			map[string]string{"overwrite": "true", "ifContentHash": strings.ToUpper(contentHashHex([]byte("old")))}, "dup.md", "new")
+		rec := httptest.NewRecorder()
+		handleUpload(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("状态码 = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+		}
+	})
+	t.Run("已存在但读不出 → 500", func(t *testing.T) {
+		root := t.TempDir()
+		docRoot(t, root)
+		mustWrite(t, filepath.Join(root, "dup.md"), "old")
+
+		m := gomocker.NewMocker(t)
+		m.Stub(os.ReadFile).Returns(nil, errors.New("read boom: 拒绝访问")).Once()
+
+		req := multipartUploadRequest(t, "/api/upload",
+			map[string]string{"overwrite": "true", "ifContentHash": contentHashHex([]byte("old"))}, "dup.md", "new")
+		rec := httptest.NewRecorder()
+		handleUpload(rec, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("状态码 = %d, want 500 (body: %s)", rec.Code, rec.Body.String())
+		}
+		if msg := decodeErrBody(t, rec); msg != "read boom: 拒绝访问" {
+			t.Fatalf("error = %q, want 读失败的原话", msg)
+		}
+		// 同上：os.ReadFile 正被钳制的桩占着，事后查盘走 os.Open。
+		f, oerr := os.Open(filepath.Join(root, "dup.md"))
+		if oerr != nil {
+			t.Fatalf("核验失败后打不开目标: %v", oerr)
+		}
+		data, rerr := io.ReadAll(f)
+		_ = f.Close()
+		if rerr != nil || string(data) != "old" {
+			t.Fatalf("核验失败时动了目标: %q (%v)", data, rerr)
+		}
+		if leftovers := tmpLeftovers(t, root); len(leftovers) != 0 {
+			t.Fatalf("500 留下了临时文件: %v", leftovers)
+		}
+	})
 }

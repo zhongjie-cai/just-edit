@@ -12,6 +12,8 @@ package main
 //	go test -count=1 -gcflags=all=-l -run TestIntegration ./...
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -328,6 +330,81 @@ func TestIntegration_ConcurrentEditorsBlockedBySavedAt(t *testing.T) {
 	env.needSavedAtOnDisk(ok3, rel)
 	if strings.Join(integListNames(t, env.get(q).needJSON(t)), ",") != "x3" {
 		t.Fatal("最终状态不是 A 的新版本")
+	}
+}
+
+// 场景：同一篇稿件上**两套互不相干的水位** —— 正文用内容哈希（乐观锁），标注用 savedAt。
+// 钉的是跨模块隔离：改正文不会让标注写入 409，写标注也不会让正文保存 409；
+// 而正文水位失败时必须一个字节都不写、也不许动标注存储。
+func TestIntegration_ManuscriptHashWatermarkIsIndependentOfAnnotationSavedAt(t *testing.T) {
+	env := newAPIEnv(t)
+	const rel = "两把水位.md"
+	fileURL := "/api/file?" + apiQ(map[string]string{"path": rel})
+	annURL := "/api/annotations?" + apiQ(map[string]string{"path": rel})
+	hashOf := func(s string) string { sum := sha256.Sum256([]byte(s)); return hex.EncodeToString(sum[:]) }
+	save := func(body, hash string) *apiResp {
+		h := http.Header{}
+		if hash != "" {
+			h.Set("If-Content-Hash", hash)
+		}
+		return env.sendWithHeader(http.MethodPost, fileURL, strings.NewReader(body), "text/plain", h)
+	}
+
+	env.writeManuscript(rel, "# 初稿\n")
+	env.postJSON(annURL, `{"annotations":[`+integAnn("w1", "comment", 2, 5, "稿", "第一轮意见")+`]}`).
+		needStatus(t, http.StatusOK)
+
+	// 1) 正文保存走水位：读稿件 → 拿哈希 → 带哈希保存 → 200
+	read := env.get(fileURL).needStatus(t, http.StatusOK)
+	hash1 := read.header.Get("X-Content-Hash")
+	if hash1 != hashOf("# 初稿\n") {
+		t.Fatalf("GET 带出的水位不对: %q", hash1)
+	}
+	annBefore := env.mustReadAnnotationsDisk(rel)
+	saved := save("# 初稿（改过一笔）\n", hash1).needStatus(t, http.StatusOK).needJSON(t)
+	if saved["contentHash"] != hashOf("# 初稿（改过一笔）\n") {
+		t.Fatalf("保存响应里的新水位不对: %#v", saved["contentHash"])
+	}
+	// 改了正文，标注存储必须原样不动（跨模块隔离）
+	if env.mustReadAnnotationsDisk(rel) != annBefore {
+		t.Fatal("保存正文动到了标注存储")
+	}
+
+	// 2) 标注写入用的 savedAt 水位与正文互不影响：正文刚改过，标注旧水位照样能写
+	annWatermark := env.get(annURL).needStatus(t, http.StatusOK).needJSON(t)["savedAt"].(string)
+	env.postJSON(annURL, `{"annotations":[`+integAnn("w2", "highlight", 2, 5, "稿", "第二轮标记")+
+		`],"ifSavedAt":`+jsonString(annWatermark)+`}`).needStatus(t, http.StatusOK)
+
+	// 3) 正文水位过期 → 409：正文与标注存储都不许被碰
+	env.writeManuscript(rel, "# 外面改过的\n")
+	conflict := save("# 我这边改的\n", hash1).needStatus(t, http.StatusConflict).needJSON(t)
+	if msg, _ := conflict["error"].(string); !strings.Contains(msg, "manuscript changed concurrently") {
+		t.Fatalf("正文 409 文案不对: %q", msg)
+	}
+	if env.readRoot(rel) != "# 外面改过的\n" {
+		t.Fatalf("正文 409 却写进了盘: %q", env.readRoot(rel))
+	}
+	if env.mustReadAnnotationsDisk(rel) == annBefore {
+		t.Fatal("第二步写的标注没落盘（被正文的 409 牵连了）")
+	}
+	if leftovers := tmpLeftovers(t, env.root); len(leftovers) != 0 {
+		t.Errorf("正文 409 留下了临时文件: %v", leftovers)
+	}
+
+	// 4) 标注侧的 409 也不会挡住正文保存：拿新哈希正常存
+	newHash := env.get(fileURL).needStatus(t, http.StatusOK).header.Get("X-Content-Hash")
+	env.postJSON(annURL, `{"annotations":[`+integAnn("w3", "comment", 0, 1, "稿", "过期写入")+
+		`],"ifSavedAt":`+jsonString(annWatermark)+`}`).needStatus(t, http.StatusConflict)
+	save("# 外面改过的（再改一笔）\n", newHash).needStatus(t, http.StatusOK)
+	if env.readRoot(rel) != "# 外面改过的（再改一笔）\n" {
+		t.Errorf("标注的 409 牵连到了正文保存: %q", env.readRoot(rel))
+	}
+	// 两套水位此刻各自独立前进
+	if h := env.get(fileURL).needStatus(t, http.StatusOK).header.Get("X-Content-Hash"); h != hashOf("# 外面改过的（再改一笔）\n") {
+		t.Errorf("正文水位没跟着最后一次保存走: %q", h)
+	}
+	if got := env.get(annURL).needStatus(t, http.StatusOK).needJSON(t)["savedAt"].(string); got == annWatermark {
+		t.Error("标注水位没有前进")
 	}
 }
 

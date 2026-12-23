@@ -47,7 +47,7 @@ node e2e/run.cjs
 5. `Page.navigate` + 等 `Page.loadEventFired`，然后进「就绪」阶段（不算用例）：
    **等登录遮罩出现 → 页内装 fetch 凭据包装器 → 往 `#loginUser` / `#loginPass` 写值并对 `form#loginForm` 派发 `submit` → 轮询等遮罩 hidden、`#fileSelect` 填上、`#docTitle` 变成 `ch01.md`**。
    凭据只活在 `app.js` 的内存里（不写 storage），所以 `Page.reload` 之后必须重新登录一遍：`reloadApp()` = `reloadBare()` + `loginThroughUI()`，`loginThroughUI` 顺带重装包装器（刷新把它一起清了）。失败信息会带上当时的页内登录状态。
-6. 全程监听 `Runtime.exceptionThrown` 与 `Runtime.consoleAPICalled`（`type=error|warning`）：**出现即所在用例失败**，用例 19 再断言累计为 0。
+6. 全程监听 `Runtime.exceptionThrown` 与 `Runtime.consoleAPICalled`（`type=error|warning`）：**出现即所在用例失败**，用例 20 再断言累计为 0。
 7. 收尾：关掉 Network 观察 → 断开 WS → `Browser.close` → 需要时 `taskkill /T /F` 杀进程树 → 杀掉 just-edit 进程（用例 16 换口令重启后的那个 PID）→ 删临时目录（带重试）。
 
 
@@ -120,11 +120,15 @@ catch 顶成「加载失败: login required」；等下一次 frpc 轮询（6 �
   重开对话框会回填；**只给 email** 保存 → `name` 自动回退成刚登录的账户名（`nameSource:"account"`），再重开时回填的
   就是补出来的那一份；两个都留空保存 → 身份被清除 |
 | 18 | Git 远端操作进度 + 「服务器日志 / 诊断」面板：这条钉的是**远端操作有现场 + 诊断面板读的是真日志**。前半走真接口——菜单里有 `data-act="git-diag"` 这一项（在「推送 (push)…」之后），点开后面板三块齐全（`#dgActive` / `#dgRecent` / `#dgLog`，宽版 `modal-wide`）：没操作时第一块写「没有正在进行的 Git 操作」；用例 17 那次失败克隆进了 recent 表（种类「克隆」· 最后一步「抓取远端」· `origin` · `fmtDur` 用时 · 「失败（network）」）；日志区读的是 `/api/logs` 的真行，行首只有一个服务器本地时间戳（不会出现 `at` 与正文自带戳拼成「一行两个时间戳」）、自动滚到底；每 2 秒按 `since=<上次 latest>&limit=500` **增量**刷（Network 侧看游标只前进），`#dgAuto` 取消后不再打 `/api/logs`、这一屏停在原地，勾回来立刻补一轮；**关掉模态后轮询必须停**（`openModal` 的 `onClose`）。后半用页内 `fetch` 桩把一次 504 timeout 的 push 压成 2.5 秒（夹具目录不是仓库、真 push 走不到 `remoteGitRun`，5 分钟上限也不能真等；桩只拦 `/api/git/{remotes,status,op-status,push}`，其余放行）：点「推送」后按钮变「推送中…」并 disabled、`#opProg` 显示「正在推送 (push) ｜ 已用 1 分 20 秒 ｜ 上限 5 分 0 秒」+ `当前步骤：push` + git 最新一行 + 「已经 9 秒 没有新输出」的点破 + 输出尾巴只留 8 行；POST 回来后再读一次现场，显示「本轮推送 (push) ｜ 停在：push ｜ 已用 5 秒 ｜ 上限 5 分 0 秒 ｜ 失败（timeout）」与 git 原话，错误行按 `category` 追加「调大 `JUST_EDIT_GIT_REMOTE_TIMEOUT` / 确认容器能否访问该 host」那句指引，同一行标题镜像进 `#status`；桩自己计数断 `/api/git/push` 只发一次、`op-status` 至少「基准 + 轮询 + 收尾」三发、收尾后不再多打 |
-| 19 | 全程 console error/warning 与未捕获异常累计为 0（400 / 401 / 405 / 409 / 502 这些响应只进浏览器网络日志，不产生 console 条目） |
+| 19 | frp 徽标的鉴权缺口警示：页内给 `/api/frp/status` 挂一份「隧道已连」的快照桩（`setFrpcStatusStub` / `clearFrpcStatusStub`）→ `unprotected=true` 时顶栏徽标 class 带 `risk`（与 `ok` 叠加、`.frp-risk` 那块在 DOM 里有实际尺寸）、文案含「⚠ 隧道已开但未启用登录：/api/* 任何人可读可写」且原有的「frp 已连通 · 1 条代理」不被顶掉；`title` 里给修法（`-login` / `-password` 与两个环境变量）且**不含任何口令**；深浅两套主题下都读得清（文字 vs 底色对比度 ≥4.5，页内现算）；点徽标进详情弹窗（标题「frp 隧道状态」）里同样的警示与修法；`unprotected=false` 与「响应里根本没有 `unprotected` 字段 + 本地已登录」两种情形都退回普通态；撤桩后徽标回到 hidden |
+| 20 | 全程 console error/warning 与未捕获异常累计为 0（400 / 401 / 405 / 409 / 502 这些响应只进浏览器网络日志，不产生 console 条目） |
+| 21 | 稿件正文水位（乐观锁）：Node 侧直接改盘上的 `ch01.md`（= Obsidian 里改过，绕过接口）→ 页内点 `#btnSave` → 状态栏恰为「稿件在别处被改过，已阻止覆盖」，确认框三处文案（标题「稿件在别处被改过」/ 主按钮「载入服务器版本」/ 正文里 `#mcOverwrite`「仍要覆盖（顶掉服务器那版）」/ `.modal-cancel`「取消」）+ 正文里明说「没有写盘」，**断言盘上仍是外部那一份字节**（`assertSameText` 给「从第几个字符起不同」）。取消 → `#source` 一字未动、`#docTitle` 仍带 ` *`、盘上不动；再撞一次点「仍要覆盖」→ 状态栏匹配 `^已覆盖保存 \d+ 字节$`、盘上换成编辑器那一份、星号收回；再撞一次点「载入服务器版本」→ 必须先弹原生 confirm（Node 侧从 `Page.javascriptDialogOpening` 记账里确认弹过），选「取消」→ 状态栏「已保留本地未保存的改动（ch01.md）」、本地那份还在、星号还在、盘上不动，选「继续」→ `#source` 换成服务器那版 + 状态栏匹配 `^已加载 \d+ 条标注$`；最后连点两次「保存」→ 第二次不再 409、不弹确认框，Network 观察里这一轮 `GET /api/file` **0 次**、`POST` 两条都 200（水位是从保存响应的 `contentHash` 刷新的，不回头 GET） |
+| 22 | 上传带水位：走真实入口 `#ddFileMenu button[data-act="upload"]` 开弹窗（`#upFile` / `#upDir` / `#upRename` / `#upOver` / `#upHash` / `#upMsg` 齐全、覆盖默认不勾）。说明行钉的是**自然形状**——只用 `DOM.setFileInputFiles` 挑一份盘上真文件、「目标子目录 / 另存文件名」都留空：什么都没挑时说明行必须为空（不许瞎猜一个目标吓唬用户）；挑了与当前稿件**同名**的文件就必须说话，没勾覆盖 →「没勾「覆盖」：目标位置上已有同名文件时服务器会拒绝这次上传，不会动它。」、勾上覆盖 →「目标是当前打开的稿件，会带上它的内容水位：服务器上的正文已经变过时，这次上传会被拦下，不会覆盖。」；换成**不同名**那份 → 必须点名那个新目标（`目标是 zz-e22-other-name.md：…不是当前打开的那篇稿件…`）；填了「另存文件名」→ 目标跟着换成改名后那一份（与发请求那一路同一个「另存名优先，否则用挑中的文件名」口径）。Node 侧先改盘（本地水位过期）→ 点「上传」→ `#upMsg` 以「已阻止覆盖：」开头并点名稿件、状态栏恰为「稿件在别处被改过，已阻止覆盖」、`/api/upload` 回 409、**盘上不动**；不勾覆盖再传同名 → 状态栏恰为「上传被拦下：目标位置已有同名文件（没勾覆盖）」、`#upMsg` 是另一句（含「同名文件存在时覆盖」、且不含「已阻止覆盖：」——两条 409 没互相接管）、盘上也不动；重新加载稿件后上传（两个字段照旧留空）→ 状态栏「已上传 ch01.md」、盘上换成上传那一份、弹窗自动关；紧接着点「保存」→「已保存 N 字节」且不弹确认框（上传响应里的 `contentHash` 已把本地水位刷新） |
+| 23 | Git 单文件 diff 面板：夹具在稿件根临时 `git init` + 一次基线提交（`fixtures.gitInitRepo`；收尾 `removeGitDir` 删 `.git`，删前给整棵树去只读位——git 的松散对象是 0444，Windows 上不先去只读位删不动），再造出 `ch01.md`=M、`zz-e23-untracked.md`=??、删掉的 `unsafe.md`=D 三种状态。状态表三列表头恰为 状态/文件/差异，每行 `tr[data-diff-file]`（整行可点、`title` 里写着点这一行看 diff）+ `button.diff-btn`；点整行 → 标题 `diff · ch01.md`、`.modal` 带 `modal-wide`、`#dfScope` 以「口径：与上一次提交比对」起首、`#dfMeta` 匹配 `^diff \d+ 字节$`、`#dfStaged` 默认不勾、`#dfCopy` 是「复制 diff 文本」；上色四类 `diff-add`/`diff-del`/`diff-hunk`/`diff-meta` 各至少一行；**XSS**：改动那行写着 `<script>alert(1)</script>` 与 `<img src=x onerror=alert(1)>` → `#dfBody` 里 `script,img` 0 个、那一行的 `textContent` 含原文、那一行自己的 `innerHTML` 里是 `&lt;script&gt;` 而非真标签；**长行**：3220 字符那一行只让 `#dfBody` 横向滚（`scrollWidth > clientWidth`），整页不撑破（`documentElement.scrollWidth <= innerWidth`）；**复制**：`Browser.grantPermissions` 授 clipboard-read/write + `Input.dispatchMouseEvent` 真鼠标点 → 状态栏匹配 `^已复制 diff（\d+ 字符）$`、`#dfMsg` 清空、`clipboard.readText()` 读回来的就是 diff 原文；深浅两套主题下 `.diff-add` / `.diff-del` 的文字 vs 底色对比度都 ≥4.5（与用例 19 同一算法）；`git add` 之后再开面板 → 未暂存口径「diff 0 字节」+ `#dfNote`「与上一版没有差异」+ 正文区「（这里没有可显示的 diff 正文）」（两处分工，不重复说话），勾 `#dfStaged` → 口径换成「与暂存区比对」、URL 带 `&staged=1`，不勾时 URL 里干脆不带 `staged=`（也绝不带 `staged=0`）；未跟踪那份 → `#dfNote` 含「未跟踪」、正文全是新增行；被删掉那份 → `#dfMsg`「看不了 diff：服务器上找不到这个稿件文件」（接口那边是 404）、`#dfMeta`「读取失败」、状态栏「读取 diff 失败：unsafe.md」；右下角那颗是「关闭」，点完 `#modalRoot.innerHTML === ''` |
 
 ## JS 覆盖率（顺带产出）
 
-跑完 19 条用例后会多出一张表：`static/js` 每个文件在**这轮真实操作**下被执行到的行占比，
+跑完 23 条用例后会多出一张表：`static/js` 每个文件在**这轮真实操作**下被执行到的行占比，
 数据来自 CDP 的 `Profiler.startPreciseCoverage` / `takePreciseCoverage`（不是 Coverage 域，
 无头 page target 不认 `Coverage.enable`）。要点：
 
@@ -134,14 +138,21 @@ catch 顶成「加载失败: login required」；等下一次 frpc 轮询（6 �
   `coverage-js-browser.json`（已 gitignore）。
 - 若同目录下有 `coverage-js.json`（先跑 `build.ps1 -Target jstest` 就会生成），表里会多一列「合计」，
   算法是任一层执行到过即算覆盖（合并后 `markdown.js` 与 `annotations.js` 都是 100%）。
-- 下限写在 `run.cjs` 顶部的 `JS_COV_FLOORS`（本机实测 app.js **81.62%** / annotations.js 93.58% / markdown.js 97.66%，
-  下限取 **76 / 90 / 95**：登录遮罩、登录表单、带空格用户名、auth-status 问询、Blob 导出、`requireLoginNow`、
+- 下限写在 `run.cjs` 顶部的 `JS_COV_FLOORS`（本机实测 app.js **86.83%** / annotations.js 93.58% / markdown.js 97.85%，
+  下限取 **80 / 90 / 95**：登录遮罩、登录表单、带空格用户名、auth-status 问询、Blob 导出、`requireLoginNow`、
   下载名两条退路、Git 克隆的菜单条件与失败回滚这些以前点不到的路径把 app.js 抬到 76.87%（下限随之 64 → 70），
   远端操作的现场渲染（`opView` / `runGitOp` 的基准 + 轮询 + 收尾补读）与「服务器日志 / 诊断」面板
   再抬到 81.62%（下限随之 72 → 76）；
+  用例 21 的正文水位三个出口（`reportSaveFailure` / `openManuscriptConflict` / `overwriteManuscript` /
+  `reloadServerCopy`）、用例 22 的上传整块（`openUpload` / `uploadWatermark` / `syncUploadHashNote` 三条说明行 +
+  两类 409 的文案）、用例 23 的 Git 状态表与整个 diff 面板（`gitStatusPanel` / `openFileDiff` / `showDiff` /
+  `fail` / 复制 / `diffRowClass` / `buildDiffRows` / `diffRowsHtml` / `diffScopeText` / `diffSummaryText` /
+  `diffErrText`）把 app.js 从 73.71% 抬到 86.83%（下限随之 76 → 80）；
   下限跟着抬才仍然有「用例被删掉就变红」的效力；
   annotations / markdown 的浏览器层没变化，不动）。不达标整条命令退出码非 0，CI 的 `e2e` job 会因此变红。
-- app.js 剩下没覆盖的三百七十行是 git 各弹窗、上传、frp 状态面板、上一个/下一个稿件这些没点到的路径，
+- app.js 剩下没覆盖的两百九十四行主要是：新建分支 / 切换分支 / 提交变更 / fetch / pull / push 那几个 git 弹窗、
+  上一个·下一个稿件（`stepFile`）、新建稿件的 prompt 路径、标注读取失败与标注保存失败那两个 catch、
+  水位形状非法（`400 invalid content hash`）那两条、diff 的 binary / truncated / 未知 target / 复制退路，
   外加两处刻意留着的：`attemptLogin` 的网络异常 catch（要传输层失败才走得到）与
   `filenameFromDisposition` 里「`filename=` 不带引号」那条正则（现代服务端不会这么发）。
   以前那两处「走不到」的登录代码 —— `requireLoginNow` 与 `exportAs` 的自拼文件名兜底 —— 现在都被用例 16 / 13④ 覆盖到了。
@@ -159,7 +170,11 @@ catch 顶成「加载失败: login required」；等下一次 frpc 轮询（6 �
 - 下载名与落盘：`waitDownloadFile(真名, 超时, 已存在文件名)` 按 `path.parse().name` 认文件（中文 / 空格 / 分号都能对上，也躲开 Chrome 的 `xxx (1).json` 另存），配合 `Browser.downloadWillBegin` 事件用；轮询时会**跳过 `名字.crdownload`**（Chrome 写一半的中间态，
   写完才改名；本机慢的时候用例 13 就被它坑过一次），三处落盘等待也从 8s 放宽到 **20s**（只是等得久一点，
   文件名 / 内容 / 「没有导航」这些判定一点没放松）；用例 13 里的 `exportWithHeaderRewrite(mode, 稿件, 按钮, 期望名)` 会在 Response 阶段改写导出响应头（`drop` 剥掉 `Content-Disposition`、`ascii` 只留 ASCII 兜底名）再点按钮。
-- 抓一闪而过的状态栏文案：`startStatusRecorder()` 挂 `#status` 的 MutationObserver，`waitStatusEntry('前缀')` 在变更记录里等，超时把整条记录打进失败信息（「已登录」「已导出 …」都会被后面的 `setStatus` 顶掉，事后读 `#status` 必然偶发漏）。
+- 抓一闪而过的状态栏文案：`startStatusRecorder()` 挂 `#status` 的 MutationObserver，`waitStatusEntry('前缀')` 在变更记录里等，超时把整条记录打进失败信息（「已登录」「已导出 …」都会被后面的 `setStatus` 顶掉，事后读 `#status` 必然偶发漏）。带数字的文案没法前缀匹配，用 `waitStatusMatch(/^已覆盖保存 \d+ 字节$/)`。
+- 稿件正文与水位（用例 21 / 22）：`readDocFile(rel)` / `writeDocFile(rel, 文本)` / `docAbs(rel)` 在 Node 侧直接读盘改盘（模拟 Obsidian 改稿，绕过接口）；`setSourceText(整段)` / `appendToSource(片段)` 在页内改 `#source` 并派发 `input`（markDirty 才认）；`loadDocAndWait(路径)` 见下面「已知注意点」；`modalTexts({键: 选择器})` 一次掏出弹窗标题 / 主按钮 / 取消 / 正文文案；长文字不等时用 `assertSameText(实际, 期望, 说明)`，失败信息给「长度 X vs Y、从第 N 个字符起不同」，把几千字正文整份打出来再被 clip 截掉等于没给信息。
+- 文件框、剪贴板、真鼠标（用例 22 / 23）：`setFileInput('#upFile', [绝对路径])` 走 CDP `DOM.setFileInputFiles`（挑的是盘上真文件，multipart 也是真的；CDP 不保证派发 change，helper 补一次）；`grantClipboard()` 走 `Browser.grantPermissions`，权限名不被接受就记进观察记录；`trustedClick(选择器)` 走 `Input.dispatchMouseEvent`，给「需要用户激活」的动作（写剪贴板）。
+- 颜色对比度（用例 19 / 23）：`contrastOf(选择器)` 页内现算 WCAG 对比度（与 `frpBadgeState` 同一套相对亮度算法）。
+- Git 夹具（用例 23）：`fixtures.gitInitRepo(dir)` / `fixtures.gitRun(dir, args)` / `fixtures.removeGitDir(dir)`，都在 `fixtures.cjs`，走本机 PATH 里的真 git，身份写在这份临时仓库自己的配置里、不碰用户的全局 gitconfig。
 - 要跨用例带数据（比如标注 id）就用 `global.__e2e = Object.assign({}, global.__e2e, { annId })`；下游用例缺数据时应当显式「依赖用例 N」而不是崩在半路。
 - 夹具在 `e2e/fixtures.cjs`：正文别放会被 Markdown 拆碎的 inline 语法，保证「段落 = 一个文本节点」，选区偏移才稳。
 - 发现但不修的问题往 `observations.push('…')` 里记一行，会打在报告里。
@@ -178,6 +193,13 @@ catch 顶成「加载失败: login required」；等下一次 frpc 轮询（6 �
   以前的写法是 `process.kill(-pid, 'SIGKILL')` 但没有 `detached`，子进程不是组长 → `ESRCH`，日志里那句
   「杀进程失败 kill ESRCH」就是它。
 - 用例之间有先后（3→4→5→6→7→8 共用同一条标注，9→10 共用编辑区，12 在 `concurrent.md` 上留的那 1 条外部标注是 13④ 落盘内容比对的前提，15 收尾的登录态是 16 的前置），单独跑某一条不支持。
+  21 / 22 都在 `ch01.md` 上写来写去（断言落在盘上那一份字节），22 收尾时盘上是「上传那一份又被保存回去」的版本；23 会在稿件根临时 `git init`、把 `unsafe.md` 从盘上删掉、收尾删 `.git`。这三条都在最后，前面的用例不受影响 —— 往后加用例别依赖 `ch01.md` 的夹具原文。
+- `loadDocViaUI` 等的是 `#docTitle` 变成目标路径，而 `loadFile` 在**中段**就把 title 写上了（正文与标注还在路上）。当前显示的本来就是同一篇稿件时它会当场返回，紧跟着写进 `#source` 的正文会被那次还没结束的 loadFile 顶回去（用例 21 第一次就是这么红的）。要立刻改正文就用 `loadDocAndWait`：它等的是 loadFile 收尾那句「已加载 N 条标注」。
+- `planDialog` 排的是**跨用例**的队列：计划了却没弹出来的应答不会自己消失，会把后面用例真正要的那一次顶掉（用例 12 给 `loadFile` 预定的那条 `accept:true` 从来没弹过，把用例 21 的 `accept:false` 吃掉过一次）。runner 现在每条用例结束都清一次并记进观察记录；跑的输出里 confirm 也会写明这次答的是「继续」还是「取消」。要钉「该弹的没弹」，直接看 `dialogLog` 的条数（用例 21 就这么做）。
+- 网络与下载事件比页内文案慢半拍：`Network.responseReceived` 回填 status、`Browser.downloadWillBegin` 推到 browser 端点，都可能晚于页内那句 `setStatus`。判「发了几条 / 各回什么状态码 / 下载了几次」之前先用 `waitNetSettled(片段, 条数)` 与 `waitDownloadBegin(下标)` 等一等（轮询 + 超时，判定本身一点没放松；用例 13 与 21 都各红过一次）。
+- 复制 diff 那条：`grantClipboard()` 走 `Browser.grantPermissions(['clipboard-read','clipboard-write'])`，再用 `trustedClick`（`Input.dispatchMouseEvent`）真点一下。`Runtime.evaluate` 虽然带 `userGesture: true`，但剪贴板权限没授到就会走 `execCommand` 退路，那时候看不回「剪贴板里到底是什么」。用例 23 顺手用 `clipboard.readText()` 比对复制到的原文，读不回来就记观察、不判死。
+- 用例 23 的 XSS 断言看的是「带载荷那一行自己的 `innerHTML`」，不是 `#dfBody.innerHTML.slice(0, 400)`：载荷在中间偏后，截出来的开头几行（`diff --git` / `index` / `---` / `+++`）本来就干净，第一跑就是这么误红的。
+- 用例 23 的 Git 夹具也依赖本机 git（见用例 17 那条）。`fixtures.removeGitDir` 删 `.git` 前会先给整棵树去只读位——git 的松散对象文件是 0444，Windows 上不先去只读位就删不动。删完之后服务端的 `isGitRepo` 还是 true（那是启动时探的、只有 git 命令失败才会翻回去），但 23 是最后一条，没有后面的用例受影响。
 - 登录态是**每一遍、每一次刷新之后**单独建立的：就绪阶段（用例循环之前）登录一次；用例 6 与 11 里的 `reloadApp()` 会重新走一遍遮罩登录；用例 15 用 `reloadBare()` 留在未登录态自己控制节奏。第二遍跑不依赖第一遍留下的任何东西（浏览器 profile 也是每遍新建的临时目录）。
 - 导出下载的证据只有两条：`Browser.downloadWillBegin` 事件（文件名 / `blob:` URL）与临时下载目录里真的出现文件。两条都拿不到时才降级成「只断状态栏文案」并记进观察记录 —— 别把用例做成自证。认文件一律按 `path.parse(f).name`，中文 / 空格 / 分号才靠得住（`第一章 稿件.annotations.json` 与 `第一章 稿件.reviewed.md` 共享同一段主干，整名前缀匹配会互相认错）；同名文件已存在时 Chrome 会另存成 `xxx (1).json`，所以 `waitDownloadFile` 要传「点按钮之前目录里已有的文件名」。
 - 导出 MD 的头注释里嵌了秒级 `time:` 水印，同一份稿件两次导出的字节不会一样（跨秒就不同），比对要先归一化；JSON 没有水印，按全等比。

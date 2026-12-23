@@ -6,6 +6,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const cp = require('node:child_process');
 
 // ch01.md / concurrent.md / sub/another.md：标题 + 纯文本段落，刻意不含会被渲染器拆碎的
 // inline 语法，这样「渲染后纯文本镜像」的字符偏移与段落文本节点一一对应，选区构造才稳定。
@@ -125,6 +126,64 @@ async function removeTempRoot(dir, attempts) {
   }
 }
 
+// ---------------- Git 夹具（用例 23：单文件 diff 面板） ----------------
+// 稿件根目录里临时 `git init` + 一次提交，用完必须 removeGitDir 把 .git 删掉。
+// 走的是本机 PATH 里的真 git（用例 17 本来就已经在调它：git init / remote add / fetch），
+// 所以这里不装任何依赖、也不伪造 git 输出。
+// gitRun 跑一条命令；非 0 退出就把 stderr 原样带进异常，失败信息才有用。
+function gitRun(dir, args) {
+  const r = cp.spawnSync('git', ['-C', dir].concat(args), { encoding: 'utf8' });
+  if (r.error) throw new Error('跑不了本机 git（' + args.join(' ') + '）：' + r.error.message);
+  if (r.status !== 0) {
+    throw new Error('git ' + args.join(' ') + ' 退出码 ' + r.status + '：' +
+      String(r.stderr || r.stdout || '').trim().slice(0, 400));
+  }
+  return String(r.stdout || '').trim();
+}
+
+// gitInitRepo：init + 一次「把目录里现有内容全提交」的基线提交。
+// 提交身份写在这份临时仓库自己的配置里（删 .git 就一起没了），绝不碰用户的全局 gitconfig；
+// commit.gpgsign=false 是给「本机配了 GPG 签名」的开发者兜底，不然 commit 会卡在签名上。
+// 基线里连 .just-edit（标注目录）一起提交，好让 git status 一开始是干净的 ——
+// 之后表里出现的每一行都是用例自己造的。
+function gitInitRepo(dir) {
+  const out = gitRun(dir, ['init', '-q']);
+  gitRun(dir, ['config', 'user.name', 'just-edit e2e']);
+  gitRun(dir, ['config', 'user.email', 'e2e@example.invalid']);
+  gitRun(dir, ['add', '-A']);
+  gitRun(dir, ['-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'e2e 基线提交']);
+  return { branch: gitRun(dir, ['rev-parse', '--abbrev-ref', 'HEAD']), init: String(out || '').trim() };
+}
+
+// removeGitDir：删掉 .git。git 的松散对象文件是只读位（0444），
+// Windows 上 fs.rmSync 撞 EPERM，所以先把整棵树的权限放开再删，删不动就重试几轮。
+function chmodTree(dir) {
+  let entries = [];
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { return; }
+  for (const e of entries) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) chmodTree(p);
+    try { fs.chmodSync(p, 0o666); } catch (err) { /* 动不了就等下一轮删除再说 */ }
+  }
+}
+async function removeGitDir(dir, attempts) {
+  const g = path.join(dir, '.git');
+  const max = attempts || 6;
+  const notes = [];
+  for (let i = 0; i < max; i++) {
+    if (!fs.existsSync(g)) return { ok: true, notes: notes };
+    chmodTree(g);
+    try {
+      fs.rmSync(g, { recursive: true, force: true, maxRetries: 3 });
+    } catch (e) {
+      notes.push('第 ' + (i + 1) + ' 次删 .git 失败: ' + e.message);
+    }
+    if (!fs.existsSync(g)) return { ok: true, notes: notes };
+    await new Promise(function (r) { setTimeout(r, 300); });
+  }
+  return { ok: !fs.existsSync(g), notes: notes };
+}
+
 module.exports = {
   FIXTURES: FIXTURES,
   CH01: CH01,
@@ -136,5 +195,8 @@ module.exports = {
   sortedPaths: sortedPaths,
   createDocsDir: createDocsDir,
   createTempRoot: createTempRoot,
-  removeTempRoot: removeTempRoot
+  removeTempRoot: removeTempRoot,
+  gitRun: gitRun,
+  gitInitRepo: gitInitRepo,
+  removeGitDir: removeGitDir
 };

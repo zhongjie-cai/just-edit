@@ -1823,6 +1823,228 @@ func safeGitPathspec(p string) string {
 	return ""
 }
 
+// ---------------- GET /api/git/diff：单个稿件文件的 unified diff（只读） ----------------
+//
+// 给网页上「Git 改动文件」列表用：点一行就看这一个文件的 diff。三条口径：
+//   - 这是**只读**操作：不进单飞锁（remoteOps / localGitOp）、不加硬超时。那套护栏是给
+//     「会改仓库 / 会走网络」的命令准备的；diff 两条都不碰，也不产生任何写入。
+//   - 未跟踪文件在 `git status --porcelain` 里是 `??`，git 对它不出 diff，服务端自己拼
+//     一份「全是新增」的（见 untrackedDiff）。
+//   - 正文一定先过 redactCred（与 capGitOut 那条链同一口径：藏在 URL 里的令牌不能外泄），
+//     再按 maxGitDiffBytes 截断并置 truncated。
+
+// maxGitDiffBytes 是一次 diff 响应的正文上限（200 KiB）。
+// 界面一次只看一个文件，再大只是把浏览器卡住；超出按字节截断，bytes 给的是**截断前**的
+// 真实字节数，前端据此说「这次没看全」而不是让用户以为这就是全部改动。
+const maxGitDiffBytes = 200 << 10
+
+// gitDiffTargetHead / gitDiffTargetIndex 是响应里 target 字段的两个取值，也是对外契约的一部分：
+// 前端的标题要写「a.md · 与上一次提交比对」还是「a.md · 与暂存区比对」，靠的就是它。
+// 刻意不写成 "a.md:HEAD" 那种混着文件名的形式 —— file 字段必须始终是纯稿件相对路径。
+const (
+	gitDiffTargetHead  = "HEAD"  // 工作区 vs 上一次提交（git diff）
+	gitDiffTargetIndex = "INDEX" // 工作区 vs 暂存区（git diff --cached）
+)
+
+// gitStatusUntracked 看 `git status --porcelain -- <pathspec>` 里有没有未跟踪行（`??`）。
+// 必须按行扫：porcelain 每行是「XY + 空格 + 路径」，整段先 TrimSpace 会把首行 " M x" 的
+// 前导空格削掉（handleGitStatus 里同一个坑，注释也写在那儿）。
+func gitStatusUntracked(out string) bool {
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(strings.TrimRight(line, "\r"), "??") {
+			return true
+		}
+	}
+	return false
+}
+
+// untrackedDiff 给未跟踪文件拼一份「全是新增」的 unified diff：
+//
+//	--- /dev/null
+//	+++ b/<path>
+//	@@ -0,0 +1,N @@
+//	+<每一行>
+//
+// 为什么要服务端自己拼：这个文件从没进过索引，`git diff -- 新文件` 一个字都不出，
+// 可它在 `git status` 里确实是一条改动 —— 列表里点开就是一片空白。
+//
+// N 按行算：切分点是 \n，**末尾没有换行的那一段也算一行**（git 自己也是这么数的）。
+// 文件末尾没有换行时，照 git 的做法在最后一行后面补一行 `\ No newline at end of file`：
+// 不去替用户把换行补上（那等于悄悄改了稿件，diff 与盘上的文件就对不上了），
+// 也不省掉这一行（省掉之后前端会把最后一行当成完整行，照着它回写就多出一个字节）。
+// 空文件没有任何行可加：git 对「新增的空文件」也正是只给两个文件头、不给 @@ 段，这里一致。
+func untrackedDiff(rel, data string) string {
+	var b strings.Builder
+	b.WriteString("--- /dev/null\n+++ b/")
+	b.WriteString(rel)
+	if data == "" {
+		b.WriteString("\n")
+		return b.String()
+	}
+	lines := strings.Split(data, "\n")
+	if last := len(lines) - 1; lines[last] == "" {
+		lines = lines[:last] // 末尾那个换行不算「多出来的一行」
+	}
+	b.WriteString("\n@@ -0,0 +1,")
+	b.WriteString(strconv.Itoa(len(lines)))
+	b.WriteString(" @@\n")
+	for _, ln := range lines {
+		b.WriteString("+")
+		b.WriteString(ln)
+		b.WriteString("\n")
+	}
+	if !strings.HasSuffix(data, "\n") {
+		b.WriteString("\\ No newline at end of file\n")
+	}
+	return b.String()
+}
+
+// capDiffBytes 按字节上限截断 diff 文本，**保留头部**：diff 从上往下读才有意义。
+// 这与 capGitOut「保留尾部」正好相反 —— 那份是命令输出，结论在最后；这份是内容，开头才是上下文。
+//
+// 截断点若落在 UTF-8 多字节字符中间就整字符丢掉：退法与 annotationTruncateReadable 一样
+// （s[cut] 是第一个被丢掉的字节，若它是延续字节 10xxxxxx 就往左退到字符边界）。
+// 半截字符到前端是乱码，而且会把不合法的 UTF-8 写进 JSON。
+func capDiffBytes(s string, max int) (string, bool) {
+	if len(s) <= max {
+		return s, false
+	}
+	cut := max
+	for cut > 0 && s[cut] >= 0x80 && s[cut] < 0xC0 {
+		cut--
+	}
+	return s[:cut], true
+}
+
+// gitDiffBody 组装成功响应体。这十个字段就是对外契约，集中一处，免得两条出口各写歪一次。
+// 参数名用 size：包里有 bytes 这个 import，别再把它遮住。
+// truncatedBytes 单独给出来，是为了让界面能直接说「另有 N 字节没显示」——
+// 只给 bytes（截断前全量）的话，客户端还得自己按 UTF-8 数 diff 的字节数才能算出差额。
+func gitDiffBody(rel, target string, staged, untracked, binary, truncated bool, size int, diff string) map[string]any {
+	skipped := 0
+	if truncated {
+		skipped = size - len(diff)
+	}
+	return map[string]any{
+		"ok":             true,
+		"file":           rel, // 永远是纯稿件相对路径，不拼 :HEAD / :INDEX
+		"target":         target,
+		"staged":         staged,
+		"untracked":      untracked,
+		"binary":         binary,
+		"truncated":      truncated,
+		"bytes":          size,
+		"truncatedBytes": skipped,
+		"diff":           diff,
+	}
+}
+
+// GET /api/git/diff?path=<稿件相对路径>&staged=<0|1>   （staged 缺省 0，只认 "1"，别的写法按 0）
+//
+// 守卫顺序与其余 git 接口一致：方法 → 是否 Git 仓库 → 参数。
+// path 走文件接口那套现成守卫（resolve / 保留目录 / 根外符号链接），之后再加两道 git 自己的：
+// safeGitPathspec 挡住 `:(exclude)…`、`!x` 这类 pathspec magic（resolve 管的是 HTTP 路径，管不到它），
+// 真正交给 git 的 pathspec 再带 `:(literal)` 前缀，免得 `*.md` 这样的写法把别的文件的 diff 也捞进来。
+//
+// 没有改动就是 diff:""，仍然 200（列表里点一个没改动的文件不算错）。
+// 成功形状固定为
+//
+//	{"ok":true,"file":"a.md","target":"HEAD","staged":false,"untracked":false,
+//	 "binary":false,"truncated":false,"bytes":0,"diff":""}
+//
+// file 只放稿件相对路径；「与谁比对」在 target（HEAD / INDEX）里，前端标题照它显示。
+// git 命令失败不自造状态码，一律走 respondGitFailure → classifyGit 的分类表（响应带 category）。
+func handleGitDiff(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "GET only")
+		return
+	}
+	if !isGitRepo {
+		writeErr(w, http.StatusBadRequest, "当前稿件目录不是 Git 仓库")
+		return
+	}
+	// 先把分隔符与两侧空白定成 git 认的样子：resolve 内部也是这么算 abs 的，
+	// 这样「回给前端的 file」「交给 git 的 pathspec」「diff 头里的 b/<path>」是同一个字符串。
+	rel := strings.TrimSpace(strings.ReplaceAll(r.URL.Query().Get("path"), "\\", "/"))
+	if rel == "" {
+		writeErr(w, http.StatusBadRequest, "missing ?path=")
+		return
+	}
+	abs, err := resolve(rel)
+	if err != nil {
+		logWarnf("[git] 拒绝越界 diff 路径 %q（来自 %s）：%v", redactCred(rel), clientIP(r), err)
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if inReservedDir(abs) {
+		logWarnf("[git] 拒绝取保留目录的 diff %q（来自 %s）", rel, clientIP(r))
+		writeErr(w, http.StatusBadRequest, "reserved path")
+		return
+	}
+	if target, bad := symlinkEscape(abs); bad {
+		logWarnf("[git] 拒绝经符号链接越界取 diff %q（解析到根外 %s，来自 %s）", redactCred(rel), target, clientIP(r))
+		writeErr(w, http.StatusBadRequest, "path escapes root")
+		return
+	}
+	if why := safeGitPathspec(rel); why != "" {
+		writeErr(w, http.StatusBadRequest, "文件路径不合法（"+why+"）："+rel)
+		return
+	}
+	// 稿件在盘上不存在 → 404（与标注接口同一句文案）。这一步也保证后面不会把
+	// 「目录里根本没有的东西」交给 git。
+	if _, err := os.Stat(abs); err != nil {
+		writeErr(w, http.StatusNotFound, "manuscript not found")
+		return
+	}
+	staged := r.URL.Query().Get("staged") == "1"
+	target := gitDiffTargetHead // 缺省：工作区 vs 上一次提交
+	if staged {
+		target = gitDiffTargetIndex // 工作区 vs 暂存区
+	}
+	pathspec := ":(literal)" + rel
+
+	// 一次 status 把「未跟踪 / 已跟踪」分开：未跟踪的那条路 git 不出 diff，得自己拼。
+	statusOut, statusErr, err := runGit("status", "--porcelain", "--", pathspec)
+	if err != nil {
+		respondGitFailure(w, statusErr, statusOut, "")
+		return
+	}
+	untracked := gitStatusUntracked(statusOut)
+	var raw string
+	if untracked {
+		data, rerr := os.ReadFile(abs)
+		if rerr != nil {
+			// stat 之后才读不动（被删掉 / 没权限）：按 /api/file GET 的口径给 404，不另造状态码。
+			writeErr(w, http.StatusNotFound, "manuscript not found")
+			return
+		}
+		raw = string(data)
+	} else {
+		args := []string{"diff", "--", pathspec}
+		if staged {
+			args = []string{"diff", "--cached", "--", pathspec}
+		}
+		out, eerr, derr := runGit(args...)
+		if derr != nil {
+			respondGitFailure(w, eerr, out, "")
+			return
+		}
+		raw = out
+	}
+	if strings.IndexByte(raw, 0) >= 0 {
+		// 内容里有 NUL 就按二进制处理（与 git 的判断口径一致）：这种字节塞不进 JSON 正文，
+		// 只给真实字节数，让前端说「这是二进制文件」。
+		writeJSON(w, http.StatusOK, gitDiffBody(rel, target, staged, untracked, true, false, len(raw), ""))
+		return
+	}
+	if untracked {
+		raw = untrackedDiff(rel, raw)
+	}
+	safe := redactCred(raw) // 脱敏一定在分类、截断与写出之前（见文件头那条顺序硬要求）
+	diff, truncated := capDiffBytes(safe, maxGitDiffBytes)
+	writeJSON(w, http.StatusOK, gitDiffBody(rel, target, staged, untracked, false, truncated, len(safe), diff))
+}
+
 // GET /api/git/cred-status  当前是否已加载凭据（只回显用户名 / host，绝不回显密码）
 func handleGitCredStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {

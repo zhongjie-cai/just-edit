@@ -74,8 +74,6 @@ jobs:
           go tool cover -func=coverage.out | grep -v '100.0%' | grep -v '^total:' || true
 
       # 覆盖率红线：两个平台都要求 100.0%。
-      # （frpc 可执行文件名那处平台差异已经参数化成 frpcBinNames(sep)，
-      #   所以不再是「Linux 上物理不可达」的死分支。）
       - name: coverage gate
         shell: bash
         run: |
@@ -121,7 +119,7 @@ jobs:
     name: browser e2e (${{ matrix.os }})
     needs: test
     # 用例本身只要 6 秒左右；超时给 12 分钟，是为了「卡住」时能明确报错并留下日志，
-    # 而不是把 job 的默认 6 小时额度耗光（Linux runner 上曾经收尾日志都打完了进程还不退）。
+    # 而不是把 job 的默认 6 小时额度耗光。
     timeout-minutes: 12
     strategy:
       fail-fast: false

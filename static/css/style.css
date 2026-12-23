@@ -42,6 +42,13 @@
   --c-badge-ink: #333333;
   --ann-del-ink: #a33333;
   --ann-ins-line: #2aa02a;
+  /* 单文件 diff 的行配色：+ 绿 / - 红 / @@ 与文件头灰。
+     底色与文字色成对给出，两套主题下都按「文字压得住底色」（对比度 >4.5:1）挑的。 */
+  --diff-add-bg: #e6f6ec;
+  --diff-add-ink: #11633a;
+  --diff-del-bg: #fbeae8;
+  --diff-del-ink: #a02c25;
+  --diff-meta-ink: #6b7280;
   --shadow-sm: 0 2px 6px rgba(0, 0, 0, .06);
   --shadow-md: 0 6px 20px rgba(0, 0, 0, .12);
   --shadow-lg: 0 12px 40px rgba(0, 0, 0, .2);
@@ -90,6 +97,12 @@
   --c-badge-ink: #f2f5fa;
   --ann-del-ink: #ffa1a1;
   --ann-ins-line: #4ecb71;
+  /* diff 行配色（深色）：底色压深、文字提亮，跟浅色那一对是同一套语义 */
+  --diff-add-bg: #16301f;
+  --diff-add-ink: #7fd8a2;
+  --diff-del-bg: #341d1c;
+  --diff-del-ink: #ff9d97;
+  --diff-meta-ink: #9aa4b2;
   --shadow-sm: 0 2px 6px rgba(0, 0, 0, .45);
   --shadow-md: 0 6px 20px rgba(0, 0, 0, .5);
   --shadow-lg: 0 12px 40px rgba(0, 0, 0, .6);
@@ -357,6 +370,57 @@ button { cursor: pointer; }
 }
 .modal-row button:hover { border-color: var(--accent); color: var(--accent); }
 .modal-row button:disabled { color: var(--muted); cursor: default; }
+/* 破坏性动作（「仍要覆盖」那颗）在弹窗正文里出现时压成危险色，样式与侧栏删除按钮同源 */
+.modal-row button.danger { color: var(--danger); border-color: var(--danger-line); }
+.modal-row button.danger:hover { border-color: var(--danger); color: var(--danger); background: var(--panel-2); }
+
+/* Git 状态面板的改动文件列表：整行都是 diff 入口（行末那颗按钮只是提示，点行任何一处都算） */
+.git-status-table tbody tr.git-change-row { cursor: pointer; }
+.git-status-table tbody tr.git-change-row:hover td { background: var(--hover); }
+.git-status-table .git-diff-cell { width: 58px; text-align: center; }
+.git-hint { font-size: 12px; color: var(--muted); }
+.diff-btn {
+  font-size: 12px; padding: 3px 9px; min-height: 26px; border: 1px solid var(--line);
+  border-radius: 5px; background: var(--panel); color: var(--ink); cursor: pointer;
+}
+.diff-btn:hover { border-color: var(--accent); color: var(--accent); }
+
+/* 单文件 diff 面板：口径说明 + 字节数 / 切暂存 / 复制 那一行 + 状态说明 + diff 本体 */
+.diff-scope { font-size: 12px; color: var(--ink-soft); margin-bottom: 6px; }
+/* 这一行叫 diff-bar 而不是 diff-meta：diff 正文里的「文件头行」也带 diff-meta 这个类，
+   同名会让每一行都被这条 flex 规则管一遍。 */
+.diff-bar {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  font-size: 12px; color: var(--muted); margin-bottom: 8px;
+}
+.diff-bytes { color: var(--accent); font-variant-numeric: tabular-nums; }
+.diff-bar .btn-line { font-size: 12px; padding: 4px 10px; min-height: 28px; }
+/* 复选框跟诊断面板那个同样处理：.modal-body label 的 display:block 特异性更高，
+   所以这里也得带上 .modal-body 前缀，否则它自己占一行、还多 12px 下边距。 */
+.modal-body label.diff-staged {
+  display: inline-flex; align-items: center; gap: 5px; margin: 0; padding: 3px 2px; cursor: pointer;
+  font-size: 12px; font-weight: 400; color: var(--ink-soft);
+}
+.modal-body label.diff-staged input[type=checkbox] { width: 15px; height: 15px; margin: 0; cursor: pointer; }
+.diff-note {
+  font-size: 12px; color: var(--warn); background: var(--warn-bg);
+  border: 1px solid var(--warn-line); border-radius: 6px; padding: 6px 9px; margin-bottom: 8px;
+}
+.diff-note[hidden] { display: none; }
+/* white-space:pre 是刻意的：diff 里的缩进与空格就是内容本身。
+   长行不折行、由这块自己横向滚（overflow:auto），既不撑破弹窗也不把代码排成一竖条。 */
+.diff-body {
+  max-height: 52vh; overflow: auto; background: var(--panel-2);
+  border: 1px solid var(--line); border-radius: 6px; padding: 4px 0;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, "Liberation Mono", monospace;
+  font-size: 12px; line-height: 1.55; white-space: pre; color: var(--ink);
+}
+.diff-line { min-height: 1.55em; padding: 0 10px; }
+.diff-add { background: var(--diff-add-bg); color: var(--diff-add-ink); }
+.diff-del { background: var(--diff-del-bg); color: var(--diff-del-ink); }
+.diff-hunk { color: var(--diff-meta-ink); background: var(--panel); }
+.diff-line.diff-meta { color: var(--diff-meta-ink); }
+.diff-empty { color: var(--muted); padding: 6px 10px; }
 
 /* 克隆进度：对话框里那块会动的区域（阶段 + 百分比 + 最新一行 + 最近几条输出） */
 .gc-prog {

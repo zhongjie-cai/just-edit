@@ -3,9 +3,9 @@ package main
 // git.go 中 runGit / runGitAuth / respondGitResult / respondGitFailure 与全部 HTTP handler 的单元测试。
 // 所有子进程调用（exec.LookPath、(*exec.Cmd).Run）与包内 runGit/runGitAuth 一律打桩，
 // 绝不真的执行 git。handler 用 httptest 驱动。
-// 唯一的例外是 TestHandleGitCheckout_RealGitMissingBranchIs404：它在 %TEMP% 的临时目录里
-// git init 一个本地仓库、做一次本地 commit，用来钉住「分类表照的是真 git 的文案」——
-// 同样不联网、不 push/fetch 远端，用例结束由 t.TempDir 删掉。
+// 例外只有两个，都在 %TEMP% 的临时目录里跑真 git（不联网、不 push/fetch 远端，用例结束由 t.TempDir 删掉）：
+// TestHandleGitCheckout_RealGitMissingBranchIs404 钉「分类表照的是真 git 的文案」，
+// TestHandleGitDiff_RealGitEndToEnd 钉「真 diff 文本 / 真 porcelain 口径 / 真脱敏与截断」。
 // 运行：go test -gcflags=all=-l -coverprofile=coverage_git.out github.com/zhongjie-cai/just-edit
 
 import (
@@ -21,6 +21,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/zhongjie-cai/gomocker/v2"
 )
@@ -1113,6 +1114,579 @@ func TestHandleGitCommit_SuccessFiles(t *testing.T) {
 	}
 	if v := decodeJSONMap(t, rec); v["ok"] != true || v["output"] != "ok" {
 		t.Fatalf("响应不对: %#v", v)
+	}
+}
+
+// ---------------- handleGitDiff（GET /api/git/diff：只读，单文件 unified diff） ----------------
+
+// gitDiffCall 带查询串调用 handleGitDiff。不能用 gitCall：它的 URL 不带 query，
+// 而这个接口的一切（path / staged）都来自 query。
+func gitDiffCall(t *testing.T, method, query string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	handleGitDiff(rec, httptest.NewRequest(method, "/api/git/diff"+query, nil))
+	return rec
+}
+
+// needGitDiffOK 断言 200 与成功形状（八个字段一个不多一个不少，漂移就直接报错），返回解析后的对象。
+func needGitDiffOK(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
+	t.Helper()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d, want 200：%s", rec.Code, rec.Body.String())
+	}
+	v := decodeJSONMap(t, rec)
+	needKeys(t, v, "ok", "file", "target", "staged", "untracked", "binary", "truncated", "bytes", "truncatedBytes", "diff")
+	if v["ok"] != true {
+		t.Fatalf("ok 应为 true: %#v", v)
+	}
+	return v
+}
+
+// needGitDiffShape 一次性核对 target、四个布尔、bytes 与 diff 文本。
+// file 与 target 分开钉：file 必须始终是纯稿件相对路径（不许混进 ":HEAD" 这种后缀）。
+func needGitDiffShape(t *testing.T, v map[string]any, file, target string, staged, untracked, binary, truncated bool, size int, diff string) {
+	t.Helper()
+	for _, c := range []struct {
+		key  string
+		want bool
+	}{
+		{"staged", staged}, {"untracked", untracked}, {"binary", binary}, {"truncated", truncated},
+	} {
+		got, ok := v[c.key].(bool)
+		if !ok || got != c.want {
+			t.Errorf("%s = %#v, want %v", c.key, v[c.key], c.want)
+		}
+	}
+	if f, _ := v["file"].(string); f != file {
+		t.Errorf("file = %q, want 纯相对路径 %q", f, file)
+	}
+	if tg, _ := v["target"].(string); tg != target {
+		t.Errorf("target = %q, want %q（HEAD = 与上一次提交比对，INDEX = 与暂存区比对）", tg, target)
+	}
+	if n, ok := v["bytes"].(float64); !ok || int(n) != size {
+		t.Errorf("bytes = %#v, want %d", v["bytes"], size)
+	}
+	if got, _ := v["diff"].(string); got != diff {
+		t.Errorf("diff = %q, want %q", got, diff)
+	}
+	// truncatedBytes 是给界面直接用的「另有 N 字节没显示」：没截断时必须恒为 0。
+	wantSkipped := 0
+	if truncated {
+		wantSkipped = size - len(diff)
+	}
+	if n, ok := v["truncatedBytes"].(float64); !ok || int(n) != wantSkipped {
+		t.Errorf("truncatedBytes = %#v, want %d（bytes 是截断前全量，差额要能直接算出来）", v["truncatedBytes"], wantSkipped)
+	}
+}
+
+func TestHandleGitDiff_GuardBranches(t *testing.T) {
+	// 分支：方法 → 是否仓库 → 参数，顺序一定（非仓库 + 错方法仍是 405）；
+	// 以及 path 的三道具面守卫（缺 path / 穿越 / 保留目录）+ git pathspec magic 那一道。
+	cases := []struct {
+		name   string
+		repo   bool
+		method string
+		query  string
+		code   int
+		msg    string
+	}{
+		{"非仓库但方法不符：方法守卫先赢", false, http.MethodPost, "?path=ch01.md", http.StatusMethodNotAllowed, "GET only"},
+		{"非仓库", false, http.MethodGet, "?path=ch01.md", http.StatusBadRequest, "当前稿件目录不是 Git 仓库"},
+		{"方法不符（仓库态）", true, http.MethodDelete, "?path=ch01.md", http.StatusMethodNotAllowed, "GET only"},
+		{"缺 path 参数", true, http.MethodGet, "", http.StatusBadRequest, "missing ?path="},
+		{"path 只有空白", true, http.MethodGet, "?path=%20%20", http.StatusBadRequest, "missing ?path="},
+		{"穿越出根", true, http.MethodGet, "?path=../outside.md", http.StatusBadRequest, "path escapes root"},
+		{"穿越出根（绕路写法）", true, http.MethodGet, "?path=sub/../../outside.md", http.StatusBadRequest, "path escapes root"},
+		{"保留目录 .just-edit", true, http.MethodGet, "?path=.just-edit/ch01.annotations.json", http.StatusBadRequest, "reserved path"},
+		{"保留目录 .git", true, http.MethodGet, "?path=.git/config", http.StatusBadRequest, "reserved path"},
+		{"pathspec magic：exclude", true, http.MethodGet, "?path=:(exclude)*.md", http.StatusBadRequest, "文件路径不合法"},
+		{"pathspec magic：取反", true, http.MethodGet, "?path=!:ch01.md", http.StatusBadRequest, "文件路径不合法"},
+		{"pathspec 以 - 开头", true, http.MethodGet, "?path=-R", http.StatusBadRequest, "文件路径不合法"},
+		{"pathspec 以 / 开头（仓库绝对）", true, http.MethodGet, "?path=/abs.md", http.StatusBadRequest, "文件路径不合法"},
+		{"pathspec 含换行", true, http.MethodGet, "?path=a%0Ab.md", http.StatusBadRequest, "文件路径不合法"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			withRootDir(t, t.TempDir())
+			withGitRepo(t, c.repo)
+			m := gomocker.NewMocker(t)
+			m.Mock(runGit).NotCalled() // 守卫没过就一次 git 都不许调
+			rec := gitDiffCall(t, c.method, c.query)
+			if rec.Code != c.code {
+				t.Fatalf("状态码 = %d, want %d: %s", rec.Code, c.code, rec.Body.String())
+			}
+			if msg := errOf(t, rec); !strings.Contains(msg, c.msg) {
+				t.Fatalf("错误文案应含 %q，实际 %q", c.msg, msg)
+			}
+		})
+	}
+}
+
+func TestHandleGitDiff_SymlinkEscapeIs400(t *testing.T) {
+	// 分支：字符串上在根内、物理上经符号链接指到根外 → 400 "path escapes root"（与 /api/file 同口径）。
+	dir := t.TempDir()
+	withRootDir(t, dir)
+	withGitRepo(t, true)
+	if err := os.WriteFile(filepath.Join(dir, "link.md"), []byte("x\n"), 0o644); err != nil {
+		t.Fatalf("写稿件失败: %v", err)
+	}
+	m := gomocker.NewMocker(t)
+	m.Mock(runGit).NotCalled()
+	m.Stub(symlinkEscape).Returns(filepath.Join(dir, "..", "outside-secret.md"), true).Once()
+
+	rec := gitDiffCall(t, http.MethodGet, "?path=link.md")
+	if rec.Code != http.StatusBadRequest || errOf(t, rec) != "path escapes root" {
+		t.Fatalf("状态码 = %d error = %q, want 400 + path escapes root", rec.Code, errOf(t, rec))
+	}
+}
+
+func TestHandleGitDiff_MissingManuscriptIs404(t *testing.T) {
+	// 分支：守卫全过、盘上没有这个文件 → 404 "manuscript not found"（与标注接口同一句文案），不调 git。
+	dir := t.TempDir()
+	withRootDir(t, dir)
+	withGitRepo(t, true)
+	m := gomocker.NewMocker(t)
+	m.Mock(runGit).NotCalled()
+
+	rec := gitDiffCall(t, http.MethodGet, "?path=ch01.md")
+	if rec.Code != http.StatusNotFound || errOf(t, rec) != "manuscript not found" {
+		t.Fatalf("状态码 = %d error = %q, want 404 + manuscript not found", rec.Code, errOf(t, rec))
+	}
+}
+
+func TestHandleGitDiff_TrackedChangedUsesGitDiff(t *testing.T) {
+	// 分支：已跟踪（porcelain 不是 ??）→ git diff -- <pathspec>；回显 staged=false / untracked=false。
+	// 顺带钉住交给 git 的 pathspec：带 :(literal) 前缀，`*.md` 这样的写法不会把别的文件也捞进来。
+	dir := t.TempDir()
+	withRootDir(t, dir)
+	withGitRepo(t, true)
+	if err := os.WriteFile(filepath.Join(dir, "ch01.md"), []byte("新\n"), 0o644); err != nil {
+		t.Fatalf("写稿件失败: %v", err)
+	}
+	const diffText = "diff --git a/ch01.md b/ch01.md\n--- a/ch01.md\n+++ b/ch01.md\n@@ -1 +1 @@\n-旧\n+新\n"
+	m := gomocker.NewMocker(t)
+	m.Mock(runGit).Expects("status", "--porcelain", "--", ":(literal)ch01.md").Returns(" M ch01.md\n", "", nil).Once()
+	m.Mock(runGit).Expects("diff", "--", ":(literal)ch01.md").Returns(diffText, "", nil).Once()
+
+	v := needGitDiffOK(t, gitDiffCall(t, http.MethodGet, "?path=ch01.md"))
+	needGitDiffShape(t, v, "ch01.md", "HEAD", false, false, false, false, len(diffText), diffText)
+}
+
+func TestHandleGitDiff_TrackedNoChangeIs200WithEmptyDiff(t *testing.T) {
+	// 分支：已跟踪、没有改动 → 200 且 diff:""（列表里点一个没改动的文件不算错），bytes=0。
+	dir := t.TempDir()
+	withRootDir(t, dir)
+	withGitRepo(t, true)
+	if err := os.WriteFile(filepath.Join(dir, "ch01.md"), []byte("x\n"), 0o644); err != nil {
+		t.Fatalf("写稿件失败: %v", err)
+	}
+	m := gomocker.NewMocker(t)
+	m.Mock(runGit).Expects("status", "--porcelain", "--", ":(literal)ch01.md").Returns("", "", nil).Once()
+	m.Mock(runGit).Expects("diff", "--", ":(literal)ch01.md").Returns("", "", nil).Once()
+
+	v := needGitDiffOK(t, gitDiffCall(t, http.MethodGet, "?path=ch01.md"))
+	needGitDiffShape(t, v, "ch01.md", "HEAD", false, false, false, false, 0, "")
+}
+
+func TestHandleGitDiff_StagedUsesCached(t *testing.T) {
+	// 分支：staged=1 → git diff --cached -- <pathspec>，并把 staged 原样回显。
+	dir := t.TempDir()
+	withRootDir(t, dir)
+	withGitRepo(t, true)
+	if err := os.WriteFile(filepath.Join(dir, "ch01.md"), []byte("x\n"), 0o644); err != nil {
+		t.Fatalf("写稿件失败: %v", err)
+	}
+	m := gomocker.NewMocker(t)
+	m.Mock(runGit).Expects("status", "--porcelain", "--", ":(literal)ch01.md").Returns("M  ch01.md\n", "", nil).Once()
+	m.Mock(runGit).Expects("diff", "--cached", "--", ":(literal)ch01.md").Returns("STAGED-DIFF\n", "", nil).Once()
+
+	v := needGitDiffOK(t, gitDiffCall(t, http.MethodGet, "?path=ch01.md&staged=1"))
+	needGitDiffShape(t, v, "ch01.md", "INDEX", true, false, false, false, len("STAGED-DIFF\n"), "STAGED-DIFF\n")
+}
+
+func TestHandleGitDiff_StagedOnlyRecognisesOne(t *testing.T) {
+	// 分支：staged 只认 "1"；缺省 / 0 / yes 这些都按 0 走工作树 diff（不额外报错，也不解释）。
+	for _, q := range []string{"?path=ch01.md", "?path=ch01.md&staged=0", "?path=ch01.md&staged=yes", "?path=ch01.md&staged="} {
+		t.Run(q, func(t *testing.T) {
+			dir := t.TempDir()
+			withRootDir(t, dir)
+			withGitRepo(t, true)
+			if err := os.WriteFile(filepath.Join(dir, "ch01.md"), []byte("x\n"), 0o644); err != nil {
+				t.Fatalf("写稿件失败: %v", err)
+			}
+			m := gomocker.NewMocker(t)
+			m.Mock(runGit).Expects("status", "--porcelain", "--", ":(literal)ch01.md").Returns(" M ch01.md\n", "", nil).Once()
+			m.Mock(runGit).Expects("diff", "--", ":(literal)ch01.md").Returns("WORKTREE\n", "", nil).Once()
+
+			v := needGitDiffOK(t, gitDiffCall(t, http.MethodGet, q))
+			needGitDiffShape(t, v, "ch01.md", "HEAD", false, false, false, false, len("WORKTREE\n"), "WORKTREE\n")
+		})
+	}
+}
+
+func TestHandleGitDiff_PathSeparatorIsNormalised(t *testing.T) {
+	// 分支：Windows 反斜杠写法与两侧空白都被定成 git 认的样子：
+	// 「回给前端的 file」「交给 git 的 pathspec」「diff 头里的 b/<path>」是同一个字符串。
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "第一卷")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatalf("建子目录失败: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "ch01.md"), []byte("x\n"), 0o644); err != nil {
+		t.Fatalf("写稿件失败: %v", err)
+	}
+	withRootDir(t, dir)
+	withGitRepo(t, true)
+	m := gomocker.NewMocker(t)
+	m.Mock(runGit).Expects("status", "--porcelain", "--", ":(literal)第一卷/ch01.md").Returns(" M 第一卷/ch01.md\n", "", nil).Once()
+	m.Mock(runGit).Expects("diff", "--", ":(literal)第一卷/ch01.md").Returns("D\n", "", nil).Once()
+
+	v := needGitDiffOK(t, gitDiffCall(t, http.MethodGet, "?path=%20%E7%AC%AC%E4%B8%80%E5%8D%B7%5Cch01.md%20"))
+	needGitDiffShape(t, v, "第一卷/ch01.md", "HEAD", false, false, false, false, 2, "D\n")
+}
+
+func TestHandleGitDiff_UntrackedBuildsAdditiveDiff(t *testing.T) {
+	// 分支：porcelain 里是 ?? → git 不出 diff，服务端自己拼「全是新增」（含中文、末尾有换行）。
+	dir := t.TempDir()
+	withRootDir(t, dir)
+	withGitRepo(t, true)
+	body := "# 新书\n第一章 正文\n"
+	if err := os.WriteFile(filepath.Join(dir, "new.md"), []byte(body), 0o644); err != nil {
+		t.Fatalf("写稿件失败: %v", err)
+	}
+	m := gomocker.NewMocker(t)
+	m.Mock(runGit).Expects("status", "--porcelain", "--", ":(literal)new.md").Returns("?? new.md\n", "", nil).Once()
+	// 只声明这一条期望：未跟踪这条路若真去调了 git diff，gomocker 会按「调用次数超预期」报红
+	// （期望一次、实际两次），不必再额外打桩去盯它。
+
+	want := "--- /dev/null\n+++ b/new.md\n@@ -0,0 +1,2 @@\n+# 新书\n+第一章 正文\n"
+	v := needGitDiffOK(t, gitDiffCall(t, http.MethodGet, "?path=new.md"))
+	needGitDiffShape(t, v, "new.md", "HEAD", false, true, false, false, len(want), want)
+}
+
+func TestHandleGitDiff_UntrackedWithoutTrailingNewline(t *testing.T) {
+	// 分支：未跟踪 + 末尾没有换行 → 照 git 的写法补 `\ No newline at end of file`，
+	// 那半行也算进 N（不去替用户补换行，也不省掉这一行）。
+	dir := t.TempDir()
+	withRootDir(t, dir)
+	withGitRepo(t, true)
+	body := "第一行\n最后一行没有换行"
+	if err := os.WriteFile(filepath.Join(dir, "tail.md"), []byte(body), 0o644); err != nil {
+		t.Fatalf("写稿件失败: %v", err)
+	}
+	m := gomocker.NewMocker(t)
+	m.Mock(runGit).Expects("status", "--porcelain", "--", ":(literal)tail.md").Returns("?? tail.md\n", "", nil).Once()
+
+	want := "--- /dev/null\n+++ b/tail.md\n@@ -0,0 +1,2 @@\n+第一行\n+最后一行没有换行\n\\ No newline at end of file\n"
+	v := needGitDiffOK(t, gitDiffCall(t, http.MethodGet, "?path=tail.md"))
+	needGitDiffShape(t, v, "tail.md", "HEAD", false, true, false, false, len(want), want)
+}
+
+func TestHandleGitDiff_UntrackedEmptyFileHasNoHunk(t *testing.T) {
+	// 分支：空文件没有任何行可加 → 只给两个文件头、不给 @@ 段（与 git 对「新增的空文件」一致）。
+	dir := t.TempDir()
+	withRootDir(t, dir)
+	withGitRepo(t, true)
+	if err := os.WriteFile(filepath.Join(dir, "empty.md"), nil, 0o644); err != nil {
+		t.Fatalf("写空稿件失败: %v", err)
+	}
+	m := gomocker.NewMocker(t)
+	m.Mock(runGit).Expects("status", "--porcelain", "--", ":(literal)empty.md").Returns("?? empty.md\n", "", nil).Once()
+
+	want := "--- /dev/null\n+++ b/empty.md\n"
+	v := needGitDiffOK(t, gitDiffCall(t, http.MethodGet, "?path=empty.md"))
+	needGitDiffShape(t, v, "empty.md", "HEAD", false, true, false, false, len(want), want)
+}
+
+func TestHandleGitDiff_UntrackedBinaryGivesNoDiff(t *testing.T) {
+	// 分支：未跟踪文件内容里有 NUL → binary:true、diff:""、bytes 是**文件的真实字节数**。
+	dir := t.TempDir()
+	withRootDir(t, dir)
+	withGitRepo(t, true)
+	data := []byte("前\x00后\x00")
+	if err := os.WriteFile(filepath.Join(dir, "raw.md"), data, 0o644); err != nil {
+		t.Fatalf("写二进制稿件失败: %v", err)
+	}
+	m := gomocker.NewMocker(t)
+	m.Mock(runGit).Expects("status", "--porcelain", "--", ":(literal)raw.md").Returns("?? raw.md\n", "", nil).Once()
+
+	v := needGitDiffOK(t, gitDiffCall(t, http.MethodGet, "?path=raw.md"))
+	needGitDiffShape(t, v, "raw.md", "HEAD", false, true, true, false, len(data), "")
+}
+
+func TestHandleGitDiff_UntrackedReadFailureIs404(t *testing.T) {
+	// 分支：stat 之后才读不动（被删 / 没权限）→ 按 /api/file GET 的口径给 404，不另造状态码。
+	dir := t.TempDir()
+	withRootDir(t, dir)
+	withGitRepo(t, true)
+	if err := os.WriteFile(filepath.Join(dir, "gone.md"), []byte("x\n"), 0o644); err != nil {
+		t.Fatalf("写稿件失败: %v", err)
+	}
+	m := gomocker.NewMocker(t)
+	m.Mock(runGit).Expects("status", "--porcelain", "--", ":(literal)gone.md").Returns("?? gone.md\n", "", nil).Once()
+	m.Stub(os.ReadFile).Returns(nil, errors.New("read boom: 拒绝访问")).Once()
+
+	rec := gitDiffCall(t, http.MethodGet, "?path=gone.md")
+	if rec.Code != http.StatusNotFound || errOf(t, rec) != "manuscript not found" {
+		t.Fatalf("状态码 = %d error = %q, want 404 + manuscript not found", rec.Code, errOf(t, rec))
+	}
+}
+
+func TestHandleGitDiff_TrackedBinaryDiffIsFlagged(t *testing.T) {
+	// 分支：已跟踪这条路的 diff 文本里出现 NUL（同样按二进制处理），bytes 是这份内容的真实字节数。
+	dir := t.TempDir()
+	withRootDir(t, dir)
+	withGitRepo(t, true)
+	if err := os.WriteFile(filepath.Join(dir, "bin.md"), []byte("x\n"), 0o644); err != nil {
+		t.Fatalf("写稿件失败: %v", err)
+	}
+	raw := "diff --git a/bin.md b/bin.md\nBinary \x00 files\n"
+	m := gomocker.NewMocker(t)
+	m.Mock(runGit).Expects("status", "--porcelain", "--", ":(literal)bin.md").Returns(" M bin.md\n", "", nil).Once()
+	m.Mock(runGit).Expects("diff", "--", ":(literal)bin.md").Returns(raw, "", nil).Once()
+
+	v := needGitDiffOK(t, gitDiffCall(t, http.MethodGet, "?path=bin.md"))
+	needGitDiffShape(t, v, "bin.md", "HEAD", false, false, true, false, len(raw), "")
+}
+
+func TestHandleGitDiff_TruncatesAtUTF8Boundary(t *testing.T) {
+	// 分支：diff 超过 maxGitDiffBytes → 按字节截断并置 truncated:true；
+	// 边界落在汉字中间就整字符退掉（bytes 仍是**截断前**的真实字节数）。
+	dir := t.TempDir()
+	withRootDir(t, dir)
+	withGitRepo(t, true)
+	if err := os.WriteFile(filepath.Join(dir, "big.md"), []byte("x\n"), 0o644); err != nil {
+		t.Fatalf("写稿件失败: %v", err)
+	}
+	raw := strings.Repeat("x", maxGitDiffBytes-1) + "长" + "尾\n" // 第 maxGitDiffBytes 个字节正好切开三字节汉字
+	m := gomocker.NewMocker(t)
+	m.Mock(runGit).Expects("status", "--porcelain", "--", ":(literal)big.md").Returns(" M big.md\n", "", nil).Once()
+	m.Mock(runGit).Expects("diff", "--", ":(literal)big.md").Returns(raw, "", nil).Once()
+
+	v := needGitDiffOK(t, gitDiffCall(t, http.MethodGet, "?path=big.md"))
+	got, _ := v["diff"].(string)
+	if len(got) != maxGitDiffBytes-1 {
+		t.Fatalf("截断点 = %d 字节, want %d（要退到汉字边界）", len(got), maxGitDiffBytes-1)
+	}
+	if !utf8.ValidString(got) {
+		t.Error("截断后的 diff 不是合法 UTF-8")
+	}
+	if n, _ := v["bytes"].(float64); int(n) != len(raw) {
+		t.Errorf("bytes = %d, want 截断前的 %d", int(n), len(raw))
+	}
+	if v["truncated"] != true {
+		t.Errorf("truncated 应为 true: %#v", v["truncated"])
+	}
+}
+
+func TestHandleGitDiff_DiffIsRedacted(t *testing.T) {
+	// 分支：diff 正文里出现 https://user:token@ 一定被改写成 https://***@
+	// （与 capGitOut 那条链同一口径：脱敏先于截断与写出）。bytes 是脱敏后的真实字节数。
+	dir := t.TempDir()
+	withRootDir(t, dir)
+	withGitRepo(t, true)
+	if err := os.WriteFile(filepath.Join(dir, "ch01.md"), []byte("x\n"), 0o644); err != nil {
+		t.Fatalf("写稿件失败: %v", err)
+	}
+	const token = "ghp_SUPERSECRETVALUE"
+	raw := "+git push https://alice:" + token + "@github.com/team/book.git\n"
+	m := gomocker.NewMocker(t)
+	m.Mock(runGit).Expects("status", "--porcelain", "--", ":(literal)ch01.md").Returns(" M ch01.md\n", "", nil).Once()
+	m.Mock(runGit).Expects("diff", "--", ":(literal)ch01.md").Returns(raw, "", nil).Once()
+
+	rec := gitDiffCall(t, http.MethodGet, "?path=ch01.md")
+	if strings.Contains(rec.Body.String(), token) {
+		t.Fatalf("响应里泄漏了令牌: %s", truncate(rec.Body.String(), 400))
+	}
+	v := needGitDiffOK(t, rec)
+	want := "+git push https://***@github.com/team/book.git\n"
+	needGitDiffShape(t, v, "ch01.md", "HEAD", false, false, false, false, len(want), want)
+}
+
+func TestHandleGitDiff_GitFailuresUseClassTable(t *testing.T) {
+	// 分支：两条 git 命令各自失败都走既有分类（不自己造状态码），响应是 {error, category}。
+	cases := []struct {
+		name     string
+		fails    string // status / diff
+		stderr   string
+		wantCode int
+		wantCat  string
+	}{
+		{"status 失败：不是仓库 → usage（并把 isGitRepo 翻回 false）", "status",
+			"fatal: not a git repository (or any of the parent directories): .git", http.StatusBadRequest, "usage"},
+		{"diff 失败：认不出就是 unknown / 500", "diff",
+			"fatal: bad object 1234567890abcdef", http.StatusInternalServerError, "unknown"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			withRootDir(t, dir)
+			withGitRepo(t, true)
+			if err := os.WriteFile(filepath.Join(dir, "ch01.md"), []byte("x\n"), 0o644); err != nil {
+				t.Fatalf("写稿件失败: %v", err)
+			}
+			m := gomocker.NewMocker(t)
+			if c.fails == "status" {
+				// 只声明这一条：status 一失败就直接返回，若还去调 diff 就是「调用次数超预期」红。
+				m.Mock(runGit).Expects("status", "--porcelain", "--", ":(literal)ch01.md").
+					Returns("", c.stderr, errors.New("exit status 128")).Once()
+			} else {
+				m.Mock(runGit).Expects("status", "--porcelain", "--", ":(literal)ch01.md").Returns(" M ch01.md\n", "", nil).Once()
+				m.Mock(runGit).Expects("diff", "--", ":(literal)ch01.md").
+					Returns("部分输出", c.stderr, errors.New("exit status 128")).Once()
+			}
+
+			rec := gitDiffCall(t, http.MethodGet, "?path=ch01.md")
+			if rec.Code != c.wantCode {
+				t.Fatalf("状态码 = %d, want %d: %s", rec.Code, c.wantCode, rec.Body.String())
+			}
+			if _, cat := gitErrOf(t, rec); cat != c.wantCat {
+				t.Fatalf("category = %q, want %q", cat, c.wantCat)
+			}
+			if c.fails == "status" && isGitRepo {
+				t.Error("git 自己说「不是仓库」时守卫应跟着失效（外面删了 .git 的常见情形）")
+			}
+		})
+	}
+}
+
+// 真 git 回归（不联网）：git init + commit + 改文件，然后用**真的** runGit 跑通 /api/git/diff 的
+// 每一条口径 —— porcelain 的 ?? 判定、真 diff 文本、staged 与工作树的区别、未跟踪自己拼的 diff、
+// 二进制、超长截断、以及 diff 里那个 user:token@ 真的被脱敏。收尾由 t.TempDir 删掉临时目录。
+func TestHandleGitDiff_RealGitEndToEnd(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Fatalf("环境里没有 git，无法验证真实 diff: %v", err)
+	}
+	dir := t.TempDir()
+	withRootDir(t, dir)
+	withGitRepo(t, true)
+
+	commit := func(args ...string) {
+		t.Helper()
+		full := append([]string{"-c", "user.email=test@example.com", "-c", "user.name=test"}, args...)
+		if out, eerr, err := runGit(full...); err != nil {
+			t.Fatalf("git %v 失败: %v (stdout=%q stderr=%q)", full, err, out, eerr)
+		}
+	}
+	for _, args := range [][]string{
+		{"init", "-q", "."},
+		// 关掉行尾自动转换：Windows 上默认 core.autocrlf=true，会把按 LF 写的稿件在 diff 里
+		// 显示成整文件改写，这个用例钉的就不是内容了。
+		{"config", "core.autocrlf", "false"},
+		{"config", "core.safecrlf", "false"},
+	} {
+		if out, eerr, err := runGit(args...); err != nil {
+			t.Fatalf("git %v 失败: %v (stdout=%q stderr=%q)", args, err, out, eerr)
+		}
+	}
+	const token = "ghp_SUPERSECRETVALUE"
+	base := "# 第一章\n原文一行\n"
+	if err := os.WriteFile(filepath.Join(dir, "ch01.md"), []byte(base), 0o644); err != nil {
+		t.Fatalf("写稿件失败: %v", err)
+	}
+	commit("add", "--", "ch01.md")
+	commit("commit", "-q", "-m", "初始提交")
+
+	// 1) 已跟踪、没有改动 → 200 + diff:""
+	v := needGitDiffOK(t, gitDiffCall(t, http.MethodGet, "?path=ch01.md"))
+	needGitDiffShape(t, v, "ch01.md", "HEAD", false, false, false, false, 0, "")
+
+	// 2) 改一行 + 追加一行（新行里藏着带令牌的远端地址）→ 真 diff 文本，且令牌被改写
+	wt := "# 第一章（改）\n原文一行\n加一行 https://alice:" + token + "@github.com/team/book.git\n"
+	if err := os.WriteFile(filepath.Join(dir, "ch01.md"), []byte(wt), 0o644); err != nil {
+		t.Fatalf("改稿件失败: %v", err)
+	}
+	rec := gitDiffCall(t, http.MethodGet, "?path=ch01.md")
+	if strings.Contains(rec.Body.String(), token) {
+		t.Fatalf("真 git 的 diff 泄漏了令牌: %s", truncate(rec.Body.String(), 600))
+	}
+	v = needGitDiffOK(t, rec)
+	diff, _ := v["diff"].(string)
+	for _, want := range []string{
+		"+++ b/ch01.md", "@@ -1,2 +1,3 @@",
+		"-# 第一章", "+# 第一章（改）", " 原文一行", // 删 / 加 / 上下文三种行都在
+		"+加一行 https://***@github.com/team/book.git",
+	} {
+		if !strings.Contains(diff, want) {
+			t.Errorf("真 diff 应含 %q，实际:\n%s", want, diff)
+		}
+	}
+	if v["untracked"] != false || v["staged"] != false || v["binary"] != false || v["target"] != "HEAD" {
+		t.Errorf("已跟踪有改动的 target / 三个标志不对: %#v", v)
+	}
+	if n, _ := v["bytes"].(float64); int(n) != len(diff) {
+		t.Errorf("bytes = %d, want 未截断时的 %d", int(n), len(diff))
+	}
+
+	// 3) staged=1：改动还没进索引 → 索引与工作树一致，diff 空
+	v = needGitDiffOK(t, gitDiffCall(t, http.MethodGet, "?path=ch01.md&staged=1"))
+	needGitDiffShape(t, v, "ch01.md", "INDEX", true, false, false, false, 0, "")
+
+	// 4) git add 之后 staged=1 就给出暂存区的 diff（与 --cached 的口径一致）
+	commit("add", "--", "ch01.md")
+	v = needGitDiffOK(t, gitDiffCall(t, http.MethodGet, "?path=ch01.md&staged=1"))
+	stagedDiff, _ := v["diff"].(string)
+	if v["staged"] != true || v["target"] != "INDEX" || !strings.Contains(stagedDiff, "@@ -1,2 +1,3 @@") {
+		t.Errorf("staged=1 要给暂存区 diff（target=INDEX），实际 staged=%#v target=%#v diff:\n%s", v["staged"], v["target"], stagedDiff)
+	}
+	commit("commit", "-q", "-m", "加一行")
+
+	// 5) 未跟踪（中文、末尾没有换行）→ 服务端自己拼「全是新增」
+	body := "# 新书\n第一章 正文\n最后一行没有换行"
+	if err := os.WriteFile(filepath.Join(dir, "new.md"), []byte(body), 0o644); err != nil {
+		t.Fatalf("写未跟踪稿件失败: %v", err)
+	}
+	v = needGitDiffOK(t, gitDiffCall(t, http.MethodGet, "?path=new.md"))
+	wantUntracked := "--- /dev/null\n+++ b/new.md\n@@ -0,0 +1,3 @@\n+# 新书\n+第一章 正文\n+最后一行没有换行\n\\ No newline at end of file\n"
+	needGitDiffShape(t, v, "new.md", "HEAD", false, true, false, false, len(wantUntracked), wantUntracked)
+
+	// 6) 未跟踪的二进制（含 NUL）→ binary:true、diff:""、bytes 是文件真实字节数
+	if err := os.WriteFile(filepath.Join(dir, "raw.bin"), []byte("A\x00B"), 0o644); err != nil {
+		t.Fatalf("写二进制失败: %v", err)
+	}
+	v = needGitDiffOK(t, gitDiffCall(t, http.MethodGet, "?path=raw.bin"))
+	needGitDiffShape(t, v, "raw.bin", "HEAD", false, true, true, false, 3, "")
+
+	// 7) 未跟踪的超长稿件 → 按字节截断（边界不切汉字），bytes 给截断前的真实字节数
+	if err := os.WriteFile(filepath.Join(dir, "big.md"), []byte(strings.Repeat("第一章 正文内容一行\n", 30000)), 0o644); err != nil {
+		t.Fatalf("写超长稿件失败: %v", err)
+	}
+	v = needGitDiffOK(t, gitDiffCall(t, http.MethodGet, "?path=big.md"))
+	huge, _ := v["diff"].(string)
+	if v["truncated"] != true {
+		t.Fatalf("超长 diff 应标 truncated:true: %v", v["truncated"])
+	}
+	if len(huge) > maxGitDiffBytes {
+		t.Errorf("截断后仍 %d 字节，上限是 %d", len(huge), maxGitDiffBytes)
+	}
+	if !utf8.ValidString(huge) {
+		t.Error("截断把 UTF-8 字符切坏了")
+	}
+	n, _ := v["bytes"].(float64)
+	if int(n) <= maxGitDiffBytes {
+		t.Errorf("bytes = %d, 应是截断前的全量字节数（> %d）", int(n), maxGitDiffBytes)
+	}
+
+	// 8) 没在盘上的文件 → 404；保留目录 → 400 reserved path（守卫在真仓库里同样生效）
+	if rec := gitDiffCall(t, http.MethodGet, "?path=nope.md"); rec.Code != http.StatusNotFound {
+		t.Errorf("不存在的稿件应 404, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := gitDiffCall(t, http.MethodGet, "?path=.git/config"); rec.Code != http.StatusBadRequest ||
+		errOf(t, rec) != "reserved path" {
+		t.Errorf(".git/config 应 400 + reserved path, got %d %s", rec.Code, rec.Body.String())
+	}
+	// 9)  glob 写法不会把别的文件的 diff 捞进来（pathspec 带 :(literal)）
+	if err := os.WriteFile(filepath.Join(dir, "glob.md"), []byte("x\n"), 0o644); err != nil {
+		t.Fatalf("写 glob 命名的稿件失败: %v", err)
+	}
+	commit("add", "--", "glob.md")
+	commit("commit", "-q", "-m", "带星号的稿件")
+	if err := os.WriteFile(filepath.Join(dir, "glob.md"), []byte("x y\n"), 0o644); err != nil {
+		t.Fatalf("改 glob 命名的稿件失败: %v", err)
+	}
+	v = needGitDiffOK(t, gitDiffCall(t, http.MethodGet, "?path=glob.md"))
+	if g, _ := v["diff"].(string); !strings.Contains(g, "b/glob.md") || strings.Contains(g, "b/ch01.md") {
+		t.Errorf("只该给 glob.md 自己的 diff:\n%s", g)
 	}
 }
 

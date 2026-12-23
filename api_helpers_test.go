@@ -302,6 +302,12 @@ func (r *apiResp) text() string { return string(r.body) }
 // send 用真 http.Client 发请求，并在这里就把契约 1 的 CORS 三件套断言掉：
 // 本文件里每一个请求都自动锁「每个响应都带 Access-Control-Allow-Origin/Methods/Headers」。
 func (e *apiEnv) send(method, target string, body io.Reader, contentType string) *apiResp {
+	return e.sendWithHeader(method, target, body, contentType, nil)
+}
+
+// sendWithHeader 与 send 同一条链，只是可以多带几个请求头（正文水位 `If-Content-Hash` 这类）。
+// 契约 1 的 CORS 三件套照样在这里统一断言，不带水位的老用例一行都不用改。
+func (e *apiEnv) sendWithHeader(method, target string, body io.Reader, contentType string, extra http.Header) *apiResp {
 	e.t.Helper()
 	if !strings.HasPrefix(target, "/") {
 		e.t.Fatalf("target 必须以 / 开头的站内路径, got %q", target)
@@ -312,6 +318,11 @@ func (e *apiEnv) send(method, target string, body io.Reader, contentType string)
 	}
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
+	}
+	for k, vs := range extra {
+		for _, v := range vs {
+			req.Header.Add(k, v)
+		}
 	}
 	res, err := e.client.Do(req)
 	if err != nil {
@@ -385,13 +396,14 @@ func apiKeys(m map[string]any) []string {
 	return out
 }
 
-// needCORS 契约 1：每个响应都必须带这三个 CORS 头，取值一字不差。
+// needCORS 契约 1：每个响应都必须带这四个 CORS 头，取值一字不差。
 func (r *apiResp) needCORS(t *testing.T) {
 	t.Helper()
 	want := map[string]string{
-		"Access-Control-Allow-Origin":  "*",
-		"Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-		"Access-Control-Allow-Headers": "Content-Type, Authorization",
+		"Access-Control-Allow-Origin":   "*",
+		"Access-Control-Allow-Methods":  "GET, POST, OPTIONS",
+		"Access-Control-Allow-Headers":  "Content-Type, Authorization, If-Content-Hash",
+		"Access-Control-Expose-Headers": "X-Content-Hash",
 	}
 	for k, v := range want {
 		if got := r.header.Get(k); got != v {

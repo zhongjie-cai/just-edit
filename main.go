@@ -218,6 +218,7 @@ func newMux(static fs.FS) *http.ServeMux {
 	mux.HandleFunc("/api/export/md", handleExportMD)
 	mux.HandleFunc("/api/upload", handleUpload)
 	mux.HandleFunc("/api/git/status", handleGitStatus)
+	mux.HandleFunc("/api/git/diff", handleGitDiff)
 	mux.HandleFunc("/api/git/branches", handleGitBranches)
 	mux.HandleFunc("/api/git/branch", handleGitNewBranch)
 	mux.HandleFunc("/api/git/checkout", handleGitCheckout)
@@ -257,7 +258,12 @@ func withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		// If-Content-Hash 是保存稿件正文时带的水位；不放行，跨源的客户端（含浏览器里的脚本
+		// 从别的端口调本服务）连预检都过不了，乐观锁就只能同源用。
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, If-Content-Hash")
+		// 默认情况下跨源 fetch 读不到自定义响应头，X-Content-Hash（读稿件时给出的水位）必须显式放行，
+		// 否则跨源客户端根本拿不到水位 —— 只放 Allow-Headers 是不够的。
+		w.Header().Set("Access-Control-Expose-Headers", "X-Content-Hash")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return

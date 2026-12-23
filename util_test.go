@@ -78,6 +78,53 @@ func TestWriteErr_shapeIsErrorObject(t *testing.T) {
 	}
 }
 
+// ---------------- 稿件并发水位（contentHashHex / validContentHash） ----------------
+
+// 测：SHA-256 已知向量（空串 / "a"），外加「同输入同输出、改一字节整个变样」——
+// 后者正是水位对「外部编辑器改过一个字节」一定敏感的底气（mtime 做不到，见 util.go 注释）。
+func TestContentHashHex_knownVectors(t *testing.T) {
+	if got := contentHashHex(nil); got != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" {
+		t.Fatalf("contentHashHex(空) = %q, want e3b0c442…b855（空字节的 SHA-256 标准向量）", got)
+	}
+	if got := contentHashHex([]byte("a")); got != "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb" {
+		t.Fatalf("contentHashHex(\"a\") = %q, want ca978112…48bb（\"a\" 的 SHA-256 标准向量）", got)
+	}
+	if contentHashHex([]byte("第一章 完。")) != contentHashHex([]byte("第一章 完。")) {
+		t.Fatal("同样的字节必须给出同样的哈希（水位的可复现性）")
+	}
+	if contentHashHex([]byte("第一章 完。")) == contentHashHex([]byte("第一章 末。")) {
+		t.Fatal("改一个字节哈希却没变：这样的水位拦不住并发覆盖")
+	}
+	// 输出必须是 64 位小写十六进制：形状合法，且大小写确实有区别（别哪天漂成大写）。
+	if h := contentHashHex([]byte("稿件正文")); !validContentHash(h) || h != strings.ToLower(h) {
+		t.Fatalf("contentHashHex 应给出 64 位小写十六进制: %q", h)
+	}
+}
+
+// 测：水位形状校验的边界表——64 位小写 / 大写都收；短、长、含非 hex 字符、空串一律拒。
+func TestValidContentHash_table(t *testing.T) {
+	const lower = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	cases := []struct {
+		in   string
+		want bool
+		why  string
+	}{
+		{lower, true, "64 位小写十六进制"},
+		{strings.ToUpper(lower), true, "64 位大写：形状校验大小写不敏感（相等比较同样不敏感）"},
+		{lower[:63], false, "63 位，短一位都不算"},
+		{lower + "a", false, "65 位，长一位都不算"},
+		{"g3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", false, "64 位但首位不是十六进制字符"},
+		{lower[:20] + " " + lower[21:], false, "64 个字节里混进一个空格"},
+		{"", false, "空串：不带水位靠「不带头」表达，空串不是合法哈希"},
+		{strings.Repeat("0", 64), true, "全零在形状上是合法的 64 位 hex（内容上是否有意义不归它管）"},
+	}
+	for _, c := range cases {
+		if got := validContentHash(c.in); got != c.want {
+			t.Errorf("validContentHash(%q) = %v, want %v（%s）", c.in, got, c.want, c.why)
+		}
+	}
+}
+
 // ---------------- resolve ----------------
 
 func TestResolve_normalRelativePath(t *testing.T) {
