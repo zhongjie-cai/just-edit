@@ -11,11 +11,14 @@
     });
   }
 
-  // 链接 / 图片的协议白名单。带 scheme 但不在名单里的（javascript:、data:、vbscript: …）
+  // 链接 / 图片的协议白名单：只认 http(s)、mailto、tel 和协议相对 //host。
+  // 带 scheme 但不在这份名单里的（javascript:、data:、vbscript:、file:、ftp: …）
   // 一律不当链接、不当图片渲染，原样留成可见文本。
   // 为什么必须在渲染这一层挡：app.js 虽然会拦 a[data-md-link] 的左键点击，
   // 但中键点击、Ctrl+点击、「复制链接地址」都不经过它，浏览器会自己按 href 行动。
-  var SAFE_URL_RE = /^(?:https?:|mailto:|tel:|ftp:|\/\/)/i; // 外链（新窗口）
+  // ftp: 已从白名单里去掉：主流浏览器早已不再内建支持，点它要么交给外部程序、要么落进
+  // 外部协议 handler，书稿场景里几乎没有正当用法，留着只是白送一条钓鱼面。
+  var SAFE_URL_RE = /^(?:https?:|mailto:|tel:|\/\/)/i; // 外链（新窗口）
   var SCHEME_RE = /^[a-z][a-z0-9+.\-]*:/i;                  // 任意 scheme，默认视为可疑
 
   // decodeEntitiesForCheck 只解开会被浏览器在 URL 里还原成 / 制造出 scheme 的那几个实体，
@@ -37,8 +40,16 @@
   }
 
   // 行内解析：先转义，再替换行内语法。代码内部不再二次处理关键字符。
+  // sanitizeNul 把原文里自带的 NUL 一对一换成 U+FFFD。必须做，而且必须保持等长：
+  // 下面的行内代码占位符是 `\u0000<idx>\u0000`，原文里的裸 NUL 会在还原那一步和它撞车
+  // （例如 `a\u0000\u00001\u0000` 会被当成 1 号占位符换成 undefined）；而 app.js 的
+  // 标注偏移是按渲染前的纯文本算的，所以只能逐字符等长替换，不能换成更长的哨兵串。
+  function sanitizeNul(s) {
+    return s.replace(/\u0000/g, '\uFFFD');
+  }
+
   function inline(text) {
-    var out = escapeHtml(text);
+    var out = escapeHtml(sanitizeNul(text));
     // 行内代码：先把整段摘出来占位，后面粗体 / 链接等规则就不会再钻进代码里改动内容。
     // （这一步是补上原来注释里写了但没做到的事：`a * b * c` 之前会被拆成 <strong>。）
     var codes = [];
@@ -83,7 +94,10 @@
   // 块级解析
   function render(src) {
     if (src == null) return '';
-    var lines = String(src).replace(/\r\n?/g, '\n').split('\n');
+    // NUL 在入口处就一次性清掉（等长替换成 U+FFFD）：围栏代码块等不走 inline 的分支
+    // 也不会把 NUL 带进输出，同时保证渲染前后的字符偏移一致。
+    var lines = String(src).replace(/\r\n?/g, '\n');
+    lines = sanitizeNul(lines).split('\n');
     var html = [];
     var i = 0;
     var para = [];
@@ -184,5 +198,7 @@
     return html.join('\n');
   }
 
-  global.MD = { render: render, escapeHtml: escapeHtml };
+  // inline 也挂出去：jsunit 直接钉「单独调用 inline 时同样不能撞 NUL 占位符」这条，
+  // app.js 目前只用 render / escapeHtml，加导出是纯增量，不影响它。
+  global.MD = { render: render, inline: inline, escapeHtml: escapeHtml };
 })(window);

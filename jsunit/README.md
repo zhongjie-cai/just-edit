@@ -39,8 +39,11 @@ node jsunit/coverage.cjs coverage-js-raw --write     # 聚合 + 下限检查，�
 - `static/js/markdown.js`：块级结构（标题 / 段落 / 围栏代码块 / 引用 / 有序无序列表 / 分割线）、
   行内语法（粗体 / 斜体 / 粗斜体 / 删除线 / 行内代码）、转义、`<br>` 规则、链接分类
   （外链带 `target=_blank rel=noopener`、`#锚点`、相对链接打 `data-md-link`）、
-  以及一条安全边界：带可疑 scheme 的写法（`javascript:` / `data:` / `vbscript:` / `livescript:`，
-  大小写都算）不生成 `<a>` 也不生成 `<img>`，整段按字面文本显示。
+  以及安全边界：带可疑 scheme 的写法（`javascript:` / `data:` / `vbscript:` / `livescript:` / `file:` /
+  `gopher:` / `blob:` / `chrome:` / `ftp:`，大小写都算）不生成 `<a>` 也不生成 `<img>`，整段按字面文本显示；
+  `http(s)` / `mailto` / `tel` / `//host` 仍旧正常出外链。另一条钉的是「正文里出现裸 `\u0000`」：
+  渲染器内部用 `\u0000<序号>\u0000` 给行内代码占位，正文里的 NUL 先一对一换成 `U+FFFD` 才不会撞车，
+  用例同时断言**输出长度不变**（标注偏移就是靠长度对齐的）。
 - `static/js/annotations.js` 里不依赖 DOM 的部分：`annIdFromEvent` 的命中判定（向上找 `.ann` 祖先、
   不越过容器）、`textLength` 的 **UTF-16 码元**计数口径（这就是标注偏移的定义本身，
   服务端契约也按这个口径存）、`renderAnnotations` 对畸形 `range` 的容忍。

@@ -46,3 +46,4 @@ just-edit.*.tar
 dist/
 frpc.toml
 frpc.exe
+REVIEW_*.md

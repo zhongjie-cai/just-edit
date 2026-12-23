@@ -42,6 +42,58 @@ func resolve(rel string) (string, error) {
 	return abs, nil
 }
 
+// realWithin 在 pathcase_unix.go / pathcase_windows.go 里按平台分别实现：
+// Windows 上 EvalSymlinks 出来的大小写与用户 -root 写的不一定一致（盘符、长名短名），
+// 大小写无关比较才不会误拦；Linux 上大小写是文件名的一部分，必须原样比。
+// 写成运行期 if 的话两侧都会留下一条永不执行的语句（本包要求 100% 语句覆盖），
+// 所以按仓库既有惯例走 build tag 分文件。
+
+// realRootForWalk 返回解析过符号链接的稿件根（根自己解析不动时就按原样用）。
+// 列目录这类要逐条判断的场合先算一次，别把 EvalSymlinks 挂在每个文件上。
+func realRootForWalk() string {
+	if rp, err := filepath.EvalSymlinks(rootDir); err == nil {
+		return rp
+	}
+	return rootDir
+}
+
+// symlinkEscape 是 symlinkEscapeWith 的常用入口：自己算一次物理根。
+func symlinkEscape(abs string) (string, bool) {
+	return symlinkEscapeWith(realRootForWalk(), abs)
+}
+
+// symlinkEscapeWith 检查 abs 在把符号链接解析完之后是否落到了稿件根之外（realRoot 是物理根）。
+//
+// resolve 只看路径字符串，Clean 得再干净也挡不住「根里放一个指向 /etc 的符号链接」这种走法：
+// 文件真在根内，读它的却是根外的内容（实测修之前 `?path=link.md` 能把根外文件原样读出来）。
+// 所以这里补一层物理路径检查：abs 本身往往还不存在（新建 / 保存稿件时就是这样），
+// 于是从它往上找**最近一段能解析的路径**再 EvalSymlinks —— 不存在的中间段不可能真是符号链接，
+// 存在的段会被这一次解析全带出来（`linkdir/x.md` 里 linkdir 是链子时，解析 linkdir 就露馅）。
+//
+// 只有「确实解析出来了、结果在根外」才算证据；解析失败（名字本身不合法、权限读不动）时不抢先定罪，
+// 继续往上找能解析的一段 —— 后面真去打开文件时该 404 就 404、该 500 就 500，守卫不抢戏。
+// 这样 `path=C:/Windows/win.ini` 这种「被拼进根内的怪写法」仍是 404（API.md 钉着的契约），
+// 而真符号链接越界一律 400。
+//
+// 返回 (解析到的真实路径, 是否越界)；abs 整条链都在根内时第二值为 false。
+func symlinkEscapeWith(realRoot, abs string) (string, bool) {
+	cur := abs
+	for {
+		real, e := filepath.EvalSymlinks(cur)
+		if e == nil {
+			if real != realRoot && !realWithin(realRoot, real) {
+				return real, true
+			}
+			return real, false
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", false // 一路到顶都没一段能解析：没有证据，按不越界处理
+		}
+		cur = parent
+	}
+}
+
 func now() time.Time { return time.Now().UTC() }
 
 // envOr 读环境变量，未设置或只有空白时退回 fallback。

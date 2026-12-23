@@ -238,3 +238,56 @@ test('fmtAt：RFC3339（UTC）按本机时区显示成 时:分:秒；读不懂�
   assert.equal(JE.fmtAt('不是时间'), '不是时间');
   assert.equal(JE.fmtAt(null), '');
 });
+
+// ---------- frpView / frpUnprotected：顶栏徽标与「鉴权缺口」警示态 ----------
+// 徽标有没有真的变红、文案有没有落进 DOM、深浅主题下能不能读 —— 那些要真浏览器，归 e2e 的用例 19。
+// 这里只钉「/api/frp/status 的 JSON 进、文案与配色档位出」这一段判定：
+// 新字段 unprotected 怎么被折算、什么相位才算「隧道真的在跑」，都最容易在改文案时被改坏。
+test('frpView：没配隧道回 null（徽标整条收起），五种相位各给一句人话 + 一个配色档位', function () {
+  // 注意：JE 里的对象来自另一个 vm 上下文，跨 realm 比较只能用字段（deepEqual 会比原型，必红）。
+  const one = function (f) {
+    const v = JE.frpView(f);
+    return v ? v.cls + '|' + v.text : 'null';
+  };
+  assert.equal(JE.frpView(null), null);
+  assert.equal(JE.frpView({ enabled: false, phase: 'off' }), null);
+  assert.equal(one({ enabled: true, phase: 'bad-config' }), 'err|frp 配置无效');
+  assert.equal(one({ enabled: true, phase: 'no-frpc' }), 'err|frp 未安装');
+  assert.equal(one({ enabled: true, phase: 'exited' }), 'err|frp 已退出');
+  assert.equal(one({ enabled: true, phase: 'connecting', running: true }), 'warn|frp 未连通');
+  assert.equal(one({ enabled: true, phase: 'starting' }), 'warn|frp 启动中');
+  assert.equal(one({ enabled: true, phase: 'connected', connected: true, readyProxies: ['a', 'b'] }), 'ok|frp 已连通 · 2 条代理');
+  // 就绪代理还没起来时退到「配置里的代理」计数，一个都没有就不带这段（别写「· 0 条代理」）
+  assert.equal(one({ enabled: true, connected: true, proxies: ['web'] }), 'ok|frp 已连通 · 1 条代理');
+  assert.equal(one({ enabled: true, connected: true }), 'ok|frp 已连通');
+});
+
+test('frpUnprotected：只有「隧道在跑」且「后端说没鉴权」才成立；登录一开就收起', function () {
+  const running = { enabled: true, phase: 'connected', connected: true, running: true };
+  // 后端 unprotected 是权威：true + 在跑 → 警示态
+  assert.equal(JE.frpUnprotected({ unprotected: true, frpc: running }, running), true);
+  // 登录开了（unprotected=false）→ 警示必须消失，哪怕隧道连得好好的
+  assert.equal(JE.frpUnprotected({ unprotected: false, frpc: running }, running), false);
+  // 没配隧道 / 配了但压根没在跑（bad-config、no-frpc、exited）→ 不叠加警示态，相位文案交给 frpView
+  assert.equal(JE.frpUnprotected({ unprotected: true }, { enabled: false, phase: 'off' }), false);
+  assert.equal(JE.frpUnprotected({ unprotected: true, frpc: { enabled: true, phase: 'bad-config' } },
+    { enabled: true, phase: 'bad-config' }), false);
+  assert.equal(JE.frpUnprotected({ unprotected: true, frpc: { enabled: true, phase: 'exited', running: false } },
+    { enabled: true, phase: 'exited', running: false }), false);
+  // 老服务器的响应里没有这个字段：退回「界面没被要求登录 = 登录未启用」的本地判断
+  // （这个 vm 里 app.js 从没收到过 required=true，所以应当按「没鉴权」处理）
+  assert.equal(JE.frpUnprotected({ frpc: running }, running), true);
+  assert.equal(JE.frpUnprotected(null, null), false);
+});
+
+test('frpRiskText / frpRiskFix：警示文案点破「谁都能读写」，并给出一句可照抄的修法', function () {
+  assert.match(JE.frpRiskText, /隧道已开但未启用登录/);
+  assert.match(JE.frpRiskText, /\/api\/\* 任何人可读可写/);
+  // 修法里必须同时出现两组开关名：命令行参数与环境变量（与 Go 侧启动警告同一口径）
+  assert.match(JE.frpRiskFix, /-login/);
+  assert.match(JE.frpRiskFix, /-password/);
+  assert.match(JE.frpRiskFix, /JUST_EDIT_LOGIN_USER/);
+  assert.match(JE.frpRiskFix, /JUST_EDIT_LOGIN_PASS/);
+  // 文案里绝不能出现口令内容之类的具体值（只有开关名）
+  assert.doesNotMatch(JE.frpRiskFix, /p@ss|secret|口令是/);
+});

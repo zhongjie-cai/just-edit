@@ -95,6 +95,10 @@ func main() {
 			configSource(explicit[flagLoginUser], envLoginUser, envLoginUserVal),
 			configSource(explicit[flagLoginPass], envLoginPass, envLoginPassVal))
 	}
+	// 鉴权缺口：frp 隧道会把本服务原样送到 frps 那一侧，非回环的监听地址会把它送给整个局域网。
+	// 这两种情况下只要登录没开，/api/* 就是谁都能读能写 —— 必须启动时喊一句（判定与文案见 auth.go）。
+	// 口令内容绝不进日志：这里只传「登录开没开 / 有没有配隧道 / 监听地址」三样。
+	logExposureWarnings(authEnabled, strings.TrimSpace(frpcConfig) != "", addr)
 	if err := os.MkdirAll(filepath.Join(rootDir, ".just-edit"), 0o755); err != nil {
 		log.Fatal(err)
 	}

@@ -4,6 +4,9 @@
 //   - /api/frp/status 只允许 GET，误用方法 → 405 "GET only"（与其它只读接口同一文案）；
 //   - frpcSt 的初值就是 off / "未启用"，三个数组字段非 nil，所以 phase 不会出现枚举外的空串；
 //   - admin 段（配了 frpc 管理接口时才有）在任何探测结果下键集合一致，缺的值补零值。
+//
+// 之后补的一条安全契约：响应顶层恒带一个布尔 `unprotected` = 「配了 frpc 隧道」且「登录未启用」，
+// 也就是 /api/* 完全裸奔。前端据此把顶栏徽标切成警示态，界面上不再只有 README 里的文字提醒。
 
 package main
 
@@ -511,6 +514,11 @@ func handleFrpcStatus(w http.ResponseWriter, r *http.Request) {
 	snap.Proxies = append([]string{}, frpcSt.Proxies...)
 	snap.ReadyProxies = append([]string{}, frpcSt.ReadyProxies...)
 	snap.RecentLog = append([]string{}, frpcSt.RecentLog...)
+	// unprotected：给了 frpc 配置（隧道会把本服务送到 frps 那边）而登录没开 → /api/* 没有任何鉴权。
+	// 口径与 main.go 那两句启动警告一致（见 auth.go 的 frpExposureWarning），
+	// 差别只在这里连 bad-config / no-frpc 都算「配了隧道」：配置写错了随时可能修好并连上。
+	// 前端拿到 true 就把顶栏徽标切成警示态（登录一开这个字段就回 false，警示自动收起）。
+	unprotected := snap.Enabled && !authEnabled
 	if !frpcStarted.IsZero() {
 		end := now()
 		if !frpcSt.Running && frpcSt.ExitedAt != "" {
@@ -521,7 +529,7 @@ func handleFrpcStatus(w http.ResponseWriter, r *http.Request) {
 		snap.UptimeSec = int64(end.Sub(frpcStarted).Seconds())
 	}
 	frpcMu.Unlock()
-	resp := map[string]any{"ok": true, "frpc": snap}
+	resp := map[string]any{"ok": true, "frpc": snap, "unprotected": unprotected}
 	if admin := frpcAdminProbe(); admin != nil {
 		resp["admin"] = admin
 	}

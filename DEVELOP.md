@@ -52,14 +52,16 @@ Windows 用 `build.ps1`，Linux / macOS 用 `build.sh`，两边目标、版本�
 
 ## 测试与覆盖率
 
-测试分五层：Go 单元层（每个 `.go` 一份同名 `_test.go`）、API 契约层（`api_test.go` / `api_helpers_test.go`）、
-跨模块集成层（`integration_test.go`）、前端 JS 自测层（`jsunit/`）、浏览器端到端层（`e2e/`）。
-Go 三层合计 **500 个 Test**（Windows 侧实测跑 500 条；Linux 侧 507 条 —— `frpc_guard_linux_test.go` 的 3 条与
-`frpc_guard_other_test.go` 的 2 条按 build tag 互斥，`childproc_unix_test.go` 那一组也只在非 Windows 侧跑，见本节末尾
-「平台分界」）：Windows 与 Linux 两侧整包语句覆盖率都是 **100.0%**（两侧的差异分支靠参数化处理，
+测试分六层：Go 单元层（每个 `.go` 一份同名 `_test.go`）、API 契约层（`api_test.go` / `api_helpers_test.go`）、
+跨模块集成层（`integration_test.go`）、**模糊测试层**（`pathguard_fuzz_test.go`，见下）、
+前端 JS 自测层（`jsunit/`）、浏览器端到端层（`e2e/`）。
+Go 三层合计 **533 个 Test**（Windows 侧实测跑 533 条；Linux 侧 541 条 —— `frpc_guard_linux_test.go` 的 3 条与
+`frpc_guard_other_test.go` 的 2 条、`childproc_unix_test.go` 那一组（12 条 vs 6 条）、`pathcase_unix_test.go` 与
+`symlink_unix_test.go`（各 1 条，只在非 Windows 侧跑）按 build tag 互斥，见本节末尾「平台分界」）：
+Windows 与 Linux 两侧整包语句覆盖率都是 **100.0%**（两侧的差异分支靠参数化处理，
 `gitExec` 里「按进程组杀」与「只 Kill 直接子进程」两路在两侧各钉一次）。
-JS 自测层 **46 个 test**（`markdown` 17 + `annotations` 6 + `app-gitops` 23：纯字符串进、纯字符串出的规则），
-e2e 层 **19 条用例**（真浏览器点真界面）。
+JS 自测层 **52 个 test**（`markdown` 20 + `annotations` 6 + `app-gitops` 26：纯字符串进、纯字符串出的规则），
+e2e 层 **20 条用例**（真浏览器点真界面）。
 用例总数就数 `-v` 输出里顶层的 `--- PASS/FAIL/SKIP`（缩进的子测试不计）：
 
 ```powershell
@@ -127,6 +129,13 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
   超时只 `Kill` 直接子进程，枚举与收尸都是空实现。「一次普通 push 会在 `ps` 里留一个 `Z [git]`」只在 Linux 出现，
   所以 Linux 侧不是可选项。两个坑记着：收尸只在 `activeGitCmds == 0` 时做（否则会抢走 `exec` 正在等的退出状态，
   把无关的那次命令变成一句假错误），而 `reapPIDs` 只 wait **点名**的 pid，不用 `Wait4(-1)`，道理相同。
+  路径比较也分一对：`pathcase_unix.go`（`//go:build !windows`，大小写敏感）与 `pathcase_windows.go`
+  （`//go:build windows`，按 `EqualFold`）各给一份 `realWithin`。写成运行期 `if runtime.GOOS == "windows"`
+  的话两侧各留一条永不执行的语句（打桩救不了这种），所以按 build tag 分文件，各自还有一份同名 `_test.go`
+  钉自己的语义：Windows 侧必须接受 `c:\books` 与 `C:\BOOKS` 是同一条根（否则每次保存都被判成越界），
+  unix 侧必须**拒绝**把 `/srv/books` 与 `/srv/Books` 混为一谈（否则错在放行方向上）。
+  真符号链接的端到端用例在 `symlink_unix_test.go`（`//go:build !windows`）：Windows 上默认权限建不出符号链接，
+  那一侧改由打桩 `filepath.EvalSymlinks` / `symlinkEscape` 钉同一条分支，两侧合起来才是完整证据。
   Linux 侧这样跑：
 
   ```bash
@@ -134,7 +143,25 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
     go test -count=1 -gcflags=all=-l -coverprofile=cov-linux.out ./...
   ```
 
-  （`je-modcache` 是模块缓存卷；手边拉不到 `golang:1.27` 时用本地已有的 go1.27 镜像即可。）
+  模糊测试层（`pathguard_fuzz_test.go`）钉的是三个**纯函数安全守卫**的不变量 —— 它们没有磁盘、
+没有网络，随机字符串撞一次的成本几乎为零，而漏掉的就是「目录穿越」这一类一发不可收拾的问题：
+
+| 目标 | 不变量 | 种子 |
+| ---- | ------ | ---- |
+| `FuzzResolveKeepsPathsInsideRoot` | 成功返回的绝对路径必在根内、不残留 `..` 段；失败只有 `empty path` / `path escapes root` 两种文案；且 resolve 认出的「保留目录内」路径 `inReservedDir` 必须同样拦住（两套守卫不能打架） | 32 |
+| `FuzzInReservedDirNeverMissesReservedPrefix` | 字符串上确实落在 `.just-edit` / `.git` 之内时一定拦得住（大小写变体只会让它拦得更多，所以这个方向与平台无关） | 18 |
+| `FuzzRealWithinContainment` | 自己算包含、自己下面的文件算包含、**同前缀的兄弟目录不算**（少了分隔符就是这条错）、空路径不算包含；两侧平台都成立，语料共用 | 11 |
+
+跑法（种子在常规 `go test` 里就跑，覆盖率也计入；下面这条是真随机跑一轮）：
+
+```bash
+go test -gcflags=all=-l -run XnoneX -fuzz FuzzResolveKeepsPathsInsideRoot -fuzztime=60s
+```
+
+实测：三个目标各 fuzz 40 秒（36 worker）无崩溃、无新失败输入；输入里带 `\u0000`、`\u202e`（RTL 覆盖符）、
+60 层 `../`、`%2e%2e`、`\\server\share`、中文与 500 字符超长名都没撞出问题。真撞出问题时 Go 会把输入落到
+`testdata/fuzz/FuzzXxx/`，那份语料要一并提交，从此变成永久回归用例。
+（`je-modcache` 是模块缓存卷；手边拉不到 `golang:1.27` 时用本地已有的 go1.27 镜像即可。）
   实测两侧每个函数都是 100.0%：Linux 跑得到 `frpc_guard_linux.go` 的 `startFrpcProcess`，
   Windows 跑得到 `frpc_guard_other.go` 的那份（两者按 build tag 互斥，各自不出现在对方的 cover 表里）。
   唯一一处天然的平台差异是「frpc 可执行文件叫什么名字」：原先代码就地比较 `filepath.Separator`，
@@ -207,7 +234,7 @@ go tool cover -func=coverage.out      # 逐函数百分比；coverage.out 已被
   加本机无头 Chrome / Chromium / Edge，用 Node 内置的 `WebSocket` 直接说 Chrome DevTools Protocol 点真实界面，
   零 npm 依赖、只连 127.0.0.1。**整套用例默认就开着登录跑**：服务带 `JUST_EDIT_LOGIN_USER` / `JUST_EDIT_LOGIN_PASS`
   （中文用户名 + 带空格的口令）起来，启动阶段先在真实表单里登录一次，所以每条用例都走带凭据的路径。
-  19 条用例覆盖：首屏（遮罩 → 登录 → 列表填充）、加载稿件、选区标注条
+  20 条用例覆盖：首屏（遮罩 → 登录 → 列表填充）、加载稿件、选区标注条
   （出现 / 五个按钮文案 / 位于选区下方且不相交 / 换选区贴着新选区跟随 / `pointerdown` 不塌选区 /
   背景 alpha 与 `--menu-alpha` 一致 + 模糊）、点按钮落标注并同步顶栏类型、落盘与重载后还原、
   卡片「修改」（`created_at` 不变 `updated_at` 变）、标记解决与删除、编辑模式下不出标注条 + 保存写回磁盘
@@ -242,11 +269,12 @@ just-edit/                 全部 .go 都在同一个 package main，按职责�
   README.md                使用与运维：跑起来、配置、登录、安全边界、接口与状态码、CI 与覆盖率徽章
   API.md                   接口参考：每条 REST 接口的入参 / 响应形状 / 下载头 / 状态码与错误语义
   DESIGN.md                设计与取舍：标注交互与定位、Markdown 渲染与链接分类、主题配色、Git 凭据流转、frp 实现
-  DEVELOP.md               这份：测试五层、覆盖率怎么生成怎么卡线、徽章守护、构建脚本目标、目录结构
+  DEVELOP.md               这份：测试六层、覆盖率怎么生成怎么卡线、徽章守护、构建脚本目标、目录结构
   main.go                  启动：参数/环境变量、日志装配（级别 / 文件 / 环形缓冲）、go:embed 静态资源、路由表、
                            withAccessLog(withCORS(withAuth(mux))) 这条中间件链、退出时的信号处理
   auth.go                  登录：-login / -password 与两个环境变量的优先级、HTTP Basic 中间件、/api/auth-status
-  documents.go             稿件文件：数据模型（Range / Annotation）、目录列表、读 / 写 / 上传
+  documents.go             稿件文件：数据模型（Range / Annotation）、目录列表（隐藏目录整棵 SkipDir、
+                           根外符号链接不进列表）、读 / 写 / 上传；保留目录守卫 .just-edit 与 .git
   annotations.go           审阅标注：.just-edit/ 持久化读写、增删改查接口、导出 JSON / Markdown
   git.go                   Git：内存态凭据 + 自充一次性 credential helper + 状态 / 分支 / 提交 / 远端接口；
                            远端操作（fetch/pull/push/ls-remote）的三层护栏 —— 单飞（409 busy）、
@@ -260,9 +288,16 @@ just-edit/                 全部 .go 都在同一个 package main，按职责�
   frpc.go                  frp 隧道监督：拉起 frpc、接管日志与连线判定、/api/frp/status、退出时收子进程
   frpc_guard_linux.go      Linux：带 PDEATHSIG 启动 frpc（fork 在永不退出的锁定线程上）
   frpc_guard_other.go      非 Linux：普通启动，退出只靠 SIGINT/SIGTERM/SIGHUP
-  util.go                  小工具：JSON 响应、resolve() 路径解析（防穿越）、环境变量读取、地址显示
+  util.go                  小工具：JSON 响应、resolve() 路径解析（字符串层防穿越）、symlinkEscapeWith()
+                           （物理层防穿越：往上找最近能 EvalSymlinks 的一段再比物理位置）、环境变量读取、地址显示
+  pathcase_unix.go         非 Windows（`//go:build !windows`）：realWithin 按大小写**敏感**比物理路径
+  pathcase_windows.go      Windows（`//go:build windows`）：realWithin 按大小写无关比（`c:\books` 与 `C:\BOOKS` 是同一条根）
   *_test.go                单元层：每个 .go 一份同名测试（util / main / documents / annotations / git /
-                           git_http / git_clone / git_op / logging / frpc / frpc_guard_other / frpc_guard_linux / auth）。
+                           git_http / git_clone / git_op / logging / frpc / frpc_guard_other / frpc_guard_linux / auth /
+                           pathcase_unix / pathcase_windows）。
+                           symlink_unix_test.go（`//go:build !windows`）用**真符号链接**端到端钉物理层守卫：
+                           文件链、目录链、读写与上传、列表；Windows 侧建不出符号链接，同一条分支由
+                           util_test.go / documents_test.go 打桩 `filepath.EvalSymlinks` / `symlinkEscape` 钉。
                            git_clone_test.go 与 git_op_test.go 没有同名的 .go，它们各锁一组行为：克隆 = 「四步流程 + 回滚现场 + 超时（504）+ 进度状态与
                            `clone-status` 接口」；git_op_test.go = 「单飞（409 busy，克隆与远端操作互斥）+
                            硬超时（504 timeout）+ `op-status` 现场形状 + 低速看门狗只加在会走网络的命令上」。
@@ -271,12 +306,14 @@ just-edit/                 全部 .go 都在同一个 package main，按职责�
                            最外层还多一层 withAccessLog，它只写日志、不改响应，所以契约层不挂它，
                            那部分用例在 logging_test.go 里）；集成层：integration_test.go 跨模块场景。
                            全部用 gomocker v2 打桩，见「测试与覆盖率」
+   pathguard_fuzz_test.go   模糊测试层：resolve / inReservedDir / realWithin 三个纯守卫的不变量 + 种子语料
+                            （32 / 18 / 11 条）；跑法与实测结论见「测试与覆盖率」里的模糊测试层一段
   scripts/                   仓库自己的小工具（只用 Node 内置模块）：check-badges.cjs 核对覆盖率徽章、
                              cover2lcov.cjs 把 Go profile 与 JS 合并结果转成 LCOV 交给 Coveralls
   jsunit/                    前端 JS 自测：load.cjs（用 node:vm 把浏览器脚本装进空 window）、
                              markdown.test.cjs / annotations.test.cjs / app-gitops.test.cjs（node --test，零 npm 依赖）、
                              coverage.cjs（把 NODE_V8_COVERAGE 聚合成行覆盖率并卡下限）、README.md（怎么跑、怎么写新测试）
-  e2e/                       浏览器端到端：run.cjs（入口 + 19 条用例，走 CDP）、cdp.cjs（CDP 客户端与
+  e2e/                       浏览器端到端：run.cjs（入口 + 20 条用例，走 CDP）、cdp.cjs（CDP 客户端与
                              端口 / 进程工具）、fixtures.cjs（夹具稿件）、README.md（怎么跑、怎么加用例）
   .github/workflows/       ci.yaml：ubuntu + windows 跑 gofmt / vet / node --check / node --test jsunit /
                            go test -gcflags=all=-l（卡整包覆盖率 = 100.0%），外加一个 e2e job 跑无头浏览器端到端

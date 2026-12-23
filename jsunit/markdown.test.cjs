@@ -122,6 +122,77 @@ test('危险协议链接不生成锚点，原文按文本显示（大小写绕�
   assert.match(MD.render('[点我](javascript:alert(1))'), /点我/);
 });
 
+// ftp: 已从 SAFE_URL_RE 白名单里摘掉：它既进不了「外链（新窗口）」分支，
+// 也会被 SCHEME_RE 判成可疑 scheme，最终按字面文本留在正文里。
+test('ftp: 不再算外链：不生成可点锚点，可见文本一字不差且长度不变', function () {
+  for (const src of [
+    '[文件](ftp://files.example.com/x)',
+    '[文件](FTP://files.example.com/x)' // 大小写也挡
+  ]) {
+    const out = MD.render(src);
+    assert.doesNotMatch(out, /href\s*=\s*["']?\s*ftp\s*:/i, '输出了 ftp 外链：' + out);
+    assert.doesNotMatch(out, /<a\s/i, '不该出现可点锚点：' + out);
+    assert.ok(!out.includes('<a'), '不该出现 <a> 标签：' + out);
+    assert.equal(out, '<p>' + src + '</p>', '整段该原样留成可见文本：' + out);
+    // 镜像偏移钉桩：可见文本既不变短也不变长，只多出 <p></p> 这对标记
+    assert.equal(out.length, src.length + '<p></p>'.length, '长度漂了：' + out);
+  }
+  // 图片侧同理：ftp 的 src 也不该渲染成 <img>
+  const imgOut = MD.render('![图](ftp://files.example.com/a.png)');
+  assert.ok(!imgOut.includes('<img'), 'ftp 不该生成 img：' + imgOut);
+  assert.equal(imgOut, '<p>![图](ftp://files.example.com/a.png)</p>', 'ftp 图片写法应原样留成可见文本：' + imgOut);
+});
+
+test('scheme 表：可疑协议一律不成 href，正常协议照常是外链', function () {
+  for (const scheme of ['javascript:', 'data:', 'vbscript:', 'file:', 'gopher:', 'ftp:', 'blob:', 'chrome:']) {
+    const src = '[x](' + scheme + 'payload/a)';
+    const out = MD.render(src);
+    assert.doesNotMatch(out, /href\s*=/i, scheme + ' 生成了 href：' + out);
+    assert.doesNotMatch(out, /<a\s/i, scheme + ' 生成了锚点：' + out);
+    assert.equal(out, '<p>' + src + '</p>', scheme + ' 应整段按字面文本渲染：' + out);
+    const img = MD.render('![x](' + scheme + 'payload/a)');
+    assert.doesNotMatch(img, /src\s*=/i, scheme + ' 生成了 img src：' + img);
+  }
+  for (const href of [
+    'http://example.com/a',
+    'https://example.com/a',
+    'mailto:a@b.c',
+    'tel:+8613800000000',
+    '//example.com/a' // 协议相对仍然走外链分支
+  ]) {
+    const out = MD.render('[x](' + href + ')');
+    assert.equal(
+      out,
+      '<p><a href="' + href + '" target="_blank" rel="noopener">x</a></p>',
+      '正常外链被误伤：' + out
+    );
+  }
+});
+
+test('原文里的裸 NUL 不会撞行内代码的占位符：等长换成 U+FFFD，偏移不漂', function () {
+  const raw = 'a\u0000\u00001\u0000 b `x`';
+  const clean = raw.replace(/\u0000/g, '\uFFFD');
+  const out = MD.render(raw);
+  assert.equal(
+    out,
+    '<p>a\uFFFD\uFFFD1\uFFFD b <code>x</code></p>',
+    'NUL 该一对一换成 U+FFFD，行内代码照常还原：' + JSON.stringify(out)
+  );
+  assert.ok(!out.includes('\u0000'), '渲染输出里不该残留 NUL：' + JSON.stringify(out));
+  assert.ok(!out.includes('undefined'), '用户写的 NUL 被当成占位符吞掉了：' + JSON.stringify(out));
+  assert.equal(out, MD.render(clean), '先手工替换 NUL 再渲染，结果必须一致：' + JSON.stringify(out));
+  assert.equal(out.length, MD.render(clean).length, '渲染长度漂了：' + JSON.stringify(out));
+  // 一对一替换：U+FFFD 的个数 == 输入里 NUL 的个数，镜像里的字符偏移不受影响
+  assert.equal((out.match(/\uFFFD/g) || []).length, (raw.match(/\u0000/g) || []).length);
+  // 围栏代码块不走 inline，入口那次替换也必须把它扫干净
+  const fence = MD.render('```\na\u0000`x`\n```');
+  assert.ok(!fence.includes('\u0000'), '代码块里也残留了 NUL：' + JSON.stringify(fence));
+  // 单独调用 inline（不经 render）同样要安全
+  assert.equal(MD.inline(raw), MD.inline(clean), 'inline 单独调用时没做 NUL 归一：' + JSON.stringify(MD.inline(raw)));
+  assert.equal(MD.inline(raw), 'a\uFFFD\uFFFD1\uFFFD b <code>x</code>', 'inline 输出不符合预期：' + JSON.stringify(MD.inline(raw)));
+  assert.ok(!MD.inline(raw).includes('\u0000'), 'inline 输出里残留 NUL：' + JSON.stringify(MD.inline(raw)));
+});
+
 test('实体写法的 javascript&colon; 本身不构成威胁：转义已经把 & 关掉了', function () {
   // 源文里的 `&colon;` 在转义后变成 `&amp;colon;`，浏览器解属性只会得到字面
   // `JaVaScRiPt&colon;alert(1)`，不构成 scheme。这条钉住「转义 + 白名单」两层各自的位置，

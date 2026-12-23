@@ -116,6 +116,7 @@ button { cursor: pointer; }
 /* 顶栏 */
 .topbar {
   display: flex; align-items: center; gap: 14px;
+  flex-wrap: wrap; row-gap: 6px; /* 警示态的 frp 徽标很长，窄屏时整条换行，不把页面顶出横向滚动 */
   padding: 8px 16px; background: var(--panel); border-bottom: 1px solid var(--line);
 }
 .brand { font-weight: 700; letter-spacing: .5px; }
@@ -138,6 +139,17 @@ button { cursor: pointer; }
 .frp-status.ok { color: var(--ok); background: var(--ok-bg); border-color: var(--ok-line); }
 .frp-status.warn { color: var(--warn); background: var(--warn-bg); border-color: var(--warn-line); }
 .frp-status.err { color: var(--danger); border-color: var(--danger-line); }
+/* 鉴权缺口警示态：frp 隧道在跑 / 已连上，但服务器没开登录 —— /api/* 谁都能读写。
+   实心危险色底 + 加粗，比「换个边框颜色」无法忽视得多：文字取 --accent-ink
+   （浅色主题白字 / 深色主题近黑字），配 --danger 实底，两套主题下对比度都 >5:1。
+   :hover 一并写死，免得鼠标一碰就褪成普通徽标配色（那正好把人引向它的动作盖掉了警告）。 */
+.frp-status.risk,
+.frp-status.risk:hover {
+  color: var(--accent-ink); background: var(--danger); border-color: var(--danger);
+  font-weight: 700;
+}
+.frp-risk { margin-left: 6px; }
+.frp-risk-note { border-left: 3px solid var(--danger); }
 .frp-dot {
   display: inline-block; width: 7px; height: 7px; border-radius: 50%;
   margin-right: 6px; background: currentColor;

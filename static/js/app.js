@@ -154,6 +154,25 @@
   // ---------- frp 隧道状态（服务器启动时可能已拉起 frpc） ----------
   var FRP_POLL_MS = 6000;
 
+  // 鉴权缺口的文案：-frpc-config 把本服务原样送到 frps 那边，登录没开时 /api/* 就是谁都能读能写。
+  // 与 Go 侧启动日志那两句警告同一件事（见 auth.go 的 frpExposureWarning）。
+  var FRP_RISK_TEXT = '隧道已开但未启用登录：/api/* 任何人可读可写';
+  var FRP_RISK_FIX = '修法：启动时同时给 -login / -password（或环境变量 JUST_EDIT_LOGIN_USER / JUST_EDIT_LOGIN_PASS），' +
+    '两个都非空才启用登录；登录一开，这条警示就自动收起。';
+
+  // frpUnprotected 判定「这条隧道现在算不算裸奔」：
+  //   1) 只有 frpc 被配上了（enabled）才谈得上暴露；
+  //   2) 隧道真的在跑 / 已连上（connected || running）才把徽标切警示态 ——
+  //      bad-config / no-frpc / exited 这些相位由 frpView 的 err 配色去说明，不再叠一层红；
+  //   3) 有没有登录以后端 unprotected 为准（服务器最清楚自己的配置），
+  //      老服务器不带这个字段时退回本地判断：界面没被要求登录 = 登录未启用。
+  function frpUnprotected(d, f) {
+    if (!f || !f.enabled) return false;
+    if (!f.connected && !f.running) return false;
+    if (d && typeof d.unprotected === 'boolean') return d.unprotected;
+    return !state.authRequired;
+  }
+
   // frpView 把后端的 phase / connected / running 折算成一句人话 + 配色档位。
   function frpView(f) {
     if (!f || !f.enabled) return null;
@@ -174,13 +193,17 @@
     var f = frpSt && frpSt.frpc;
     var v = frpView(f);
     if (!v) { els.frp.hidden = true; return; }
+    var risk = frpUnprotected(frpSt, f);
     els.frp.hidden = false;
-    els.frp.className = 'frp-status ' + v.cls;
-    els.frp.innerHTML = '<span class="frp-dot"></span>' + esc(v.text);
+    // risk 与 ok / warn / err 叠加：徽标换成实心危险色，并把那句「无法忽视」的提示直接写进顶栏。
+    els.frp.className = 'frp-status ' + v.cls + (risk ? ' risk' : '');
+    els.frp.innerHTML = '<span class="frp-dot"></span>' + esc(v.text) +
+      (risk ? ' <span class="frp-risk">⚠ ' + esc(FRP_RISK_TEXT) + '</span>' : '');
     els.frp.title = (f.note || v.text) +
       '\n配置：' + (f.configPath || '—') +
       '\nfrpc：' + (f.binPath || '—') +
       (f.uptimeSeconds ? '\n已运行 ' + Math.floor(f.uptimeSeconds) + ' 秒' : '') +
+      (risk ? '\n' + FRP_RISK_TEXT + '\n' + FRP_RISK_FIX : '') +
       '\n点击查看详情与最近日志';
   }
 
@@ -213,6 +236,12 @@
       var html = '<div class="frp-meta">' + rows.map(function (kv) {
         return '<div><b>' + esc(kv[0]) + '：</b>' + esc(String(kv[1])) + '</div>';
       }).join('') + '</div>';
+
+      // 详情里也要看得见鉴权缺口：徽标只有一行，修法写在详情与 title 里。
+      if (frpUnprotected(frpSt, f)) {
+        html = '<div class="modal-note frp-risk-note"><b>安全提示：</b>' + esc(FRP_RISK_TEXT) +
+          '<br>' + esc(FRP_RISK_FIX) + '</div>' + html;
+      }
 
       if (frpSt.admin) {
         var a = frpSt.admin;
@@ -1888,6 +1917,10 @@
     diagActiveText: diagActiveText,  // 诊断面板第一块
     diagRecentHtml: diagRecentHtml,  // 诊断面板第二块（已按字段 esc）
     logRowText: logRowText,          // 诊断面板第三块：一行日志怎么落进 <pre>
+    frpView: frpView,                // frpc 快照 → 顶栏徽标的文案与配色档位
+    frpUnprotected: frpUnprotected,  // 隧道在跑 + 没有鉴权 = 徽标进警示态（见 /api/frp/status 的 unprotected）
+    frpRiskText: FRP_RISK_TEXT,      // 警示文案本体：界面与测试都按它对齐
+    frpRiskFix: FRP_RISK_FIX,        // 一句「怎么修」
     labels: OP_LABEL,
     silentMs: SILENT_MS
   };

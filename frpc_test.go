@@ -1567,8 +1567,50 @@ func TestFrpcClosed_timeoutFalse(t *testing.T) {
 	}
 }
 
-// ---------------- frpcPID ----------------
+// 分支：顶层 unprotected = 「配了 frpc（Enabled）」且「登录没开」，与启动警告同口径。
+// bad-config / no-frpc / exited 这些「配了但没连上」的相位同样算 true：
+// 配置随时可能被修好并连上，界面上不该因为相位难看就放松警示。
+func TestHandleFrpcStatus_unprotectedTracksTunnelAndLogin(t *testing.T) {
+	cases := []struct {
+		name     string
+		st       frpcStatus
+		loginOn  bool
+		wantFlag bool
+	}{
+		{"connected + 无登录", frpcStatus{Enabled: true, Phase: "connected", Running: true, Connected: true}, false, true},
+		{"connected + 有登录", frpcStatus{Enabled: true, Phase: "connected", Running: true, Connected: true}, true, false},
+		{"bad-config + 无登录", frpcStatus{Enabled: true, Phase: "bad-config"}, false, true},
+		{"no-frpc + 无登录", frpcStatus{Enabled: true, Phase: "no-frpc"}, false, true},
+		{"exited + 无登录", frpcStatus{Enabled: true, Phase: "exited"}, false, true},
+		{"off（没配隧道）+ 无登录", frpcInitialStatus(), false, false},
+		{"off（没配隧道）+ 有登录", frpcInitialStatus(), true, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			setupFrpcGlobals(t)
+			withLogin(t, c.loginOn, "editor", "S3cr3tP@ss")
+			st := c.st
+			st.Proxies, st.ReadyProxies, st.RecentLog = []string{}, []string{}, []string{}
+			setFrpcFields(st, nil, nil, time.Time{}, nil)
 
+			rec := httptest.NewRecorder()
+			handleFrpcStatus(rec, httptest.NewRequest(http.MethodGet, "/api/frp/status", nil))
+			body := decodeFrpcStatusResp(t, rec.Body.Bytes())
+			flag, ok := body["unprotected"].(bool)
+			if !ok {
+				t.Fatalf("unprotected 必须是布尔且恒在: %#v", body["unprotected"])
+			}
+			if flag != c.wantFlag {
+				t.Errorf("unprotected = %v, want %v", flag, c.wantFlag)
+			}
+			if strings.Contains(rec.Body.String(), "S3cr3tP@ss") {
+				t.Errorf("响应里出现了口令: %s", rec.Body.String())
+			}
+		})
+	}
+}
+
+// ---------------- frpcPID ----------------
 // 分支：frpcCmd 为 nil → 0；frpcCmd 非 nil → 回状态快照里的 pid。
 // git 侧收尸点名避开这个 pid 全靠 frpcPID，它是「两个 wait 不打架」的唯一入口。
 func TestFrpcPID_ReportsRunningChild(t *testing.T) {

@@ -27,9 +27,18 @@ const (
 // 免得有人绕过标注接口的校验 / 并发语义，直接改写 *.annotations.json。
 const reservedDirName = ".just-edit"
 
-// inReservedDir 判断绝对路径 abs 是否落在 <rootDir>/.just-edit 之内（含该目录本身）。
+// gitDirName 是 Git 仓库内部目录的名字。它同样不进文件接口的读写范围：
+// 稿件根就是个 git 仓库（克隆功能直接把它建在根上），而 `.git/config` 里可能存着
+// 用户自己写进远端地址的 `user:token@`。Git 功能走的是 runGit，不经过 /api/file，
+// 所以拦掉这一对读写不会削掉任何功能，只削掉一条把令牌读出来的路。
+const gitDirName = ".git"
+
+// reservedDirNames 是被文件接口一并拦掉的目录名。加名字要同步 API.md 的 "reserved path" 小节。
+var reservedDirNames = []string{reservedDirName, gitDirName}
+
+// inReservedDir 判断绝对路径 abs 是否落在 <rootDir>/.just-edit 或 <rootDir>/.git 之内（含该目录本身）。
 // 走 filepath.Rel 逐段比较而不是字符串前缀拼接，避开 Windows 分隔符与大小写的坑；
-// 首段还按大小写无关比较，这样在大小写不敏感的文件系统上 `.JUST-EDIT/x` 同样被拦下。
+// 首段还按大小写无关比较，这样在大小写不敏感的文件系统上 `.JUST-EDIT/x` 与 `.GIT/x` 同样被拦下。
 // Rel 比不了（例如 rootDir 不是绝对路径）时一律按「保留目录内」处理：宁可误拒也不误放行。
 func inReservedDir(abs string) bool {
 	rel, err := filepath.Rel(rootDir, abs)
@@ -40,7 +49,12 @@ func inReservedDir(abs string) bool {
 	if i := strings.IndexByte(head, '/'); i >= 0 {
 		head = head[:i]
 	}
-	return strings.EqualFold(head, reservedDirName)
+	for _, name := range reservedDirNames {
+		if strings.EqualFold(head, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // tooLargeText 生成超限文案，数字直接取自上限常量，避免文案和真实上限各说各话。
@@ -100,20 +114,42 @@ func handleListFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var out []fileMeta
+	// 以 . 开头的目录整棵剪掉（filepath.SkipDir）：稿件根上常见的是 `.git`、`.obsidian`、`.cache`，
+	// 里面动辄上万个文件。以前只按「文件自己叫什么」过滤，目录照走 —— 实测在一个 6000 个
+	// 松散对象文件的 `.git/objects` 前缀下，一次 /api/files 要 7.6 秒；剪掉之后回到毫秒级。
+	// 顺带修掉一个真问题：隐藏目录**里面**的文件以前会照常进列表（`.obsidian/README.md` 就这么
+	// 冒出来过），跟「隐藏的一律不露」这条口径本来就不一致。根目录自己名字带 . 时不能被剪。
+	realRoot := realRootForWalk()
 	err := filepath.Walk(rootDir, func(p string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
 		if info.IsDir() {
+			if p != rootDir && strings.HasPrefix(info.Name(), ".") {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		name := strings.ToLower(info.Name())
 		if !strings.HasSuffix(name, ".md") && !strings.HasSuffix(name, ".markdown") && !strings.HasSuffix(name, ".txt") {
 			return nil
 		}
-		rel, _ := filepath.Rel(rootDir, p)
+		rel, rerr := filepath.Rel(rootDir, p)
+		if rerr != nil {
+			// 正常路径下比不了（rootDir 是相对路径之类的怪配置）：跳过这一条并留一行痕迹，
+			// 免得「文件明明在盘上却不在列表里」变成一次无声的丢稿。
+			logWarnf("[api] 稿件列表里跳过 %q：算相对路径失败：%v", p, rerr)
+			return nil
+		}
 		rel = filepath.ToSlash(rel)
 		if strings.HasPrefix(filepath.Base(rel), ".") {
+			return nil
+		}
+		// 指向根外的符号链接不进列表：列出来也读不到（文件接口同样的检查会拦），
+		// 留着只会让人以为「列表里有、点开却报错」。只对过了上面筛选的稿件候选做，
+		// 所以每次列目录多出来的系统调用数 = 稿件数，不是目录里所有文件数。
+		if _, bad := symlinkEscapeWith(realRoot, p); bad {
+			logWarnf("[api] 稿件列表里跳过 %q：解析符号链接后落在稿件根外", rel)
 			return nil
 		}
 		out = append(out, fileMeta{
@@ -162,6 +198,13 @@ func handleFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "reserved path")
 		return
 	}
+	// 字符串上没越界不等于物理上没越界：根里放一根指向根外的符号链接，
+	// resolve 看一切都正常，读到的却是别人的文件（实测能把 /etc 边的内容原样读出来）。
+	if target, bad := symlinkEscape(abs); bad {
+		logWarnf("[api] 拒绝经符号链接越界访问 %q（解析到根外 %s，来自 %s）", redactCred(rel), target, clientIP(r))
+		writeErr(w, http.StatusBadRequest, "path escapes root")
+		return
+	}
 	if r.Method == http.MethodGet {
 		data, err := os.ReadFile(abs)
 		if err != nil {
@@ -188,6 +231,13 @@ func handleFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tmp := abs + ".tmp"
+	// 临时文件自己也要过一次符号链接检查：abs 不在盘上时，攻击者预先放好的 `x.md.tmp`
+	// 会把这一次写入引到根外，而上面的 abs 检查看不出来（abs 那一路压根还不存在）。
+	if target, bad := symlinkEscape(tmp); bad {
+		logWarnf("[api] 拒绝经符号链接写入临时文件 %q（解析到根外 %s，来自 %s）", rel, target, clientIP(r))
+		writeErr(w, http.StatusBadRequest, "path escapes root")
+		return
+	}
 	if err := os.WriteFile(tmp, body, 0o644); err != nil {
 		logErrorf("[api] 保存失败（写临时文件）%s：%v", rel, err)
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -198,10 +248,15 @@ func handleFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	info, _ := os.Stat(abs)
-	var sz int64
-	if info != nil {
+	// 回给前端的字节数以「重新 stat 一次」为准；stat 失败（权限突变、杀软占着文件之类）
+	// 就退回按请求体长度报告，并留一行警告 —— 而不是静默报 0 字节。
+	sz := int64(len(body))
+	if info, serr := os.Stat(abs); serr != nil {
+		logWarnf("[api] 已保存 %s，但复核失败：%v（按请求体 %d B 报告）", rel, serr, sz)
+	} else if info != nil {
 		sz = info.Size()
+	} else {
+		logWarnf("[api] 已保存 %s，但复核没拿到文件信息（按请求体 %d B 报告）", rel, sz)
 	}
 	logDebugf("[api] 已保存 %s（%d B）", rel, sz)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": rel, "saved_bytes": sz})
@@ -268,6 +323,12 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "reserved path")
 		return
 	}
+	// 同 /api/file：`dir` 里放一根指向根外的符号链接，字符串检查一切正常，落盘的却是别人的目录。
+	if target, bad := symlinkEscape(abs); bad {
+		logWarnf("[api] 拒绝经符号链接上传到 %q（解析到根外 %s，来自 %s）", targetRel, target, clientIP(r))
+		writeErr(w, http.StatusBadRequest, "path escapes root")
+		return
+	}
 	if _, err := os.Stat(abs); err == nil && !overwrite {
 		writeErr(w, http.StatusConflict, "文件已存在: "+targetRel+"（可勾选覆盖或改用其它文件名）")
 		return
@@ -283,11 +344,20 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	defer dst.Close()
-	n, err := io.Copy(dst, file)
-	if err != nil {
-		logErrorf("[api] 上传失败（写 %s，已写 %d B）：%v", targetRel, n, err)
-		writeErr(w, http.StatusInternalServerError, err.Error())
+	// 不用 defer dst.Close()：磁盘满、NFS/SMB 断开这类延迟写入错误往往到 Close 才报出来，
+	// 挂在 defer 上就等于「接口回 ok，盘上却是个不完整甚至 0 字节的稿件」。
+	n, cpErr := io.Copy(dst, file)
+	if cpErr != nil {
+		if e := dst.Close(); e != nil {
+			logWarnf("[api] 上传写失败后再关闭 %s 也失败：%v", targetRel, e)
+		}
+		logErrorf("[api] 上传失败（写 %s，已写 %d B）：%v", targetRel, n, cpErr)
+		writeErr(w, http.StatusInternalServerError, cpErr.Error())
+		return
+	}
+	if clErr := dst.Close(); clErr != nil {
+		logErrorf("[api] 上传失败（关闭 %s，已写 %d B）：%v", targetRel, n, clErr)
+		writeErr(w, http.StatusInternalServerError, "写入未落盘: "+clErr.Error())
 		return
 	}
 	// 上传次数少、影响大（会盖掉稿件），所以记 info 级：谁、多大、是否覆盖。

@@ -4,7 +4,7 @@
 // 零第三方依赖：只用 Node 内置模块 + Node >= 21 的内置 WebSocket，直接说 Chrome DevTools Protocol。
 // 流程：go build 出被测二进制 → 起 just-edit（临时稿件目录 + 空闲端口 + 开启登录的两个环境变量）
 // → 起 headless Chrome/Edge → 连 page target 的 CDP → 在「就绪」阶段走真实登录表单解锁界面
-// → 跑 19 个用例（每条独立 PASS/FAIL；其中一条会在中途把服务按原端口换口令重启）→ 收尾杀进程、删临时目录。
+// → 跑 20 个用例（每条独立 PASS/FAIL；其中一条会在中途把服务按原端口换口令重启）→ 收尾杀进程、删临时目录。
 //
 // 任何一条 FAIL 就退出码非 0。等待一律「轮询条件 + 超时」，超时给明确失败信息。
 
@@ -82,14 +82,14 @@ let serverStopping = false; // 用例 16 主动重启服务时，别把「进程
 
 // JS_COV_FLOORS：浏览器层的行覆盖率下限（口径与 jsunit/coverage.cjs 一致：只统计有内容的行）。
 // 本机实测（登录整链 + 凭据轮换 + 导出下载名两条退路 + Git 克隆菜单/失败回滚/克隆进度轮询 + 提交身份 +
-// 远端操作进度区与「服务器日志 / 诊断」面板，19 条）：
+// 远端操作进度区与「服务器日志 / 诊断」面板 + frp 徽标的鉴权缺口警示（含详情弹窗），20 条）：
 //   app.js 81.62%、annotations.js 93.58%、markdown.js 97.66%。
 // 下限按「实测往下留 4~7 个点」取：app.js 64 → 70 → 72 → 76（这一轮加了远端操作的现场渲染、
 // op-status 轮询 / 收尾补读（含「停在第几步」）、以及诊断面板的三块（现场 / recent 表含最后一步 / 日志增量）
 // 与复选框暂停恢复、关窗停轮询，全都是以前点不到的路径；
 // 下限跟着抬才有「用例被删就变红」的效力）；
 // annotations.js / markdown.js 维持 90 / 95（这两份的浏览器层没变化，抬太高会让 Linux CI / Edge 的抖动变红）。
-// app.js 剩下约三百行是 提交/分支/上传/frp 状态面板/上一个下一个稿件 这些没被点到的路径。
+// app.js 剩下没被点到的路径主要是 提交/分支/上传/上一个下一个稿件 那几块（frp 详情面板本轮起被点开了）。
 // 想抬数字就往 run.cjs 里加用例；确认是有意少点了哪块，就同步改这里并写清原因。
 const JS_COV_FLOORS = {
   'app.js': 76,
@@ -2184,7 +2184,184 @@ testCase(18, 'Git 远端操作进度 + 「服务器日志 / 诊断」面板：�
     '错误行按 category 追加「调大 JUST_EDIT_GIT_REMOTE_TIMEOUT / 确认容器能否访问该 host」那句指引，状态栏同步。');
 });
 
-testCase(19, '全程零 console 错误 / 零未捕获异常', async function () {
+// ---------------- 用例 19 的夹具：页内 /api/frp/status 桩 ----------------
+// 这条刻意不真起 frpc：真隧道要一个 frps、要联网，测试里不该往外发东西（frpc_test.go 同口径）。
+// 后端的 unprotected 字段由 Go 侧契约测试钉住（api_test.go / frpc_test.go），这里钉的是另一半：
+// 前端拿到「隧道已连上 + 没有鉴权」的快照之后，界面上究竟出现什么、它在深浅两套主题下是不是都读得清，
+// 以及登录恢复之后警示能不能自动收起。
+// 做法：在 installFetchAuthWrapper 那层之上再包一层 fetch，只对 /api/frp/status 回一份造好的 JSON，
+// 其余请求原样放行；用例收尾必须还原这一层，别把后面的用例带跑。
+async function setFrpcStatusStub(payload) {
+  const body = [
+    'window.__jeFrpcStub = ' + JSON.stringify(payload) + ';',
+    'if (window.__jeFrpcStubOn) return "updated";',
+    'window.__jeFrpcRealFetch = window.fetch;',
+    'window.fetch = function (input, init) {',
+    '  var u = (typeof input === "string" || input instanceof URL) ? String(input) : null;',
+    '  if (u !== null && window.__jeFrpcStub) {',
+    '    var abs = null;',
+    '    try { abs = new URL(u, location.href); } catch (e) { abs = null; }',
+    '    if (abs && abs.pathname === "/api/frp/status") {',
+    '      return Promise.resolve(new Response(JSON.stringify(window.__jeFrpcStub),',
+    '        { status: 200, headers: { "Content-Type": "application/json" } }));',
+    '    }',
+    '  }',
+    '  return window.__jeFrpcRealFetch(input, init);',
+    '};',
+    'window.__jeFrpcStubOn = true;',
+    'return "installed";'
+  ].join(' ');
+  const v = await js(body);
+  assert(v === 'installed' || v === 'updated', '页内 /api/frp/status 桩没装上：' + fmt(v));
+  return v;
+}
+
+async function clearFrpcStatusStub() {
+  const v = await js(
+    'window.__jeFrpcStub = null;' +
+    'if (window.__jeFrpcRealFetch) { window.fetch = window.__jeFrpcRealFetch; window.__jeFrpcRealFetch = null; }' +
+    'window.__jeFrpcStubOn = false; return typeof window.fetch === "function";'
+  );
+  assertEq(v, true, '页内 /api/frp/status 桩没收干净（window.fetch 没还原）');
+}
+
+// 顶栏 frp 徽标的现场：类名 / 可见文案 / title / 以及「文字 vs 底色」的 WCAG 对比度。
+// 对比度在页内现算（相对亮度那套公式）：「深色浅色都读得清」只有真 CSS 说了算，Node 侧猜不出来。
+async function frpBadgeState() {
+  const body = [
+    'const b = document.querySelector("#frpStatus");',
+    'if (!b) return null;',
+    'const cs = getComputedStyle(b);',
+    'const lum = function (c) {',
+    '  const m = /rgba?\\(([^)]+)\\)/.exec(String(c));',
+    '  if (!m) return null;',
+    '  const p = m[1].split(/[ ,]+/).map(function (x) { return parseFloat(x); });',
+    '  const lin = p.slice(0, 3).map(function (v) { v = v / 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); });',
+    '  return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];',
+    '};',
+    'const lt = lum(cs.color), lb = lum(cs.backgroundColor);',
+    'const r = b.getBoundingClientRect();',
+    'return { hidden: b.hidden, cls: b.className, text: b.textContent, title: b.title,',
+    '  color: cs.color, bg: cs.backgroundColor, hasRiskSpan: !!b.querySelector(".frp-risk"),',
+    '  contrast: (lt === null || lb === null) ? -1 : Number(((Math.max(lt, lb) + 0.05) / (Math.min(lt, lb) + 0.05)).toFixed(2)),',
+    '  w: Math.round(r.width), h: Math.round(r.height),',
+    '  theme: document.documentElement.getAttribute("data-theme") };'
+  ].join(' ');
+  return js(body);
+}
+
+// 走真实的 #theme 下拉切主题（不是直接改属性），并等 data-theme 落地。
+async function switchTheme(mode) {
+  await js(
+    'const t = document.querySelector("#theme"); t.value = ' + JSON.stringify(mode) + ';' +
+    "t.dispatchEvent(new Event('change', { bubbles: true })); return t.value;"
+  );
+  await jsWait(
+    'return document.documentElement.getAttribute("data-theme") === ' + JSON.stringify(mode) + ';',
+    5000, 'data-theme 切成 ' + mode
+  );
+}
+
+testCase(19, 'frp 徽标的鉴权缺口警示：隧道已连 + 未启用登录 → 顶栏出现「/api/* 任何人可读可写」警示态（深浅主题都可读、点进去有修法），登录恢复后自动收起', async function () {
+  const before = await frpBadgeState();
+  assert(before, '#frpStatus 不存在（index.html 顶栏被改了？）');
+  assertEq(before.hidden, true, '这条用例开始时顶栏不该有 frp 徽标（被测服务没配 -frpc-config）');
+  const themeBefore = await js('return document.querySelector("#theme").value;');
+
+  // 一份「隧道已经连上」的 frpc 快照（形状照 /api/frp/status 的契约，字段一个不少）。
+  const running = {
+    enabled: true, phase: 'connected', note: '已连上 frps', guard: 'signals-only',
+    configPath: 'C:\\fake\\frpc.toml', binPath: 'C:\\fake\\frpc.exe', running: true, pid: 4242,
+    connected: true, runID: 'e2e-fake-run-id', proxies: ['je-web'], readyProxies: ['je-web'],
+    uptimeSeconds: 123, recentLog: ['[I] login to server success', '[I] [je-web] start proxy success']
+  };
+
+  // 1) unprotected=true + 已连上 → 徽标进警示态。app.js 每 6 秒轮一次，所以这里等的是真轮询。
+  await setFrpcStatusStub({ ok: true, unprotected: true, frpc: running });
+  const shot = await jsWait([
+    'const b = document.querySelector("#frpStatus");',
+    'if (!b || b.hidden || !/隧道已开但未启用登录/.test(b.textContent)) return null;',
+    'return { cls: b.className, text: b.textContent.replace(/\\s+/g, " "), title: b.title };'
+  ].join(' '), 15000, 'frp 徽标上出现「隧道已开但未启用登录」（等一次 6 秒轮询）');
+  assert(/(^|\s)risk(\s|$)/.test(shot.cls), '徽标没进警示态（class 里该有 risk）：' + shot.cls);
+  assert(/frp-status/.test(shot.cls), '警示态也还得是那个 frp 徽标：' + shot.cls);
+  assert(/ok(\s|$)/.test(shot.cls), '已连上的底色档位还在（ok 与 risk 叠加）：' + shot.cls);
+  assert(/frp 已连通 · 1 条代理/.test(shot.text), '原有文案被顶掉了：' + shot.text);
+  assert(/隧道已开但未启用登录：\/api\/\* 任何人可读可写/.test(shot.text), '警示文案要点不全：' + shot.text);
+  assert(/⚠/.test(shot.text), '警示文案前面该有个 ⚠ 才够显眼：' + shot.text);
+  // title 里给修法：两组开关名都要出现；口令内容一律不许出现在界面属性里
+  assert(/修法/.test(shot.title), 'title 里没有「修法」：' + shot.title);
+  for (const kw of ['-login', '-password', 'JUST_EDIT_LOGIN_USER', 'JUST_EDIT_LOGIN_PASS']) {
+    assert(shot.title.indexOf(kw) >= 0, 'title 的修法里缺 ' + kw + '：' + shot.title);
+  }
+  for (const secret of [LOGIN_PASS, LOGIN_PASS2, LOGIN_WRONG_PASS, activePass]) {
+    assert(shot.title.indexOf(secret) < 0, '徽标 title 泄漏了口令：' + shot.title);
+  }
+  const risky = await frpBadgeState();
+  assert(risky.hasRiskSpan, '警示文案没包在 .frp-risk 里（CSS 无从下手）：' + fmt(risky.cls));
+  assert(risky.w > 0 && risky.h >= 16, '警示徽标在屏幕上没有实际尺寸：' + fmt(risky));
+
+  // 2) 深色 / 浅色两套主题下都必须在 DOM 里、都读得清（对比度 ≥ 4.5:1）。
+  const perTheme = {};
+  for (const mode of ['dark', 'light']) {
+    await switchTheme(mode);
+    const s = await frpBadgeState();
+    assert(s && !s.hidden, mode + ' 主题下 frp 徽标不在 DOM 里：' + fmt(s));
+    assertEq(s.theme, mode, '主题没真的切过去');
+    assert(/(^|\s)risk(\s|$)/.test(s.cls), mode + ' 主题下警示态丢了：' + s.cls);
+    assert(/隧道已开但未启用登录/.test(s.text), mode + ' 主题下警示文案没了：' + s.text);
+    assert(s.contrast >= 4.5, mode + ' 主题下警示文字对比度只有 ' + s.contrast +
+      '（color=' + s.color + ' bg=' + s.bg + '），要求 ≥ 4.5:1');
+    perTheme[mode] = { contrast: s.contrast, color: s.color, bg: s.bg };
+  }
+
+  // 3) 点徽标进详情：警示与修法在弹窗里也得看得见（顺带验了点击 → refreshFrpc 这条路）。
+  await js('document.querySelector("#frpStatus").click(); return true;');
+  const modal = await jsWait([
+    'const m = document.querySelector("#modalRoot .modal");',
+    'if (!m || !/安全提示/.test(m.textContent) || !/任何人可读可写/.test(m.textContent)) return null;',
+    'return { text: m.textContent.replace(/\\s+/g, " ").slice(0, 300), title: (m.querySelector(".modal-head span") || {}).textContent || "" };'
+  ].join(' '), 8000, 'frp 详情弹窗里也有「安全提示：…任何人可读可写」');
+  assertEq(modal.title, 'frp 隧道状态', '点徽标打开的不是 frp 详情弹窗：' + modal.title);
+  for (const kw of ['-login', 'JUST_EDIT_LOGIN_USER', 'JUST_EDIT_LOGIN_PASS']) {
+    assert(modal.text.indexOf(kw) >= 0, '弹窗里的修法缺 ' + kw + '：' + modal.text);
+  }
+  await js('document.querySelector("#modalRoot .modal-ok").click(); return true;');
+  await jsWait('return !document.querySelector("#modalRoot .modal");', 5000, 'frp 详情弹窗已关闭');
+
+  // 4) 登录恢复（unprotected=false）→ 警示必须自动收起，徽标退回普通「已连通」态。
+  await setFrpcStatusStub({ ok: true, unprotected: false, frpc: running });
+  const calm = await jsWait([
+    'const b = document.querySelector("#frpStatus");',
+    'if (!b || b.hidden || /(^|\\s)risk(\\s|$)/.test(b.className) || /隧道已开但未启用登录/.test(b.textContent)) return null;',
+    'return { cls: b.className, text: b.textContent.replace(/\\s+/g, " "), title: b.title };'
+  ].join(' '), 15000, 'unprotected=false 之后警示收起（只剩普通 frp 徽标）');
+  assert(/frp 已连通/.test(calm.text), '普通态的文案也丢了：' + calm.text);
+  assert(calm.title.indexOf('任何人可读可写') < 0, 'title 里的警示没收回去：' + calm.title);
+
+  // 5) 老服务器形状：响应里根本没有 unprotected 字段 → 按本地登录状态判断。
+  //    这一整套 e2e 都开着登录（state.authRequired=true），所以绝不该误报成裸奔。
+  await setFrpcStatusStub({ ok: true, frpc: running });
+  const legacy = await jsWait([
+    'const b = document.querySelector("#frpStatus");',
+    'if (!b || b.hidden || /(^|\\s)risk(\\s|$)/.test(b.className)) return null;',
+    'return { cls: b.className, text: b.textContent.replace(/\\s+/g, " ") };'
+  ].join(' '), 15000, '没有 unprotected 字段时按本地登录状态判断，不该进警示态');
+  assert(/frp 已连通/.test(legacy.text), '老服务器形状下徽标文案不对：' + legacy.text);
+
+  // 6) 撤桩：回到被测服务的真实形状（没配 frpc → 徽标整条收起）。
+  await clearFrpcStatusStub();
+  await jsWait('const b = document.querySelector("#frpStatus"); return !!b && b.hidden;', 15000,
+    '撤掉桩之后徽标回到 hidden（真实服务没配 -frpc-config）');
+  if (themeBefore !== 'dark' && themeBefore !== 'light') await switchTheme(themeBefore);
+
+  observations.push('frp 鉴权缺口警示跑通：unprotected=true 时徽标 class 带 risk、文案「隧道已开但未启用登录：/api/* 任何人可读可写」，' +
+    '深色对比度 ' + perTheme.dark.contrast + '（bg ' + perTheme.dark.bg + '）、浅色 ' + perTheme.light.contrast +
+    '（bg ' + perTheme.light.bg + '）；unprotected=false 与「字段缺失 + 已登录」两种情形都退回普通态；' +
+    '详情弹窗里也给了 -login / -password 与两个环境变量的修法');
+});
+
+testCase(20, '全程零 console 错误 / 零未捕获异常', async function () {
   const bad = problems.filter(function (p) { return p.kind === 'exception'; });
   const logs = problems.filter(function (p) { return p.kind !== 'exception'; });
   assertEq(logs.length, 0, 'console error/warning 不为 0：' + clip(fmt(logs), 600));

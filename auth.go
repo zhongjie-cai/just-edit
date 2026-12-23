@@ -13,14 +13,19 @@
 //   /api/auth-status  前端要先问「这台服务器要不要登录」才能决定弹不弹登录框
 //   静态前端（"/" 兜底） 登录框本身就是前端的一部分；且静态资源里没有任何稿件数据
 // 也就是说：不登录能看到界面壳子，但拿不到任何一篇稿件的内容。
+//
+// 文件末尾还有一小块「鉴权缺口的启动警告」：frp 隧道开着 / 监听地址不是回环，
+// 而登录没开时，/api/* 就是裸的 —— 那两句 [boot] 警告的判定与文案都在这里的纯函数里。
 
 package main
 
 import (
 	"crypto/subtle"
 	"encoding/base64"
+	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -182,4 +187,83 @@ func handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"required": authEnabled})
+}
+
+// ---------------- 鉴权缺口：启动时该喊的两句警告 ----------------
+//
+// 为什么放在 auth.go：这两句说的都是同一件事 —— 「/api/* 现在没有鉴权」，
+// 只是「谁能碰到」不同：
+//   - frp 隧道（-frpc-config 非空）把本服务原样送到 frps 那一侧，等于把它放上公网；
+//   - 非回环的监听地址（-addr 0.0.0.0:… / :8080）把本服务送给整个局域网。
+// 以前这两种叠加时启动日志一句都不说，README 里只有文字提醒，界面上也看不出来。
+//
+// 判定做成纯函数（不读包级状态、不打日志），输入只有「有没有开登录 / 有没有配隧道 / 监听地址」三样，
+// 表驱动可以把每种组合钉死；main.go 只留一句 logExposureWarnings，分支与文案都不进 main()。
+// 文案与 [boot] 其它行同风格，只提参数名与环境变量名，**绝不**把口令内容写进日志。
+
+// loginFixHint 是两句警告共用的「怎么修」。口令内容不出现，只出现参数名与环境变量名。
+const loginFixHint = "修法：登录一开就不是这个样子 —— 同时提供 -" + flagLoginUser + " 与 -" + flagLoginPass +
+	"（或环境变量 " + envLoginUser + " / " + envLoginPass + "），两个都非空才会启用登录。"
+
+// addrIsLoopback 判断监听地址是不是只绑本机回环。
+// ":8080"（host 为空）、"0.0.0.0:8080"、"[::]:8080" 都算「所有网卡都在听」；
+// 127.0.0.1 / 127.x、[::1]、localhost 算回环。认不出来的写法一律按「不是回环」处理（宁可多喊一句）。
+func addrIsLoopback(addr string) bool {
+	host := strings.TrimSpace(addr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h // 带端口的常规写法：只看 host 部分
+	}
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]") // 去掉 IPv6 的方括号
+	if host == "" {
+		return false // ":8080" 这种写法 = 所有网卡
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// frpExposureWarning：配了 frpc 且登录未开 → 一句 [boot] 警告；否则空串。
+// 口径与 /api/frp/status 的 unprotected 一致（见 frpc.go）：只要给了 frpc 配置就算隧道风险，
+// 至于是 bad-config 还是 connected 交给界面与启动检查自己说。
+func frpExposureWarning(loginEnabled, frpcConfigured bool) string {
+	if loginEnabled || !frpcConfigured {
+		return ""
+	}
+	return "[boot] 警告：frp 隧道已启用但登录未开启 —— 隧道会把本服务原样暴露到 frps 那一侧，" +
+		"而 /api/* 当前没有任何鉴权：任何能连上 frps 端口的人都能读稿件、改文件、动 Git 凭据。" + loginFixHint
+}
+
+// openAddrWarning：登录未开且监听地址不是回环 → 一句 [boot] 警告；否则空串。
+// 地址按 strconv.Quote 写出来：它来自启动参数，控制字符不该原样进日志（防日志注入）。
+func openAddrWarning(loginEnabled bool, addr string) string {
+	if loginEnabled || addrIsLoopback(addr) {
+		return ""
+	}
+	return "[boot] 警告：登录未启用，而监听地址 " + strconv.Quote(strings.TrimSpace(addr)) +
+		" 绑的不是回环（\":8080\" / \"0.0.0.0:8080\" 这类写法等于所有网卡都在听）—— " +
+		"同一网络里的任何设备都能直接读改写 /api/*。" + loginFixHint +
+		"只想本机访问就把监听地址改成 127.0.0.1:8080。"
+}
+
+// exposureWarnings 汇总本次启动该打的鉴权缺口警告（0–2 条，顺序固定：先隧道、再监听地址）。
+// 纯函数：表驱动可以直接把每种组合钉住（见 auth_test.go）。
+func exposureWarnings(loginEnabled, frpcConfigured bool, addr string) []string {
+	out := []string{}
+	if w := frpExposureWarning(loginEnabled, frpcConfigured); w != "" {
+		out = append(out, w)
+	}
+	if w := openAddrWarning(loginEnabled, addr); w != "" {
+		out = append(out, w)
+	}
+	return out
+}
+
+// logExposureWarnings 把上面的警告逐条走 logWarnf 打出来（quiet 级别下不出，与其余警告同一门槛）。
+// main.go 只调这一句：判断和文案都在纯函数里，测试不用伪造 flag 也不用起进程。
+func logExposureWarnings(loginEnabled, frpcConfigured bool, addr string) {
+	for _, w := range exposureWarnings(loginEnabled, frpcConfigured, addr) {
+		logWarnf("%s", w)
+	}
 }

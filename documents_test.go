@@ -104,6 +104,12 @@ func TestInReservedDir_matchesReservedDirNotLookalikes(t *testing.T) {
 		filepath.Join(".just-edit", "deep", "deeper", "x.md"),
 		filepath.Join(".JUST-EDIT", "a.md"),
 		filepath.Join(".Just-Edit", "a.md"),
+		// .git 同样拦：稿件根本身就是仓库，`.git/config` 里可能存着用户写进远端地址的 user:token@。
+		".git",
+		filepath.Join(".git", "config"),
+		filepath.Join(".git", "objects", "ab", "cd12"),
+		filepath.Join(".GIT", "config"),
+		filepath.Join(".Git", "refs", "heads", "main.md"),
 	}
 	for _, rel := range inside {
 		if !inReservedDir(filepath.Join(root, rel)) {
@@ -118,7 +124,14 @@ func TestInReservedDir_matchesReservedDirNotLookalikes(t *testing.T) {
 		filepath.Join(".just-editX", "x.md"),
 		filepath.Join("just-edit", "x.md"),
 		filepath.Join("sub", ".just-edit", "x.md"),
-		"x.just-edit.md",
+		filepath.Join("x.just-edit.md"),
+		// 名字像 .git 但不是 .git 的必须照常能用：.gitignore 是稿件根里最常见的可编辑文件之一。
+		".gitignore",
+		filepath.Join(".gitignore"),
+		filepath.Join(".github", "workflows", "ci.md"),
+		filepath.Join("sub", ".git", "config"), // 子目录里的 .git（worktree / submodule 的指针目录）不在拦截范围
+		"x.git",
+		filepath.Join("x.git", "config"),
 	}
 	for _, rel := range outside {
 		p := root
@@ -622,10 +635,11 @@ func TestHandleFile_postSuccessSavesAtomically(t *testing.T) {
 	}
 }
 
-// 测：POST 成功后 os.Stat 返回 nil FileInfo（info != nil 为假的兜底分支）→ saved_bytes = 0。
+// 测：POST 成功后 os.Stat 返回 nil FileInfo（兜底分支）→ saved_bytes 退回按请求体长度报告，
+// 而不是静默报 0（界面上「已保存 0 字节」是会把人吓一跳的）。
 // 现实中 Rename 成功后 Stat 一般不会失败，只能打桩触发；注意 os.MkdirAll 内部也会调 os.Stat，
 // 所以必须把 MkdirAll/WriteFile/Rename 一并打桩成 no-op，避免真实 MkdirAll 拿到 (nil, nil) 后空指针。
-func TestHandleFile_postSuccessNilStatInfoYieldsZeroBytes(t *testing.T) {
+func TestHandleFile_postSuccessNilStatInfoYieldsBodyBytes(t *testing.T) {
 	root := t.TempDir()
 	docRoot(t, root)
 
@@ -647,8 +661,38 @@ func TestHandleFile_postSuccessNilStatInfoYieldsZeroBytes(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("响应体不是合法 JSON: %v (%s)", err, rec.Body.String())
 	}
-	if resp.SavedBytes != 0 {
-		t.Fatalf("info 为 nil 时 saved_bytes 应为 0, got %d", resp.SavedBytes)
+	if resp.SavedBytes != int64(len("内容")) {
+		t.Fatalf("info 为 nil 时 saved_bytes 应兜底成请求体长度 %d, got %d", len("内容"), resp.SavedBytes)
+	}
+}
+
+// 测：POST 存盘后 os.Stat 报错（权限突变、杀软占着文件）→ 仍然 200，
+// 但 saved_bytes 按请求体长度报告并留一行警告，不能把字节数报成 0。
+func TestHandleFile_postStatErrorFallsBackToBodyBytes(t *testing.T) {
+	root := t.TempDir()
+	docRoot(t, root)
+	mustWrite(t, filepath.Join(root, "note.md"), "old")
+
+	m := gomocker.NewMocker(t)
+	m.Stub(os.Stat).Returns(nil, errors.New("stat boom: 拒绝访问")).Once()
+
+	rec := httptest.NewRecorder()
+	handleFile(rec, httptest.NewRequest(http.MethodPost, "/api/file?path=note.md", strings.NewReader("新的正文")))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		SavedBytes int64 `json:"saved_bytes"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("响应体不是合法 JSON: %v (%s)", err, rec.Body.String())
+	}
+	if resp.SavedBytes != int64(len("新的正文")) {
+		t.Fatalf("Stat 失败时 saved_bytes 应兜底成请求体长度 %d, got %d", len("新的正文"), resp.SavedBytes)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "note.md")); err != nil || string(data) != "新的正文" {
+		t.Fatalf("兜底分支不该影响真正写盘的内容: %q (%v)", data, err)
 	}
 }
 
@@ -990,5 +1034,311 @@ func TestHandleUpload_keepsOriginalFilenameWhenNoRename(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "note.markdown")); err != nil {
 		t.Fatalf("文件未落盘: %v", err)
+	}
+}
+
+// ---------------- 稿件列表：隐藏目录整棵剪掉、越界符号链接不进列表 ----------------
+
+// 测：以 . 开头的目录整棵跳过（filepath.SkipDir）。
+// 稿件根往往就是个 git 仓库：`.git/objects` 里几千上万个文件以前每个都要走一遍 walkFn
+// （实测 6000 个松散对象让一次 /api/files 花掉 7.6 秒），而隐藏目录**里面**的 .md
+// 还会当稿件冒出来（`.obsidian/README.md` 就这么露过）。
+func TestHandleListFiles_prunesHiddenDirectories(t *testing.T) {
+	root := t.TempDir()
+	docRoot(t, root)
+
+	mustWrite(t, filepath.Join(root, "a.md"), "# A")
+	mustWrite(t, filepath.Join(root, "sub", "b.md"), "# B")
+	for _, hidden := range []string{
+		filepath.Join(".git", "objects", "ab", "cd1234.md"),
+		filepath.Join(".git", "COMMIT_EDITMSG.md"),
+		filepath.Join(".obsidian", "README.md"),
+		filepath.Join(".cache", "deep", "deeper", "note.txt"),
+	} {
+		mustWrite(t, filepath.Join(root, hidden), "不该出现在列表里")
+	}
+
+	rec := httptest.NewRecorder()
+	handleListFiles(rec, httptest.NewRequest(http.MethodGet, "/api/files", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d, want 200", rec.Code)
+	}
+	var resp struct {
+		Files []fileMeta `json:"files"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("响应体不是合法 JSON: %v (%s)", err, rec.Body.String())
+	}
+	got := make([]string, 0, len(resp.Files))
+	for _, f := range resp.Files {
+		got = append(got, f.Path)
+	}
+	if strings.Join(got, ",") != "a.md,sub/b.md" {
+		t.Fatalf("文件列表 = %v, want a.md,sub/b.md（隐藏目录要整棵剪掉，包括里面的 .md）", got)
+	}
+}
+
+// 测：稿件根**自己**的名字以 . 开头时不能被剪掉 —— 根不是「隐藏目录」，它就是内容本身。
+func TestHandleListFiles_rootNamedHiddenStillLists(t *testing.T) {
+	root := filepath.Join(t.TempDir(), ".books")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatalf("建根失败: %v", err)
+	}
+	docRoot(t, root)
+	mustWrite(t, filepath.Join(root, "a.md"), "A")
+	mustWrite(t, filepath.Join(root, ".git", "config"), "x")
+
+	rec := httptest.NewRecorder()
+	handleListFiles(rec, httptest.NewRequest(http.MethodGet, "/api/files", nil))
+	var resp struct {
+		Files []fileMeta `json:"files"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("响应体不是合法 JSON: %v (%s)", err, rec.Body.String())
+	}
+	if len(resp.Files) != 1 || resp.Files[0].Path != "a.md" {
+		t.Fatalf("文件列表 = %+v, want 只有 a.md（根名字带 . 不等于根该被剪掉）", resp.Files)
+	}
+}
+
+// 测：解析符号链接后落到根外的稿件候选不进列表（列出来也读不到，只会让人以为「列表里有、点开报错」）。
+// 打桩 symlinkEscapeWith 而不是真建符号链接：Windows 上默认权限建不出符号链接，
+// 两个平台都要钉住这同一条分支（真符号链接的端到端用例在 symlink_unix_test.go）。
+func TestHandleListFiles_skipsEntriesResolvingOutsideRoot(t *testing.T) {
+	root := t.TempDir()
+	docRoot(t, root)
+	mustWrite(t, filepath.Join(root, "a.md"), "A")
+	mustWrite(t, filepath.Join(root, "link.md"), "指向根外的链子")
+
+	m := gomocker.NewMocker(t)
+	m.Stub(symlinkEscapeWith).Returns("", false).Once()                                     // a.md：在根内
+	m.Stub(symlinkEscapeWith).Returns(filepath.Join(root, "..", "outside.md"), true).Once() // link.md：越界
+
+	rec := httptest.NewRecorder()
+	handleListFiles(rec, httptest.NewRequest(http.MethodGet, "/api/files", nil))
+	var resp struct {
+		Files []fileMeta `json:"files"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("响应体不是合法 JSON: %v (%s)", err, rec.Body.String())
+	}
+	if len(resp.Files) != 1 || resp.Files[0].Path != "a.md" {
+		t.Fatalf("文件列表 = %+v, want 只有 a.md", resp.Files)
+	}
+}
+
+// 测：filepath.Rel 算不出来时只跳过这一条并留一行警告，既不 panic 也不静默丢稿；
+// Walk 本身没出错，所以响应里不该带 warning（那是给「整个目录都读不动」用的）。
+func TestHandleListFiles_relErrorSkipsThatEntry(t *testing.T) {
+	root := t.TempDir()
+	docRoot(t, root)
+	mustWrite(t, filepath.Join(root, "a.md"), "A")
+
+	m := gomocker.NewMocker(t)
+	m.Stub(filepath.Rel).Returns("", errors.New("Rel: can't make a.md into relative")).Once()
+
+	rec := httptest.NewRecorder()
+	handleListFiles(rec, httptest.NewRequest(http.MethodGet, "/api/files", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d, want 200", rec.Code)
+	}
+	var resp struct {
+		Files   []fileMeta `json:"files"`
+		Warning string     `json:"warning"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("响应体不是合法 JSON: %v (%s)", err, rec.Body.String())
+	}
+	if len(resp.Files) != 0 {
+		t.Fatalf("Rel 失败的那条不该进列表: %+v", resp.Files)
+	}
+	if resp.Warning != "" {
+		t.Fatalf("Rel 只影响单条，不该把整次列目录标成 warning: %q", resp.Warning)
+	}
+}
+
+// ---------------- .git 与符号链接：文件接口的边界 ----------------
+
+// 测：`.git` 与 `.just-edit` 一样是保留目录 —— GET / POST /api/file 与 POST /api/upload 一律
+// 400 "reserved path"，而且响应里绝不能带上 `.git/config` 的内容：那里面可能有用户自己写进
+// 远端地址的 `user:token@`（实测修之前 `?path=.git/config` 会把令牌原样读出来）。
+func TestFileAPI_gitDirIsReservedEverywhere(t *testing.T) {
+	root := t.TempDir()
+	docRoot(t, root)
+	const secret = "https://alice:TOKENSECRET123@github.com/x/y.git"
+	mustWrite(t, filepath.Join(root, ".git", "config"), "[remote \"origin\"]\n\turl = "+secret+"\n")
+
+	getRec := httptest.NewRecorder()
+	handleFile(getRec, httptest.NewRequest(http.MethodGet, "/api/file?path=.git/config", nil))
+	if msg := decodeErrBody(t, getRec); getRec.Code != http.StatusBadRequest || msg != "reserved path" {
+		t.Fatalf("GET .git/config: 状态码 = %d, error = %q, want 400 + 恰好 reserved path", getRec.Code, msg)
+	}
+	if strings.Contains(getRec.Body.String(), "TOKENSECRET123") {
+		t.Fatalf("响应体泄漏了 .git/config 里的令牌: %s", getRec.Body.String())
+	}
+
+	postRec := httptest.NewRecorder()
+	handleFile(postRec, httptest.NewRequest(http.MethodPost, "/api/file?path=.git%2Fconfig", strings.NewReader("改你")))
+	if msg := decodeErrBody(t, postRec); postRec.Code != http.StatusBadRequest || msg != "reserved path" {
+		t.Fatalf("POST .git/config: 状态码 = %d, error = %q, want 400 + 恰好 reserved path", postRec.Code, msg)
+	}
+
+	upRec := httptest.NewRecorder()
+	handleUpload(upRec, multipartUploadRequest(t, "/api/upload", map[string]string{"dir": ".git"}, "config.md", "改你"))
+	if msg := decodeErrBody(t, upRec); upRec.Code != http.StatusBadRequest || msg != "reserved path" {
+		t.Fatalf("上传到 .git: 状态码 = %d, error = %q, want 400 + 恰好 reserved path", upRec.Code, msg)
+	}
+
+	// 名字像但不是保留目录的照旧能用：`.gitignore` 是稿件根里最常见的可编辑文件之一。
+	igRec := httptest.NewRecorder()
+	handleFile(igRec, httptest.NewRequest(http.MethodPost, "/api/file?path=.gitignore", strings.NewReader("coverage.out\n")))
+	if igRec.Code != http.StatusOK {
+		t.Fatalf("写 .gitignore: 状态码 = %d, want 200 (body: %s)", igRec.Code, igRec.Body.String())
+	}
+}
+
+// 测：GET 一个解析到根外的符号链接 → 400 "path escapes root"，且不回根外那份内容。
+// 这是「字符串层没越界、物理层越界」那条洞：修之前实测能把根外文件原样读出来。
+func TestHandleFile_getRejectsSymlinkEscapingRoot(t *testing.T) {
+	root := t.TempDir()
+	docRoot(t, root)
+	mustWrite(t, filepath.Join(root, "link.md"), "本地占位")
+
+	m := gomocker.NewMocker(t)
+	m.Stub(symlinkEscape).Returns(filepath.Join(root, "..", "outside-secret.md"), true).Once()
+
+	rec := httptest.NewRecorder()
+	handleFile(rec, httptest.NewRequest(http.MethodGet, "/api/file?path=link.md", nil))
+	if msg := decodeErrBody(t, rec); rec.Code != http.StatusBadRequest || msg != "path escapes root" {
+		t.Fatalf("状态码 = %d, error = %q, want 400 + path escapes root", rec.Code, msg)
+	}
+}
+
+// 测：POST 走的是同一道守卫（写入侧同样不能顺着链子写到根外）。
+func TestHandleFile_postRejectsSymlinkEscapingRoot(t *testing.T) {
+	root := t.TempDir()
+	docRoot(t, root)
+	mustWrite(t, filepath.Join(root, "link.md"), "本地占位")
+
+	m := gomocker.NewMocker(t)
+	m.Stub(symlinkEscape).Returns("/outside/target.md", true).Once()
+
+	rec := httptest.NewRecorder()
+	handleFile(rec, httptest.NewRequest(http.MethodPost, "/api/file?path=link.md", strings.NewReader("写到根外")))
+	if msg := decodeErrBody(t, rec); rec.Code != http.StatusBadRequest || msg != "path escapes root" {
+		t.Fatalf("状态码 = %d, error = %q, want 400 + path escapes root", rec.Code, msg)
+	}
+	if _, err := os.Stat(filepath.Join(root, "link.md.tmp")); !os.IsNotExist(err) {
+		t.Fatalf("被拦下时不该留下临时文件: %v", err)
+	}
+}
+
+// 测：abs 本身正常，但 abs+".tmp" 是一根预先放好的、指向根外的链子 → 仍然 400。
+// 只查 abs 是查不出这一种的（abs 那一路压根还不存在，没有一段可以是符号链接）。
+func TestHandleFile_postRejectsSymlinkedTmpTarget(t *testing.T) {
+	root := t.TempDir()
+	docRoot(t, root)
+
+	m := gomocker.NewMocker(t)
+	m.Stub(symlinkEscape).Returns("", false).Once()                   // abs：根内，且还不存在
+	m.Stub(symlinkEscape).Returns("/outside/planted.md", true).Once() // abs+".tmp"：被人放好的链子
+
+	rec := httptest.NewRecorder()
+	handleFile(rec, httptest.NewRequest(http.MethodPost, "/api/file?path=new.md", strings.NewReader("正文")))
+	if msg := decodeErrBody(t, rec); rec.Code != http.StatusBadRequest || msg != "path escapes root" {
+		t.Fatalf("状态码 = %d, error = %q, want 400 + path escapes root", rec.Code, msg)
+	}
+	for _, p := range []string{"new.md", "new.md.tmp"} {
+		if _, err := os.Stat(filepath.Join(root, p)); !os.IsNotExist(err) {
+			t.Fatalf("拦下后盘上不该有 %s: %v", p, err)
+		}
+	}
+}
+
+// 测：上传目标目录里藏着指向根外的符号链接（`dir` 只剥了文件名，链子是物理层的事）→ 400。
+func TestHandleUpload_rejectsSymlinkEscapingRoot(t *testing.T) {
+	root := t.TempDir()
+	docRoot(t, root)
+
+	m := gomocker.NewMocker(t)
+	m.Stub(symlinkEscape).Returns("/etc/target.md", true).Once()
+
+	rec := httptest.NewRecorder()
+	handleUpload(rec, multipartUploadRequest(t, "/api/upload", map[string]string{"dir": "linkdir"}, "x.md", "x"))
+	if msg := decodeErrBody(t, rec); rec.Code != http.StatusBadRequest || msg != "path escapes root" {
+		t.Fatalf("状态码 = %d, error = %q, want 400 + path escapes root", rec.Code, msg)
+	}
+}
+
+// closeStubRoot 给「打桩 (*os.File).Close」这类用例准备稿件根。
+// Stub 把真 Close 换掉了，文件句柄不会被释放，Windows 上 t.TempDir() 的自动清理就会撞上
+// 「file is being used by another process」而把用例判红。这里改成手工目录 + 清理时忽略这一个
+// 特定错误（进程退出时系统本来就回收句柄），而不是为了能打桩去改生产代码。
+func closeStubRoot(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "je-close-stub-")
+	if err != nil {
+		t.Fatalf("建临时目录失败: %v", err)
+	}
+	root := filepath.Join(dir, "root")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatalf("建稿件根失败: %v", err)
+	}
+	t.Cleanup(func() {
+		if e := os.RemoveAll(dir); e != nil && !strings.Contains(e.Error(), "being used by another process") {
+			t.Errorf("清理 %s 失败: %v", dir, e)
+		}
+	})
+	docRoot(t, root)
+	return root
+}
+
+// 测：io.Copy 成功但 dst.Close() 报错（磁盘满 / SMB/NFS 断开的延迟写入错误通常在 Close 才报出来）
+// → 必须 500，不能回 ok。以前 Close 挂在 defer 上，这个错误就被吞了：
+// 接口告诉前端「已上传」，盘上却是个不完整甚至 0 字节的稿件。
+func TestHandleUpload_closeErrorIsNotSwallowed(t *testing.T) {
+	closeStubRoot(t)
+
+	req := multipartUploadRequest(t, "/api/upload", nil, "x.md", "x")
+	if err := req.ParseMultipartForm(32 << 20); err != nil {
+		t.Fatalf("预解析表单失败: %v", err)
+	}
+
+	m := gomocker.NewMocker(t)
+	m.Stub((*os.File).Close).Returns(errors.New("close boom: 设备上没有空间")).Once()
+
+	rec := httptest.NewRecorder()
+	handleUpload(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("状态码 = %d, want 500 (body: %s)", rec.Code, rec.Body.String())
+	}
+	msg := decodeErrBody(t, rec)
+	if !strings.Contains(msg, "写入未落盘") || !strings.Contains(msg, "设备上没有空间") {
+		t.Fatalf("error = %q, 应说明写入未落盘并带上 Close 的原话", msg)
+	}
+	// 关键契约：这时绝不能回 ok —— 前端「已上传」+ 盘上残缺文件是最坏的组合。
+	if strings.Contains(rec.Body.String(), `"ok":true`) {
+		t.Fatalf("Close 失败却回了 ok: %s", rec.Body.String())
+	}
+}
+
+// 测：io.Copy 已经失败、随后收尾 Close 也失败 → 回的还是 io.Copy 那句错，
+// Close 的失败只进日志，不能把真正的错盖掉。
+func TestHandleUpload_copyErrorThenCloseError(t *testing.T) {
+	closeStubRoot(t)
+
+	req := multipartUploadRequest(t, "/api/upload", nil, "x.md", "x")
+	if err := req.ParseMultipartForm(32 << 20); err != nil {
+		t.Fatalf("预解析表单失败: %v", err)
+	}
+
+	m := gomocker.NewMocker(t)
+	m.Stub(io.Copy).Returns(int64(7), errors.New("copy boom")).Once()
+	m.Stub((*os.File).Close).Returns(errors.New("close boom")).Once()
+
+	rec := httptest.NewRecorder()
+	handleUpload(rec, req)
+	if msg := decodeErrBody(t, rec); rec.Code != http.StatusInternalServerError || msg != "copy boom" {
+		t.Fatalf("状态码 = %d, error = %q, want 500 + copy boom", rec.Code, msg)
 	}
 }

@@ -542,3 +542,194 @@ func TestLogNameSafe_EmptyControlCharsAndCap(t *testing.T) {
 		t.Errorf("多字节截断要落在整个 rune 边界，实际 %q（%d B）", got, len(got))
 	}
 }
+
+// ---------------- 鉴权缺口的启动警告（frp 隧道 / 监听地址） ----------------
+
+// 表驱动：监听地址算不算「只绑回环」。
+// 关键在两种「所有网卡」的写法：host 为空的 ":8080"（本项目默认值）与显式 0.0.0.0 / [::]。
+func TestAddrIsLoopback_matrix(t *testing.T) {
+	cases := []struct {
+		addr string
+		want bool
+		why  string
+	}{
+		{"127.0.0.1:8080", true, "IPv4 回环"},
+		{"127.0.0.53:8080", true, "整个 127/8 都算回环"},
+		{"[::1]:8080", true, "IPv6 回环（带方括号）"},
+		{"localhost:8080", true, "localhost 按名字认"},
+		{"LOCALHOST:8080", true, "大小写不敏感"},
+		{"  127.0.0.1:8080  ", true, "两侧空白不算内容"},
+		{"127.0.0.1", true, "没写端口也要认回环"},
+		{":8080", false, "默认值：host 为空 = 所有网卡"},
+		{"0.0.0.0:8080", false, "显式 IPv4 任意地址"},
+		{"[::]:8080", false, "显式 IPv6 任意地址"},
+		{"192.168.1.10:8080", false, "局域网地址"},
+		{"[2001:db8::1]:8080", false, "IPv6 全局地址"},
+		{"", false, "空地址按最坏情况处理（宁可多喊一句）"},
+		{"   ", false, "只有空白同上"},
+		{"nonsense-address", false, "认不出来的写法按不安全的算"},
+	}
+	for _, c := range cases {
+		t.Run(c.addr+"|"+c.why, func(t *testing.T) {
+			if got := addrIsLoopback(c.addr); got != c.want {
+				t.Errorf("addrIsLoopback(%q) = %v, want %v（%s）", c.addr, got, c.want, c.why)
+			}
+		})
+	}
+}
+
+// 表驱动：frp 隧道开着 + 登录没开 → 一句 [boot] 警告；登录开了或压根没配隧道 → 空串。
+func TestFrpExposureWarning_matrix(t *testing.T) {
+	cases := []struct {
+		name    string
+		login   bool
+		frpc    bool
+		wantMsg bool
+	}{
+		{"隧道开 + 登录关", false, true, true},
+		{"隧道开 + 登录开", true, true, false},
+		{"隧道关 + 登录关", false, false, false},
+		{"隧道关 + 登录开", true, false, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := frpExposureWarning(c.login, c.frpc)
+			if !c.wantMsg {
+				if got != "" {
+					t.Errorf("不该有警告，实际 %q", got)
+				}
+				return
+			}
+			if !strings.HasPrefix(got, "[boot] 警告：") {
+				t.Errorf("警告要与 [boot] 其它行同风格，实际 %q", got)
+			}
+			// 要点一个都不能少：隧道把服务送到 frps 那边 / /api/* 没有鉴权 / 怎么修。
+			for _, want := range []string{"frp 隧道已启用但登录未开启", "frps", "/api/*", "没有任何鉴权",
+				"-" + flagLoginUser, "-" + flagLoginPass, envLoginUser, envLoginPass} {
+				if !strings.Contains(got, want) {
+					t.Errorf("警告文案缺了 %q：\n%s", want, got)
+				}
+			}
+		})
+	}
+}
+
+// 表驱动：登录没开且监听地址不是回环 → 一句 [boot] 警告；回环或已开登录 → 空串。
+func TestOpenAddrWarning_matrix(t *testing.T) {
+	got := openAddrWarning(false, "0.0.0.0:8080")
+	if !strings.HasPrefix(got, "[boot] 警告：") {
+		t.Fatalf("非回环监听 + 未开登录应有警告，实际 %q", got)
+	}
+	for _, want := range []string{"登录未启用", "\"0.0.0.0:8080\"", "所有网卡", "/api/*",
+		"-" + flagLoginUser, "-" + flagLoginPass, envLoginUser, envLoginPass, "127.0.0.1:8080"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("警告文案缺了 %q：\n%s", want, got)
+		}
+	}
+	// 本机自用（回环）与「已经开了登录」两种情形都不该喊。
+	for _, addr := range []string{"127.0.0.1:8080", "[::1]:8080", "localhost:8080"} {
+		if w := openAddrWarning(false, addr); w != "" {
+			t.Errorf("只绑回环 %q 不该警告，实际 %q", addr, w)
+		}
+	}
+	if w := openAddrWarning(true, ":8080"); w != "" {
+		t.Errorf("登录已开时不该警告，实际 %q", w)
+	}
+	// 地址来自启动参数，控制字符不能把一行日志变成两行（strconv.Quote 兜住）。
+	w := openAddrWarning(false, "0.0.0.0:8080\n[boot] 伪造一行")
+	if strings.Contains(w, "\n") {
+		t.Errorf("警告里不该出现真换行：%q", w)
+	}
+	if !strings.Contains(w, `\n`) {
+		t.Errorf("换行应按转义形式写出来：%q", w)
+	}
+}
+
+// 表驱动：exposureWarnings 给的是「本次启动该打的行」，0–2 条，顺序固定（先隧道、再监听地址）。
+func TestExposureWarnings_combinations(t *testing.T) {
+	cases := []struct {
+		name    string
+		login   bool
+		frpc    bool
+		addr    string
+		wantNum int
+	}{
+		{"隧道 + 全网卡 + 无登录 → 两条", false, true, "0.0.0.0:8080", 2},
+		{"隧道 + 回环 + 无登录 → 一条", false, true, "127.0.0.1:8080", 1},
+		{"无隧道 + 默认 :8080 + 无登录 → 一条", false, false, ":8080", 1},
+		{"无隧道 + 回环 + 无登录 → 零条", false, false, "127.0.0.1:8080", 0},
+		{"隧道 + 全网卡 + 有登录 → 零条", true, true, "0.0.0.0:8080", 0},
+		{"无隧道 + 全网卡 + 有登录 → 零条", true, false, "0.0.0.0:8080", 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := exposureWarnings(c.login, c.frpc, c.addr)
+			if len(got) != c.wantNum {
+				t.Fatalf("警告条数 = %d (%q), want %d", len(got), got, c.wantNum)
+			}
+			for i, w := range got {
+				if !strings.HasPrefix(w, "[boot] 警告：") {
+					t.Errorf("第 %d 条不是 [boot] 警告：%q", i+1, w)
+				}
+			}
+			if c.wantNum == 2 && !strings.Contains(got[0], "frp 隧道") {
+				t.Errorf("两条的顺序应是「先隧道、再监听地址」：%q", got)
+			}
+		})
+	}
+}
+
+// 安全性质：这两句警告只提参数名与环境变量名，绝不把口令内容写进日志。
+// （函数压根不读 authPass，这条钉的是「以后有人图省事把口令塞进文案就红」。）
+func TestExposureWarnings_neverPrintsPassword(t *testing.T) {
+	withLogin(t, false, "editor", "S3cr3tP@ss 不要出现在日志里")
+	for _, addr := range []string{"0.0.0.0:8080", ":8080", "192.168.0.9:80"} {
+		for _, frpc := range []bool{true, false} {
+			for _, w := range exposureWarnings(authEnabled, frpc, addr) {
+				if strings.Contains(w, authPass) || strings.Contains(w, "S3cr3t") {
+					t.Errorf("警告里出现口令：%q", w)
+				}
+			}
+		}
+	}
+}
+
+// logExposureWarnings：有缺口就逐条走 logWarnf，没缺口一句都不打。
+func TestLogExposureWarnings_logsEachGap(t *testing.T) {
+	oldLevel := logLevel
+	logLevel = levelInfo
+	t.Cleanup(func() { logLevel = oldLevel })
+	buf := captureLogs(t)
+
+	logExposureWarnings(false, true, "0.0.0.0:8080")
+	out := buf.String()
+	if strings.Count(out, "[boot] 警告：") != 2 {
+		t.Fatalf("应打两条警告，实际：%q", out)
+	}
+	if !strings.Contains(out, "frps") || !strings.Contains(out, "所有网卡") {
+		t.Errorf("两条警告的内容不对：\n%s", out)
+	}
+
+	buf2 := captureLogs(t)
+	logExposureWarnings(true, true, "127.0.0.1:8080")
+	if strings.Contains(buf2.String(), "[boot] 警告") {
+		t.Errorf("登录已开 + 只绑回环时不该打警告：%q", buf2.String())
+	}
+}
+
+// 源码级钉住：main.go 真的调了 logExposureWarnings（否则纯函数测得再满，线上也不会喊）。
+func TestMain_wiresExposureWarningsAtBoot(t *testing.T) {
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatalf("读 main.go 失败: %v", err)
+	}
+	code := string(src)
+	if !regexp.MustCompile(`logExposureWarnings\(authEnabled,\s*strings\.TrimSpace\(frpcConfig\)\s*!=\s*"",\s*addr\)`).MatchString(code) {
+		t.Fatal("main.go 没有按「登录开没开 / 有没有配隧道 / 监听地址」调用 logExposureWarnings")
+	}
+	iSetup := strings.Index(code, "setupLogin(loginUser, loginPass)")
+	iWarn := strings.Index(code, "logExposureWarnings(")
+	if iSetup < 0 || iWarn < 0 || iWarn < iSetup {
+		t.Fatal("鉴权缺口警告必须在 setupLogin 之后打：不然 authEnabled 还没定下来")
+	}
+}

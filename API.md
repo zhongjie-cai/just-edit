@@ -17,7 +17,7 @@
 | ---- | --------------------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------- |
 | GET  | /healthz                          | —                                                              | 健康检查 / 版本号（免登录）                                         |
 | GET  | /api/auth-status                  | —                                                              | `{"required":true\|false}`：前端据此决定弹不弹登录框（免登录、只回一个字段） |
-| GET  | /api/files                        | —                                                              | 列出稿件；遍历出错时响应额外带 `warning`                            |
+| GET  | /api/files                        | —                                                              | 列出稿件（`.md/.markdown/.txt`，按 `Path` 升序）；以 `.` 开头的目录**整棵**不进遍历，解析到根外的符号链接也跳过；遍历出错时响应额外带 `warning` |
 | GET  | /api/file?path=                   | —                                                              | 读取稿件正文（`text/markdown`）；指向 `.just-edit/` → 400           |
 | POST | /api/file?path=                   | 原始 Markdown 文本（≤ 64 MiB，超出 413）                       | 保存正文：先写 `.tmp` 再 `rename`，返回 `saved_bytes`               |
 | GET  | /api/annotations?path=            | —                                                              | 读取全部标注，响应带 `savedAt` 水位                                 |
@@ -75,7 +75,14 @@
   这份预算按**整次克隆**计（五步共用剩余时间），不是每步各一份；
   超时后的 `.git` 处置与同类失败一致（`checkout` 之前撤销、`checkout` 阶段保留）。
 - **路径**：缺 `path` → `400 "missing ?path="`；越出 `-root` → `400 "path escapes root"`；
-  指到 `.just-edit/`（含目录本身，以及 `./`、`../`、反斜杠、大小写各种写法）→ `400 "reserved path"`。
+  指到 `.just-edit/` 或 `.git/`（含目录本身，以及 `./`、`../`、反斜杠、大小写各种写法）→ `400 "reserved path"`。
+  越界分两层：字符串层（`resolve` 的 `Clean` + 前缀比）与**物理层**（根里一根指向根外的符号链接，
+  字符串看着完全正常）。物理层现在也拦：从目标往上找最近一段能 `EvalSymlinks` 的路径，解析结果落在根外
+  → 同一句 `400 "path escapes root"`。`/api/file` 读写、`/api/upload` 落点、以及 `POST /api/file` 写下的
+  `<目标>.tmp` 都过这一道（只查 `abs` 查不出「预先放好的 `.tmp` 链子」）。
+  `.git/config` 走保留目录这条：那里面可能有用户自己写进远端地址的 `user:token@`。
+  解析不动（文件名不合法、权限读不动）**不算证据、不抢先定罪**：`path=C:/Windows/win.ini` 这类被拼进根内的
+  怪写法仍旧 404，与改动前一字不差。
 - **大小**：`/api/file` 正文 > 64 MiB、`/api/upload` 整个请求体 > 32 MiB → `413`，且不写盘、不截断。
 - **标注**：`type` ∈ `comment|highlight|insert|delete|replace`、`status` ∈ `open|resolved`、
   `range` 必须 `start >= 0 && end > start`，否则 `400`（整表覆盖时文案带条目下标 `annotations[i]: …`）。
@@ -119,6 +126,7 @@
   `JUST_EDIT_GIT_NAME` / `JUST_EDIT_GIT_EMAIL`），后面照旧附 git 原话。
 - **frpc**：`/api/frp/status` 的 `phase` 恒在 `off|bad-config|no-frpc|starting|connecting|connected|exited` 内
   （连 `startFrpc` 都没跑过的挂载也是 `off`），`proxies` / `readyProxies` / `recentLog` 永远是数组不会缺席；
+  顶层恒带布尔 `unprotected`（= 配了隧道且登录没开，`/api/*` 无鉴权，见「frp 隧道状态接口」）；
   配了管理接口时 `admin` 恒定 8 个键 `url` `reachable` `httpStatus` `status` `reconnecting` `connections` `error` `note`，
   不可达时补零值，前端不必按存在性分支。一次进程生命周期里只拉一份 frpc（重复的启动请求会被忽略，见「frp 隧道」）。
 
@@ -204,6 +212,7 @@
 ```json
 {
   "ok": true,
+  "unprotected": true,
   "frpc": {
     "enabled": true,
     "phase": "connected",
@@ -236,6 +245,12 @@
 `phase` 取值：`off`（未配置）/ `bad-config` / `no-frpc` / `starting` / `connecting` / `connected` / `exited`。
 `guard` 是退出兜底方式：`pdeathsig` = 已给 frpc 设了 `PR_SET_PDEATHSIG`（Linux，主进程被 `kill -9` 也会被收，见上一节），
 `signals-only` = 只靠信号收（Windows / macOS）。
+顶层的 `unprotected` 恒为布尔：`true` = 「配了 frpc 隧道」且「登录未启用」，也就是 `/api/*` 完全没有鉴权
+（口径 = `frpc.enabled && !authEnabled`，与启动日志里那两句 `[boot] 警告` 同一件事；`bad-config` / `no-frpc` / `exited`
+这些「配了但没连上」的相位也算 `true`，因为配置随时可能被修好并连上）。前端只在隧道 `connected` 或 `running` 时
+把顶栏徽标切进警示态（`.frp-status.risk`），文案 `隧道已开但未启用登录：/api/* 任何人可读可写`，
+修法（`-login` / `-password` 或 `JUST_EDIT_LOGIN_USER` / `JUST_EDIT_LOGIN_PASS`）写在徽标 title 与详情弹窗里；
+登录一开，这个字段回 `false`，警示自动收起。这个字段只说「有没有鉴权」，不下发用户名或口令。
 前端每 6 秒轮询一次（标签页在后台时不轮询）；顶栏徽标显示 `frp 已连通 · N 条代理` / `frp 未连通` /
 `frp 已退出` / `frp 未安装` / `frp 配置无效`，点它可以看完整详情与最近 25 行 frpc 日志。
 

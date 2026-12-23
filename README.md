@@ -3,7 +3,7 @@
 [![CI](https://github.com/zhongjie-cai/just-edit/actions/workflows/ci.yaml/badge.svg)](https://github.com/zhongjie-cai/just-edit/actions/workflows/ci.yaml)
 [![Coverage Status](https://coveralls.io/repos/github/zhongjie-cai/just-edit/badge.svg?branch=main)](https://coveralls.io/github/zhongjie-cai/just-edit?branch=main)
 ![Go 覆盖率](https://img.shields.io/badge/Go%20coverage-100.0%25-brightgreen)
-![JS 覆盖率](https://img.shields.io/badge/JS%20coverage-85.2%25-green)
+![JS 覆盖率](https://img.shields.io/badge/JS%20coverage-89.4%25-green)
 
 面向长篇书稿的 Web 在线编辑与审阅工具。单二进制 Go HTTP 服务（仅用标准库，零第三方依赖），
 前端静态资源通过 `//go:embed static` 打进二进制，**运行时不需要携带 `static/`**。
@@ -15,7 +15,7 @@
 - **README（这份）**：功能一览、怎么跑起来与配置、容器部署、登录、安全边界、CI 与覆盖率徽章。
 - **[API.md](API.md)**：接口参考——每条 REST 接口的入参、响应形状、下载头，以及统一的状态码与错误语义。
 - **[DESIGN.md](DESIGN.md)**：界面与机制的设计取舍（标注怎么点、偏移定位、Markdown 子集与链接分类、主题配色、Git 凭据流转、frp 实现细节）。
-- **[DEVELOP.md](DEVELOP.md)**：开发向内容（测试五层、覆盖率怎么生成与卡线、徽章守护、构建脚本目标、目录结构）。
+- **[DEVELOP.md](DEVELOP.md)**：开发向内容（测试六层、覆盖率怎么生成与卡线、徽章守护、构建脚本目标、目录结构）。
 - 各测试层自己的约定在子目录里：[`e2e/README.md`](e2e/README.md)（无头浏览器端到端怎么跑、怎么加用例）、
   [`jsunit/README.md`](jsunit/README.md)（Node 里怎么测前端 JS、覆盖率下限怎么卡）。
 
@@ -274,11 +274,30 @@ JUST_EDIT_LOGIN_USER=编辑 JUST_EDIT_LOGIN_PASS='p@ss 词' ./just-edit -root /s
   便于局域网内前端联调；远端暴露请务必前置 Nginx/Caddy 做 HTTPS + 鉴权，请勿裸奔到公网。
 - 路径穿越已防护：`resolve()` 把相对路径限制在 `-root` 之内，上传接口再用 `filepath.Base` 剥离任何目录成分；
   前端解析预览里的相对链接时只承认服务器列出的稿件路径，`../` 越不出根目录。
+  这只管**字符串**层；根里如果本来就有一根指向根外的符号链接（Obsidian / 同步盘这类布局真会这么放），
+  字符串看着完全正常，读写的却是别人的文件。所以现在还有第二层：`/api/file`（读写）、`/api/upload`
+  与稿件列表都会把路径 `EvalSymlinks` 解析到最近能解析的一段再比一次物理位置，落在根外一律
+  `400 "path escapes root"`（实测修之前 `?path=link.md` 能把根外文件原样读出来）。
+  守卫只看「解析出来确实在根外」这一种证据，名字本身不合法或权限读不动时不抢先定罪，
+  仍旧交给后面的读写给出 404 / 500。
+- 以 `.` 开头的目录**整棵**不进稿件列表（`filepath.SkipDir`）。以前只按文件名过滤，目录照走：
+  一是把 `.git/objects` 这类上万文件的目录每次都遍历一遍，二是隐藏目录**里面**的文件会当稿件冒出来
+  （`.obsidian/README.md`、`.git/objects/visible.md` 都这么露过）。同一个夹具 A/B（6004 个文件的稿件根
+  bind mount 进容器，`.git/objects` 里 6000 个文件）：修之前一次 `/api/files` **7.5–7.8 秒**且列表里多两篇
+  假稿件，修之后 **28–51 毫秒**、列表只剩真正的 `a.md`；同样的夹具放在容器本机卷上（文件系统快得多）
+  则是 34–59 ms → 19–34 ms。稿件根自己名字带 `.` 不受影响（那它就是内容本身）。
 - 请求体硬上限：`POST /api/file` 正文 64 MiB、`POST /api/upload` 整个 multipart 请求体 32 MiB，
   超过一律 `413`（`body too large (limit 64 MiB)` / `upload too large (limit 32 MiB)`），**不会**截断后照样回 `ok`。
   注意磁盘本身没有配额，长期写满仍要靠部署侧（容器卷 / 分区限额）兜。
-- `.just-edit/` 是保留目录：`/api/file`（读写）与 `/api/upload`（落点）指到它内部一律 `400 reserved path`，
-  标注文件只能通过标注接口改，避免绕过校验直接覆写标注存储。
+- `.just-edit/` 与 `.git/` 是保留目录：`/api/file`（读写）与 `/api/upload`（落点）指到它们内部一律
+  `400 reserved path`。前者是免得绕过标注接口直接覆写标注存储；后者是新的 —— 稿件根往往就是个仓库
+  （克隆功能直接把 `.git` 建在根上），而 `.git/config` 里可能存着用户自己写进远端地址的 `user:token@`：
+  实测修之前 `GET /api/file?path=.git/config` 会把那个令牌原样读出来。Git 功能走的是 git 命令本身，
+  不经过文件接口，所以拦掉这一对读写不削任何功能；名字像但不是的（`.gitignore`、`.github/`）照旧能用。
+- 上传与保存不会把「没落盘」报成成功：`POST /api/upload` 的 `Close()` 不再挂在 `defer` 上 ——
+  磁盘满、SMB/NFS 断开这类延迟写入错误往往到 `Close` 才报出来，以前被吞掉，界面收到 `ok`、
+  盘上却是个不完整甚至 0 字节的稿件；现在这种情形回 `500 写入未落盘: <原话>`。
+  `POST /api/file` 保存后复核文件失败时也不再静默报 0 字节，而是按请求体长度报告并记一行警告。
 - Git 分支名 / 远端名白名单：允许 中英文 / 数字 / `_ - / .`，禁止空格、`..` 以及以 `-` 开头，
   无法把 URL 或额外参数直接塞给 git。注意 `/api/git/commit` 的 `files` 列表直接交给 `git add --`，
   目前**不做**白名单校验。
@@ -299,7 +318,10 @@ JUST_EDIT_LOGIN_USER=编辑 JUST_EDIT_LOGIN_PASS='p@ss 词' ./just-edit -root /s
 - frp：`frpc` 的配置文件由你自己放在 `-root` 之外，服务只按路径读它；`/api/frp/status` 与日志里的
   `token=` / `secretKey=` / `password=` 一律脱敏成 `***`，也不会调用 frpc 的 `/api/config`。
   但要注意 **隧道本身会把服务暴露出去**：`/api/*` 没有鉴权，用 frp 发布前请确认 frps 侧有访问控制
-  （`stcp` / `https` 带鉴权 比直接开 `tcp` 端口安全）。
+  （`stcp` / `https` 带鉴权 比直接开 `tcp` 端口安全）。这一条现在不再只写在文档里：
+  启动时如果发现「配了 frpc 隧道 + 登录没开」或「登录没开 + 监听地址不是回环」，`[boot]` 会各打一行警告
+  （说清谁能碰到 `/api/*`、怎么用 `-login` / `-password` 修），`/api/frp/status` 顶层也恒带布尔
+  `unprotected`，顶栏的 frp 徽标据此变成**警示态**（深浅主题都可读、点进去写着他法），登录一开就自动收起。
 - 界面是桌面优先，CSS 未做移动端 / 平板适配；主题只换配色，不改布局（窄屏下工具栏会自动换行）。
 
 ## Git 使用

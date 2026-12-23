@@ -11,6 +11,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -355,5 +356,133 @@ func TestContentDisposition(t *testing.T) {
 		if got[i] > 0x7f {
 			t.Fatalf("下载头里不允许裸非 ASCII 字节 0x%02X: %q", got[i], got)
 		}
+	}
+}
+
+// ---------------- symlinkEscapeWith / realRootForWalk ----------------
+//
+// 这一组只打桩 filepath.EvalSymlinks，两个平台都能跑（真符号链接的端到端用例在
+// symlink_unix_test.go：Windows 上默认权限建不出符号链接）。
+
+// 测：解析结果落在物理根之外 → 判越界，并把解析到的真实路径带回来（日志要用它定位）。
+func TestSymlinkEscapeWith_resolvedOutsideRootIsEscape(t *testing.T) {
+	root := t.TempDir()
+	withRootDir(t, root)
+
+	m := gomocker.NewMocker(t)
+	m.Stub(filepath.EvalSymlinks).Returns(root, nil).Once()          // 物理根
+	m.Stub(filepath.EvalSymlinks).Returns("/etc/passwd", nil).Once() // 这根链子指向的地方
+
+	got, bad := symlinkEscape(filepath.Join(root, "link.md"))
+	if !bad {
+		t.Fatal("解析到根外却判成没越界")
+	}
+	if got != "/etc/passwd" {
+		t.Fatalf("真实路径 = %q, want /etc/passwd（警告里要写它）", got)
+	}
+}
+
+// 测：解析结果仍在根内 → 放行。
+func TestSymlinkEscapeWith_resolvedInsideRootIsFine(t *testing.T) {
+	root := t.TempDir()
+	withRootDir(t, root)
+	abs := filepath.Join(root, "sub", "ch01.md")
+
+	m := gomocker.NewMocker(t)
+	m.Stub(filepath.EvalSymlinks).Returns(root, nil).Once()
+	m.Stub(filepath.EvalSymlinks).Returns(abs, nil).Once()
+
+	if got, bad := symlinkEscape(abs); bad {
+		t.Fatalf("根内的路径被判成越界: %q", got)
+	}
+}
+
+// 测：abs 还不存在（新建稿件 / 保存临时文件都是这样）时往上找最近的已存在段再判。
+func TestSymlinkEscapeWith_missingPathFallsBackToNearestAncestor(t *testing.T) {
+	root := t.TempDir()
+	withRootDir(t, root)
+	abs := filepath.Join(root, "sub", "new.md") // sub 与 new.md 都还不存在
+
+	m := gomocker.NewMocker(t)
+	m.Stub(filepath.EvalSymlinks).Returns(root, nil).Once()                       // 物理根
+	m.Stub(filepath.EvalSymlinks).Returns("", os.ErrNotExist).Once()              // abs 本身
+	m.Stub(filepath.EvalSymlinks).Returns(filepath.Join(root, "sub"), nil).Once() // 最近的已存在祖先
+
+	if _, bad := symlinkEscape(abs); bad {
+		t.Fatal("整条链都不存在时不该判成越界（否则新建稿件永远存不了）")
+	}
+}
+
+// 测：祖先链一路都存在但其中一段指向根外 → 照样拦（上传 dir=linkdir/x.md 就是这一种）。
+func TestSymlinkEscapeWith_missingUnderEscapingDir(t *testing.T) {
+	root := t.TempDir()
+	withRootDir(t, root)
+
+	m := gomocker.NewMocker(t)
+	m.Stub(filepath.EvalSymlinks).Returns(root, nil).Once()
+	m.Stub(filepath.EvalSymlinks).Returns("", os.ErrNotExist).Once()  // abs 不存在
+	m.Stub(filepath.EvalSymlinks).Returns("/etc/linkdir", nil).Once() // 它的父目录是一根链子
+
+	if got, bad := symlinkEscape(filepath.Join(root, "linkdir", "x.md")); !bad {
+		t.Fatalf("父目录越界却没拦住: %q", got)
+	}
+}
+
+// 测：某一段解析不了（名字本身不合法、权限读不动）时不抢先定罪，继续往上找能解析的一段；
+// 祖先在根内就放行，让后面真去打开文件那一步给出 404 / 500 —— API.md 钉着的契约是
+// `path=C:/Windows/win.ini`（被拼进根内的怪写法）404，不是 400。
+func TestSymlinkEscapeWith_unparsableSegmentFallsBackToAncestor(t *testing.T) {
+	root := t.TempDir()
+	withRootDir(t, root)
+	weird := filepath.Join(root, `C:/Windows/win.ini`)
+
+	m := gomocker.NewMocker(t)
+	m.Stub(filepath.EvalSymlinks).Returns(root, nil).Once()
+	m.Stub(filepath.EvalSymlinks).Returns("", errors.New("模拟：文件名不合法")).Once()
+	m.Stub(filepath.EvalSymlinks).Returns(root, nil).Once()
+
+	if _, bad := symlinkEscape(weird); bad {
+		t.Fatal("只因为一段解析不了就判越界，会把 404 变成 400（还容易误伤正常稿件）")
+	}
+}
+
+// 测：一路到顶都不存在（parent == cur）时收手，按没越界处理。
+func TestSymlinkEscapeWith_walksUpToVolumeRoot(t *testing.T) {
+	root := t.TempDir()
+	withRootDir(t, root)
+
+	m := gomocker.NewMocker(t)
+	m.Stub(filepath.EvalSymlinks).Returns(root, nil).Once()
+	m.Stub(filepath.EvalSymlinks).Returns("", os.ErrNotExist).Once()
+
+	sep := string(os.PathSeparator) // 根自己再往上还是它自己，循环必须在这一层结束
+	if got, bad := symlinkEscape(sep); bad || got != "" {
+		t.Fatalf("到顶后应停住并按没越界处理, got = (%q, %v)", got, bad)
+	}
+}
+
+// 测：物理根自己解析不动时退回按原样用（相对 root 之类的怪异配置不该 panic）。
+func TestRealRootForWalk_fallsBackToRootDirWhenEvalFails(t *testing.T) {
+	root := t.TempDir()
+	withRootDir(t, root)
+
+	m := gomocker.NewMocker(t)
+	m.Stub(filepath.EvalSymlinks).Returns("", errors.New("模拟：根都解析不动")).Once()
+
+	if got := realRootForWalk(); got != root {
+		t.Fatalf("realRootForWalk = %q, want 原样的 %q", got, root)
+	}
+}
+
+// 测：物理根与 abs 解析结果相同（path == root，例如直接读写根本身）时不算越界。
+func TestSymlinkEscapeWith_absIsRootItself(t *testing.T) {
+	root := t.TempDir()
+	withRootDir(t, root)
+
+	m := gomocker.NewMocker(t)
+	m.Stub(filepath.EvalSymlinks).Returns(root, nil).Twice()
+
+	if _, bad := symlinkEscape(root); bad {
+		t.Fatal("解析结果就是根本身时不该判越界")
 	}
 }

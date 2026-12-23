@@ -1912,9 +1912,13 @@ func TestAPI_FrpStatusOffBaselineSnapshotShape(t *testing.T) {
 
 	resp := env.get("/api/frp/status").needStatus(t, http.StatusOK)
 	obj := resp.needJSON(t)
-	needKeys(t, obj, "ok", "frpc")
+	needKeys(t, obj, "ok", "frpc", "unprotected")
 	if obj["ok"] != true {
 		t.Errorf("ok = %#v, want true", obj["ok"])
+	}
+	// unprotected：没配隧道 + 没开登录 → false（字段必须恒在，前端不必按存在性分支）。
+	if obj["unprotected"] != false {
+		t.Errorf("unprotected = %#v, want false（没配 frpc 就谈不上隧道裸奔）", obj["unprotected"])
 	}
 	if _, hasAdmin := obj["admin"]; hasAdmin {
 		t.Errorf("没配 frpc 管理接口时不该出现 admin 字段: %v", apiKeys(obj))
@@ -1940,6 +1944,57 @@ func TestAPI_FrpStatusOffBaselineSnapshotShape(t *testing.T) {
 		t.Errorf("uptimeSeconds = %#v, want 0", snap["uptimeSeconds"])
 	}
 	resp.needSecretFree(t, "token", "secretKey", "password")
+}
+
+// 锁契约 6（安全缺口对外可见）：/api/frp/status 顶层的 `unprotected` 就是「配了 frpc 隧道 + 登录没开」，
+// 也就是启动日志里那句警告的同一件事。四种组合都钉住，且值必须是布尔（前端要直接判，不做字符串比较）。
+// 登录开关用 withLogin 直接改包级配置（与 withAuth 读的是同一份），隧道开关用 frpcSt.Enabled —— 不起任何进程。
+func TestAPI_FrpStatusUnprotectedTracksTunnelAndLogin(t *testing.T) {
+	cases := []struct {
+		name      string
+		frpcOn    bool
+		loginOn   bool
+		wantUnpro bool
+	}{
+		{"隧道开 + 登录关（裸奔）", true, false, true},
+		{"隧道开 + 登录开（有人看守）", true, true, false},
+		{"隧道关 + 登录关（本机自用）", false, false, false},
+		{"隧道关 + 登录开", false, true, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			env := newAPIEnv(t)
+			withLogin(t, c.loginOn, "editor", "s3cret")
+			st := frpcInitialStatus()
+			st.Enabled = c.frpcOn
+			if c.frpcOn {
+				st.Phase, st.Note, st.Running, st.Connected = "connected", "已连上 frps", true, true
+			}
+			setFrpcFields(st, nil, nil, time.Time{}, nil)
+
+			// apiEnv 自带的 helper 不带凭据：登录开着的那两个用例必须自己带上，
+			// 否则先撞在 401 上，测的就不是 unprotected 了（凭据与 authedSend 里那对一致）。
+			resp := env.get("/api/frp/status")
+			if c.loginOn {
+				resp = authedSend(t, env, http.MethodGet, "/api/frp/status", "")
+			}
+			obj := resp.needStatus(t, http.StatusOK).needJSON(t)
+			needKeys(t, obj, "ok", "frpc", "unprotected")
+			got, ok := obj["unprotected"].(bool)
+			if !ok {
+				t.Fatalf("unprotected 必须是布尔, got %#v", obj["unprotected"])
+			}
+			if got != c.wantUnpro {
+				t.Errorf("unprotected = %v, want %v（frpcEnabled=%v authEnabled=%v）", got, c.wantUnpro, c.frpcOn, c.loginOn)
+			}
+			// 这个字段只说「有没有鉴权」，绝不把用户名或口令带出去。
+			resp2 := env.get("/api/frp/status")
+			if c.loginOn {
+				resp2 = authedSend(t, env, http.MethodGet, "/api/frp/status", "")
+			}
+			resp2.needSecretFree(t, "s3cret", "editor")
+		})
+	}
 }
 
 // 锁契约 6：frpc 日志走真实解析管线（frpcReadLogs → redactFrp → frpcAbsorbLine）之后，
@@ -2039,7 +2094,10 @@ func TestAPI_FrpStatusAdminProbeShapeAndBasicAuthSecretHeldBack(t *testing.T) {
 
 	resp := env.get("/api/frp/status").needStatus(t, http.StatusOK)
 	obj := resp.needJSON(t)
-	needKeys(t, obj, "ok", "frpc", "admin")
+	needKeys(t, obj, "ok", "frpc", "admin", "unprotected")
+	if obj["unprotected"] != true {
+		t.Errorf("unprotected = %#v, want true（配了隧道 + 没开登录 = /api/* 裸奔）", obj["unprotected"])
+	}
 	a, ok := obj["admin"].(map[string]any)
 	if !ok {
 		t.Fatalf("admin 字段不是对象: %#v", obj["admin"])
@@ -2074,7 +2132,10 @@ func TestAPI_FrpStatusAdminProbeShapeAndBasicAuthSecretHeldBack(t *testing.T) {
 		Proxies: []string{}, ReadyProxies: []string{}, RecentLog: []string{}}, nil, nil, time.Now(), &frpcAdminTarget{url: deadURL + "/api/status"})
 	resp2 := env.get("/api/frp/status").needStatus(t, http.StatusOK)
 	obj2 := resp2.needJSON(t)
-	needKeys(t, obj2, "ok", "frpc", "admin")
+	needKeys(t, obj2, "ok", "frpc", "admin", "unprotected")
+	if obj2["unprotected"] != true {
+		t.Errorf("unprotected = %#v, want true（管理接口不可达不改变「隧道配了 + 登录没开」这件事）", obj2["unprotected"])
+	}
 	a2 := obj2["admin"].(map[string]any)
 	needKeys(t, a2, adminKeys...)
 	if a2["reachable"] != false {
@@ -2430,7 +2491,10 @@ func TestAPI_Boundary_ReservedDirIsUntouchableThroughFileAPI(t *testing.T) {
 func TestAPI_FrpStatusPhaseIsOffWithoutStartFrpc(t *testing.T) {
 	env := newAPIEnv(t) // 刻意不调 startFrpc：等价于「绕过 main() 直接挂路由表」
 	obj := env.get("/api/frp/status").needStatus(t, http.StatusOK).needJSON(t)
-	needKeys(t, obj, "ok", "frpc")
+	needKeys(t, obj, "ok", "frpc", "unprotected")
+	if obj["unprotected"] != false {
+		t.Errorf("unprotected = %#v, want false（没跑过 startFrpc → 基线 Enabled=false）", obj["unprotected"])
+	}
 	snap, ok := obj["frpc"].(map[string]any)
 	if !ok {
 		t.Fatalf("frpc 字段不是对象: %#v", obj["frpc"])
