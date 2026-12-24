@@ -110,6 +110,8 @@ async function removeTempRoot(dir, attempts) {
   const notes = [];
   for (let i = 0; i < max; i++) {
     try {
+      // 第一轮先直接删；删不动就把权限放开再来（Git 夹具留下的只读对象 / 0555 目录是最常见的来源）。
+      if (i > 0) makeTreeWritable(dir);
       fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
       return { ok: true, notes: notes };
     } catch (e) {
@@ -118,6 +120,7 @@ async function removeTempRoot(dir, attempts) {
     }
   }
   try {
+    makeTreeWritable(dir);
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
     return { ok: !fs.existsSync(dir), notes: notes };
   } catch (e) {
@@ -155,24 +158,36 @@ function gitInitRepo(dir) {
   return { branch: gitRun(dir, ['rev-parse', '--abbrev-ref', 'HEAD']), init: String(out || '').trim() };
 }
 
-// removeGitDir：删掉 .git。git 的松散对象文件是只读位（0444），
-// Windows 上 fs.rmSync 撞 EPERM，所以先把整棵树的权限放开再删，删不动就重试几轮。
-function chmodTree(dir) {
+// makeTreeWritable：把一棵树的权限放开，好让后面的 rmSync 删得动。
+// 两条坑要分开处理：
+//   - Windows：只读位会让 rmSync 撞 EPERM，所以要把文件的可写位加上；
+//   - Linux / macOS：**目录必须保留可执行位**才能进去 unlink。把目录也压成 0666 在 Windows 上看不出问题
+//     （NTFS 上没有 Unix 执行位），在 Linux 上却会让删 .git 与删临时目录都变成 EACCES。
+// 所以：目录给 0777、文件给 0666；目录先 chmod 再往里走（否则进去不了）；符号链接只看自己、不动目标。
+function makeTreeWritable(dir) {
+  try { fs.chmodSync(dir, 0o777); } catch (e) { /* 动不了就等下一轮删除再说 */ }
   let entries = [];
   try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { return; }
   for (const e of entries) {
     const p = path.join(dir, e.name);
-    if (e.isDirectory()) chmodTree(p);
-    try { fs.chmodSync(p, 0o666); } catch (err) { /* 动不了就等下一轮删除再说 */ }
+    if (e.isSymbolicLink()) {
+      try { fs.lchmodSync && fs.lchmodSync(p, 0o777); } catch (err) { /* 多数平台不支持，忽略 */ }
+      continue;
+    }
+    if (e.isDirectory()) { makeTreeWritable(p); continue; }
+    try { fs.chmodSync(p, 0o666); } catch (err) { /* 同上 */ }
   }
 }
+
+// removeGitDir：删掉 .git。git 的松散对象是只读位（0444），对象目录也可能是 0555，
+// 所以先把整棵树的权限按上面那条规则放开再删，删不动就重试几轮。
 async function removeGitDir(dir, attempts) {
   const g = path.join(dir, '.git');
   const max = attempts || 6;
   const notes = [];
   for (let i = 0; i < max; i++) {
     if (!fs.existsSync(g)) return { ok: true, notes: notes };
-    chmodTree(g);
+    makeTreeWritable(g);
     try {
       fs.rmSync(g, { recursive: true, force: true, maxRetries: 3 });
     } catch (e) {

@@ -271,6 +271,13 @@ go test -gcflags=all=-l -run XnoneX -fuzz FuzzResolveKeepsPathsInsideRoot -fuzzt
   `JE_E2E_BROWSER` 可强制指定浏览器可执行文件。已知抖动：无头页起手是未聚焦态，第一次程序化 `addRange`
   偶发不派发 `selectionchange`，脚本会重放同一段选区并把这件事记进观察记录，判定不受影响。
   CI 里的 `e2e` job 在 ubuntu（runner 自带 Chrome）与 windows（自带 Edge）各跑一次，失败会重跑一次再判红。
+   两条跨平台的口径要记住：
+   ① 用例 23 会在稿件根里临时 `git init`，收尾删 `.git` 时**必须按类型放权限**（目录 0777、文件 0666）——
+   把目录也压成 0666 在 Windows 上看不出问题（NTFS 没有 Unix 执行位），在 Linux 上却让目录进不去，
+   `rm` 直接 `Permission denied`，`.git` 与临时目录都删不干净；
+   ② Linux 上 Chrome 的 `Browser.grantPermissions` 不接受 `clipboard-read` / `clipboard-write`，
+   所以「复制 diff 文本」这一路在 Linux 只钉状态栏文案，读回剪贴板那步会记进观察记录并跳过
+   （不是放宽断言，是那条能力在该平台不存在）。
 
 ## 目录结构
 
